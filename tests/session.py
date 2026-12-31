@@ -390,11 +390,17 @@ class SessionTests(SessionCase):
     def test_rejected_promises_are_exceptions(self):
         tab = self.tab("/count")
         for expression, why in (("Promise.reject(new TypeError('early'))", "early"), ("new Promise((_, no) => setTimeout(no, 30, 'late'))", "late"),
-                                ("Promise.reject('')", ""), ("Promise.reject()", ""), ("(() => { throw new Error('direct'); })()", "direct"),
-                                ("Promise.resolve(1n)", "")):
+                                ("Promise.reject('')", ""), ("Promise.reject()", ""), ("(() => { throw new Error('direct'); })()", "direct")):
             with self.subTest(expression=expression):
                 self.assertIn(why, tab.wait(expression)["exceptionDetails"]["exception"]["description"])
         self.assertEqual(tab.wait("Promise.resolve(bump())")["result"]["value"], 2)  # Nothing stale is left.
+
+    def test_a_bigint_is_a_result_and_not_an_exception(self):
+        tab = self.tab("/count")
+        for expression in ("Promise.resolve(1n)", "1n"):
+            reply = tab.wait(expression)
+            self.assertNotIn("exceptionDetails", reply)
+            self.assertEqual((reply["result"]["type"], reply["result"]["unserializableValue"]), ("bigint", "1n"))
 
     def test_a_promise_that_never_settles_is_given_up(self):
         tab = self.tab("/count")
@@ -428,6 +434,18 @@ class SessionTests(SessionCase):
                     self.assertEqual(reply["result"]["result"]["value"], want)
                 else:
                     self.assertIn("page changed", reply["result"]["exceptionDetails"]["exception"]["description"])
+
+    def test_markup_and_scripts_agree_on_svg(self):
+        tab = self.tab("/count")
+        tab.value("""(() => {
+          const make = name => document.createElementNS('http://www.w3.org/2000/svg', name), svg = make('svg'), paint = make('linearGradient');
+          paint.id = 'paint'; svg.append(paint); document.body.append(svg);
+        })()""")
+        root = tab.ok("DOM.getDocument")["root"]["nodeId"]
+        node = tab.ok("DOM.querySelector", {"nodeId": root, "selector": "#paint"})["nodeId"]
+        held = tab.ok("DOM.resolveNode", {"nodeId": node})["object"]["objectId"]
+        name = tab.ok("Runtime.callFunctionOn", {"objectId": held, "functionDeclaration": "function () { return [this.localName, this instanceof SVGElement]; }", "returnByValue": True})
+        self.assertEqual(name["result"]["value"], ["linearGradient", True])
 
     def test_screenshots_show_script_changes(self):
         tab = self.tab("/paint")

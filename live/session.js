@@ -5,6 +5,7 @@ if (expression === null) {
 const born = Date.now();
 const TIMER_BUDGET_MS = 50; // Real time one command may spend on timers that keep coming due.
 const view = { width: 1280, height: 720 };
+const scrolled = { x: 0, y: 0 }; // How far the page is scrolled. Boxes are kept in page coordinates.
 let answer = {}, target = null;
 // Awaited promises by the host's key: null while pending, then the result. `awaited` is the current command's key.
 const promises = new Map();
@@ -15,9 +16,17 @@ let awaited = null;
 let requestId = 0;
 const waiting = new Map(); // Request id -> function that takes the response command.
 const outgoing = [];
-const request = (url, done) => {
-  waiting.set(++requestId, done);
-  outgoing.push({ id: requestId, url });
+const LOG_MAX = 1000;
+/** What scripts logged and requested. Only the newest entries are kept, and `count` never goes down. */
+const consoleLog = { count: 0, list: [] }, network = { count: 0, list: [] };
+const keep = (log, entry) => { log.count++; if (log.list.push(entry) > LOG_MAX) log.list.shift(); };
+const request = (url, done, kind = 'Script') => {
+  waiting.set(++requestId, response => {
+    const { ok, status = ok ? 200 : 0, body = '' } = response;
+    keep(network, { method: 'GET', url, status, bytes: new TextEncoder().encode(body).length });
+    done(response);
+  });
+  leave({ id: requestId, url, kind });
 };
 const absolute = url => withText('resolve', 0, document.baseURI, `${url}`.trim());
 
@@ -68,7 +77,7 @@ const fetch = async (input, init = {}) => {
   const url = absolute(input?.url ?? input);
   const method = `${init?.method ?? input?.method ?? 'GET'}`.toUpperCase();
   if (method !== 'GET') throw new TypeError(`fetch supports only GET, not ${method}`);
-  const { ok, status, body } = await new Promise(done => request(url, done));
+  const { ok, status, body } = await new Promise(done => request(url, done, 'Fetch'));
   if (!ok && status === undefined) throw new TypeError('Failed to fetch');
   return Object.assign(new Response(body ?? '', { status: status ?? 200 }), { url, type: 'basic' });
 };
@@ -138,8 +147,10 @@ class MouseEvent extends UIEvent {
   constructor(type, init) {
     super(type, init);
     fields(this, init, { clientX: 0, clientY: 0, button: 0, buttons: 0, relatedTarget: null, ...KEYS });
-    this.x = this.pageX = this.screenX = this.clientX;
-    this.y = this.pageY = this.screenY = this.clientY;
+    this.x = this.screenX = this.clientX;
+    this.y = this.screenY = this.clientY;
+    this.pageX = this.clientX + scrolled.x;
+    this.pageY = this.clientY + scrolled.y;
   }
 }
 class PointerEvent extends MouseEvent {
@@ -164,6 +175,22 @@ const plainDispatch = EventTarget.prototype.dispatchEvent;
 /** Sends an event that a user caused. */
 const fire = (element, event) => { event.isTrusted = true; return plainDispatch.call(element, event); };
 const bubbling = { bubbles: true, cancelable: true };
+
+// Console
+
+const LINE_MAX = 10_000;
+function logged(value) {
+  try {
+    // Without the calls inside ichor's own script, which has no name.
+    if (value instanceof Error) return `${value.stack || value}`.split('\n').filter(line => !/^ +at .*<anonymous>:\d+:\d+\)?$/.test(line)).join('\n');
+    return typeof value === 'object' && value !== null ? JSON.stringify(value) ?? `${value}` : String(value);
+  } catch { try { return String(value); } catch { return '[object]'; } }
+}
+const log = (type, args) => { keep(consoleLog, { type, text: args.map(logged).join(' ').slice(0, LINE_MAX) }); };
+for (const [name, type = name] of [['log'], ['info'], ['warn', 'warning'], ['error'], ['debug'], ['trace'], ['table'], ['dir']]) {
+  globals.console[name] = (...args) => log(type, args);
+}
+globals.console.assert = (ok, ...args) => { if (!ok) log('error', args.length ? ['Assertion failed:', ...args] : ['Assertion failed']); };
 
 // Focus and text entry
 
@@ -294,7 +321,7 @@ class FormData {
   }
 }
 function send(form, submitter) {
-  if (form.method === 'post') { failures.push(new Error('submitting a form with POST is not supported')); return; }
+  if (form.method === 'post') { failures.push(new Error(answer.refused = 'submitting a form with POST is not supported')); return; }
   const query = new URLSearchParams(new FormData(form, submitter)).toString();
   answer.navigate = absolute(form.getAttribute('action') || document.URL).replace(/[?#][^]*$/, '') + '?' + query;
 }
@@ -467,10 +494,39 @@ function layOut() {
 class DOMRect {
   constructor(x = 0, y = 0, width = 0, height = 0) { Object.assign(this, { x, y, width, height, top: y, left: x, right: x + width, bottom: y + height }); }
 }
-const rectOf = element => { const b = layOut().get(idOf(element)); return b ? new DOMRect(b.x, b.y, b.width, b.height) : new DOMRect(); };
+const pageRectOf = element => { const b = layOut().get(idOf(element)); return b ? new DOMRect(b.x, b.y, b.width, b.height) : new DOMRect(); };
+const rectOf = element => {
+  const b = layOut().get(idOf(element));
+  return b ? new DOMRect(b.x - scrolled.x, b.y - scrolled.y, b.width, b.height) : new DOMRect();
+};
+/** The size of the whole page, which is at least the viewport. */
+function pageSize() {
+  let { width, height } = view;
+  for (const b of layOut().values()) {
+    width = Math.max(width, Math.round(b.x + b.width));
+    height = Math.max(height, Math.round(b.y + b.height));
+  }
+  return { width, height };
+}
+let scrollSent = true;
+function scrollPage(x, y) {
+  const size = pageSize(), within = (n, most) => Math.min(Math.max(Math.round(+n) || 0, 0), most);
+  const next = { x: within(x, size.width - view.width), y: within(y, size.height - view.height) };
+  if (next.x === scrolled.x && next.y === scrolled.y) return;
+  Object.assign(scrolled, next);
+  if (!scrollSent) return;
+  scrollSent = false; // Several moves in one task give one event.
+  addTimer(() => { scrollSent = true; fire(document, new Event('scroll', { bubbles: true })); }, 0, [], false);
+}
+/** Arguments of scrollTo and scrollBy: two numbers, or an object that may leave one out. */
+const scrollArgs = (x, y, usual) => typeof x === 'object' && x !== null ? [x.left ?? usual.x, x.top ?? usual.y] : [x, y];
+const scrollTo = (x, y) => scrollPage(...scrollArgs(x, y, scrolled));
+const scrollBy = (x, y) => { const [dx, dy] = scrollArgs(x, y, { x: 0, y: 0 }); scrollPage(scrolled.x + (+dx || 0), scrolled.y + (+dy || 0)); };
 function hit(x, y) {
   if (!(x >= 0 && y >= 0 && x < view.width && y < view.height)) return null;
   let found = null;
+  x += scrolled.x;
+  y += scrolled.y;
   const order = layOut();
   // Later elements lie above earlier ones, and children above their parent.
   for (const id of idsIn(0)) {
@@ -490,12 +546,26 @@ define(Document, {
   get hidden() { return false; },
   get visibilityState() { return 'visible'; },
   hasFocus() { return true; },
+  get scrollingElement() { return this.documentElement; },
   elementFromPoint(x, y) { return hit(+x, +y); },
 });
 define(Element, {
   getBoundingClientRect() { return rectOf(this); },
   getClientRects() { return layOut().has(idOf(this)) ? [rectOf(this)] : []; },
-  scrollIntoView() {},
+  scrollIntoView(how) {
+    const b = pageRectOf(this), block = typeof how === 'object' && how !== null ? how.block ?? 'start' : how === false ? 'end' : 'start';
+    if (!layOut().has(idOf(this))) return;
+    const start = b.top, end = b.bottom - view.height, seen = scrolled.y >= end && scrolled.y <= start;
+    scrollPage(scrolled.x, block === 'center' ? (start + end) / 2 : block === 'end' ? end
+      : block !== 'nearest' ? start : seen ? scrolled.y : Math.abs(start - scrolled.y) < Math.abs(end - scrolled.y) ? start : end);
+  },
+  // Only the page itself scrolls, not boxes with `overflow`.
+  get scrollTop() { return this === document.documentElement ? scrolled.y : 0; },
+  set scrollTop(y) { if (this === document.documentElement) scrollPage(scrolled.x, y); },
+  get scrollLeft() { return this === document.documentElement ? scrolled.x : 0; },
+  set scrollLeft(x) { if (this === document.documentElement) scrollPage(x, scrolled.y); },
+  get scrollHeight() { return this === document.documentElement ? pageSize().height : this.clientHeight; },
+  get scrollWidth() { return this === document.documentElement ? pageSize().width : this.clientWidth; },
   get clientWidth() { return Math.round(rectOf(this).width); },
   get clientHeight() { return this === document.documentElement ? view.height : Math.round(rectOf(this).height); },
   dispatchEvent(event) {
@@ -510,8 +580,8 @@ define(HTMLElement, {
   blur() { if (focused() === this) moveFocus(null); },
   get offsetWidth() { return Math.round(rectOf(this).width); },
   get offsetHeight() { return Math.round(rectOf(this).height); },
-  get offsetLeft() { return Math.round(rectOf(this).left); },
-  get offsetTop() { return Math.round(rectOf(this).top); },
+  get offsetLeft() { return Math.round(pageRectOf(this).left); },
+  get offsetTop() { return Math.round(pageRectOf(this).top); },
   get tabIndex() { const n = parseInt(this.getAttribute('tabindex'), 10); return Number.isNaN(n) ? canFocus(this) ? 0 : -1 : n; },
   set tabIndex(value) { this.setAttribute('tabindex', value); },
 });
@@ -542,10 +612,11 @@ for (const Type of [HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HT
 }
 for (const [name, value] of Object.entries({
   fetch, Headers, Response, FormData, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, InputEvent,
-  FocusEvent, SubmitEvent, HTMLFormElement, DOMRect,
+  FocusEvent, SubmitEvent, HTMLFormElement, DOMRect, scrollTo, scroll: scrollTo, scrollBy,
 })) Object.defineProperty(window, name, { value, writable: true, configurable: true });
 for (const [name, get] of Object.entries({
-  innerWidth: () => view.width, innerHeight: () => view.height, scrollX: () => 0, scrollY: () => 0, devicePixelRatio: () => 1,
+  innerWidth: () => view.width, innerHeight: () => view.height, devicePixelRatio: () => 1,
+  scrollX: () => scrolled.x, scrollY: () => scrolled.y, pageXOffset: () => scrolled.x, pageYOffset: () => scrolled.y,
 })) Object.defineProperty(window, name, { get, set: silent, configurable: true, enumerable: true });
 const realTime = () => Date.now() - born;
 globals.performance.now = realTime;
@@ -573,7 +644,7 @@ function mouse({ type, x, y, button = 'none', buttons = 0, clickCount = 0, modif
   const usable = !target.closest('button, input, select, textarea') || !isDisabled(target.closest('button, input, select, textarea'));
   const both = (up, name) => { fire(target, new PointerEvent('pointer' + up, pointer)); return !usable || fire(target, new MouseEvent(name, init)); };
   if (type === 'mouseMoved') both('move', 'mousemove');
-  else if (type === 'mouseWheel') fire(target, new WheelEvent('wheel', { ...init, deltaX, deltaY }));
+  else if (type === 'mouseWheel') { if (fire(target, new WheelEvent('wheel', { ...init, deltaX, deltaY }))) scrollBy(deltaX, deltaY); }
   else if (type === 'mousePressed') {
     pressed = target;
     if (!both('down', 'mousedown')) return;
@@ -622,8 +693,10 @@ function given(value) {
   try { return { type: typeof value, value: JSON.stringify(value) ?? 'null' }; } catch (e) { return thrown(e); }
 }
 function thrown(error) { return { value: 'null', error: describe(error) || 'an empty error' }; }
+//! live/cdp.js
 const commands = {
   __proto__: null,
+  ...remoteCommands,
   open() { prepare(); },
   /** With `key`, the result is awaited. A reply with `waiting` means to ask again with `await`. */
   eval({ expression: source, key: name = null }) {
@@ -649,15 +722,215 @@ const commands = {
     done?.(response);
   },
 };
+// MCP. One command does what one tool asks for, and every reply says what the page did meanwhile.
+
+const mcpRefs = new Map(); // The host's number for an element in its latest listing.
+const webStorage = { local: window.localStorage, session: window.sessionStorage };
+const { key: keyAt, getItem, setItem, clear: clearItems } = Storage.prototype; // As they are before a page can replace them.
+function stored() {
+  const read = area => Array.from({ length: area.length }, (_, i) => { const k = keyAt.call(area, i); return [k, getItem.call(area, k)]; });
+  return { local: new Map(read(webStorage.local)), session: new Map(read(webStorage.session)) };
+}
+/** Replaces both areas with what the host has. */
+function putStorage(storage) {
+  for (const name of ['local', 'session']) {
+    clearItems.call(webStorage[name]);
+    for (const [k, value] of storage[name]) setItem.call(webStorage[name], k, value);
+  }
+  mcpGiven = mcpTaken = { ...mcpTaken, storage: stored() };
+}
+/** What the page did to an area: [key, new value or null]. The host merges that, since other tabs may use the area too. */
+const storageChanges = (old, now) => [...[...now].filter(([k, value]) => old.get(k) !== value), ...[...old.keys()].filter(k => !now.has(k)).map(k => [k, null])];
+const mcpNothing = { html: null, version: -1, state: '', console: 0, network: 0, storage: { local: new Map(), session: new Map() } };
+let mcpTaken = mcpNothing, mcpGiven = mcpNothing; // What the host has, and what the last reply said.
+
+/** Text for a result, as the tools print it. A number always has a point or an exponent. */
+function shown(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const size = Math.abs(value);
+    if (size >= 1e16 || size !== 0 && size < 1e-5) return value.toExponential();
+    return Number.isInteger(value) ? `${value}.0` : `${value}`;
+  }
+  if (typeof value === 'function') return `${value}`;
+  if (typeof value === 'symbol') return '';
+  if (typeof value === 'bigint') return 'null';
+  try {
+    const text = JSON.stringify(value, null, 2) ?? 'null';
+    return text[0] === '"' ? JSON.parse(text) : text; // Such as a Date.
+  } catch { return describe(value); }
+}
+class ToolError extends Error {}
+const refuse = message => { throw new ToolError(message); };
+/** The element that a tool names by ref or selector. */
+function seek({ ref, selector, label, problem }) {
+  if (problem) refuse(problem);
+  if (ref !== undefined) {
+    const element = mcpRefs.get(ref);
+    return element?.isConnected ? element : refuse(`stale ref '${label}'; call browser_snapshot to refresh the ref table`);
+  }
+  let found = null;
+  try { found = document.querySelector(selector); } catch { /* A bad selector finds nothing. */ }
+  return found;
+}
+const seekOne = at => seek(at) ?? refuse(`Element not found: ${at.selector}`);
+const hasValue = e => e instanceof HTMLInputElement && lower(e.type) !== 'file' || e instanceof HTMLTextAreaElement;
+const optionFor = (element, wanted) => {
+  const options = element instanceof HTMLSelectElement ? element.options : [];
+  return options.find(o => o.value === wanted) ?? options.find(o => o.text === wanted.trim());
+};
+const choose = (element, option) => { if (element.multiple) option.selected = true; else element.selectedIndex = element.options.indexOf(option); };
+function putText(element, text, more) {
+  if (hasValue(element)) element.value = more ? element.value + text : text;
+  else if (isEditable(element)) { if (more) element.append(text); else element.textContent = text; }
+  else if (element instanceof HTMLSelectElement && !more) choose(element, optionFor(element, text) ?? refuse(`Option not found: ${text}`));
+  else refuse(`${element.localName} is not a form field`);
+}
+const changed = element => { for (const type of ['input', 'change']) fire(element, new Event(type, { bubbles: true })); };
+function fillField({ kind, value, ...at }) {
+  const element = seek(at) ?? refuse(`${at.selector}: error:not found`);
+  const name = at.label ?? at.selector;
+  if (kind === 'check' || kind === 'uncheck') {
+    if (!(element instanceof HTMLInputElement) || !/^(checkbox|radio)$/i.test(element.type)) refuse(`${name}: error:not a checkbox`);
+    if (element.checked === (kind === 'check')) return;
+    element.checked = kind === 'check';
+    if (element.checked && lower(element.type) === 'radio' && element.name) {
+      for (const e of document.querySelectorAll('input[type=radio i]')) {
+        if (e !== element && e.name === element.name && ownerOf(e) === ownerOf(element)) e.checked = false;
+      }
+    }
+  } else if (kind === 'select') choose(element, optionFor(element, value) ?? refuse(`${name}: error:no matching option`));
+  else {
+    try { putText(element, value, false); } catch (e) { throw e instanceof ToolError ? new ToolError(`${name}: error:${e.message}`) : e; }
+  }
+  changed(element);
+}
+const mcpTools = {
+  __proto__: null,
+  none() { return ''; },
+  store({ storage }) { putStorage(storage); return ''; },
+  eval({ expression: source, key: name }) {
+    const value = runScript(`${source}`, 'expression');
+    if (typeof value?.then !== 'function') return shown(value);
+    promises.set(awaited = name, null);
+    const done = field => result => { if (promises.has(name)) promises.set(name, { [field]: field === 'text' || typeof result === 'number' ? shown(result) : describe(result) }); };
+    Promise.resolve(value).then(done('text'), done('failed'));
+  },
+  await(command) { commands.await(command); },
+  forget(command) { commands.forget(command); },
+  /** Whether an expression is true. One that throws is not true yet, unless it can never compile. */
+  test({ expression: source }) {
+    try { return runScript(`${source}`, 'expression') ? 'yes' : 'no'; } catch (e) {
+      if (e instanceof SyntaxError) try { runScript(`if (0) {${source}\n}`, 'expression'); } catch { refuse(`Uncaught ${describe(e)}`); }
+      return 'no';
+    }
+  },
+  click({ at }) { seekOne(at).click(); },
+  fill({ at, value }) { const element = seekOne(at); putText(element, value, false); changed(element); },
+  type({ at, value }) { const element = seekOne(at); putText(element, value, true); fire(element, new Event('input', { bubbles: true })); },
+  key({ at, value }) {
+    const element = at ? seek(at) ?? refuse('Element not found for key press') : document;
+    for (const type of ['keydown', 'keyup']) plainDispatch.call(element, new KeyboardEvent(type, { bubbles: true, key: value }));
+  },
+  select({ at, value }) {
+    const element = seekOne(at);
+    choose(element, optionFor(element, value) ?? refuse(`Option not found: ${value}`));
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  },
+  form({ fields, submit }) {
+    const problems = [];
+    let filled = 0;
+    for (const field of fields) {
+      try { fillField(field); filled++; } catch (e) { if (!(e instanceof ToolError)) throw e; problems.push(e.message); }
+    }
+    if (problems.length) refuse(`Filled ${filled} fields; not submitted. Errors: ${problems.join('; ')}`);
+    if (submit) (seek(submit) ?? refuse(`Submit target not found: ${submit.selector}`)).click();
+    return `Filled ${filled} fields.`;
+  },
+  scroll({ at, direction, amount }) {
+    if (at) {
+      seekOne(at).scrollIntoView({ block: 'center' });
+      return `Scrolled element into view. ${JSON.stringify(scrolled)}`;
+    }
+    const down = amount ?? view.height, across = amount ?? view.width;
+    if (direction === 'top') scrollPage(scrolled.x, 0);
+    else if (direction === 'bottom') scrollPage(scrolled.x, pageSize().height);
+    else scrollBy(...{ up: [0, -down], down: [0, down], left: [-across, 0], right: [across, 0] }[direction]);
+    return `Scrolled ${direction}. ${JSON.stringify({ ...scrolled, max_y: pageSize().height, viewport_h: view.height })}`;
+  },
+};
+function mcp(command) {
+  // The host has the last reply, unless it asks for `full` because that reply was lost.
+  if (command.full) mcpGiven = mcpTaken = { ...mcpTaken, html: null, version: -1 };
+  else mcpTaken = mcpGiven;
+  mcpRefs.clear();
+  const all = idsIn(0);
+  if (command.total === all.length) for (const [number, at] of command.refs) mcpRefs.set(number, wrap(all[at]));
+  answer.finish = mcpReply;
+  try { answer.text = mcpTools[command.do](command); } catch (e) { answer.failed = typeof e === 'number' ? shown(e) : describe(e instanceof ToolError ? e.message : e); }
+}
+/** Field values that scripts or tools set, which the HTML lacks: [id, attribute, value or null, old]. */
+function fieldState() {
+  const state = [], differs = (id, name, now) => { const old = attrOf(id, name); if (now !== old) state.push([id, name, now, old]); };
+  for (const id of idsIn(0, 'input')) {
+    const element = wrap(id), kind = lower(element.type);
+    if (kind === 'checkbox' || kind === 'radio') { if (inputChecked(element) !== element.hasAttribute('checked')) differs(id, 'checked', inputChecked(element) ? '' : null); }
+    else if (kind !== 'password' && element.value !== element.defaultValue) differs(id, 'value', element.value);
+  }
+  for (const id of idsIn(0, 'option')) {
+    const element = wrap(id);
+    if (optionSelected(element) !== element.hasAttribute('selected')) differs(id, 'selected', optionSelected(element) ? '' : null);
+  }
+  for (const id of idsIn(0, 'textarea')) if (wrap(id).value !== wrap(id).textContent) state.push([id, '', wrap(id).value, null]);
+  return state;
+}
+/** The document with current field values written into it. The page itself never sees that. */
+function mcpHtml(state) {
+  // dom() rather than call(), so that this does not count as a change.
+  const write = (id, name, value) => { dom(value === null ? 'removeAttr' : 'setAttr', id, 0, NONE, name, value ?? ''); };
+  const mark = `ichor-${Math.random().toString(36).slice(2)}`, areas = state.filter(([, name]) => name === '');
+  const attributes = state.filter(([, name]) => name !== '');
+  try {
+    for (const [id, name, value] of attributes) write(id, name, value);
+    for (const [i, [id]] of areas.entries()) write(id, mark, `${i}`);
+    let html = '<!DOCTYPE html>\n' + dom('inner', 0, 0, NONE, '', '');
+    for (const [i, [, , value]] of areas.entries()) {
+      const tag = ` ${mark}="${i}">`, from = html.indexOf(tag), to = html.indexOf('</textarea>', from);
+      if (from >= 0 && to >= 0) html = `${html.slice(0, from)}>\n${value.replace(/&/g, '&amp;').replace(/</g, '&lt;')}${html.slice(to)}`;
+    }
+    return html;
+  } finally {
+    for (const [id, name, , old] of attributes) write(id, name, old);
+    for (const [id] of areas) write(id, mark, null);
+  }
+}
+function mcpReply() {
+  const fieldValues = fieldState(), state = JSON.stringify(fieldValues);
+  const same = mcpGiven.html !== null && mcpGiven.version === version && mcpGiven.state === state;
+  const html = same ? mcpGiven.html : mcpHtml(fieldValues);
+  const all = idsIn(0), at = mcpRefs.size ? new Map(all.map((id, i) => [id, i])) : null;
+  const refs = [...mcpRefs].map(([number, e]) => [number, at.get(idOf(e))]).filter(([, i]) => i !== undefined);
+  const since = (entries, seen) => entries.count > seen ? entries.list.slice(seen - entries.count) : [];
+  const { text = '', failed = answer.refused ?? null } = answer;
+  const storage = stored(), local = storageChanges(mcpTaken.storage.local, storage.local), session = storageChanges(mcpTaken.storage.session, storage.session);
+  const reply = { text, failed, html: html === mcpTaken.html ? null : html, refs, total: all.length,
+    console: since(consoleLog, mcpTaken.console), network: since(network, mcpTaken.network), local, session };
+  mcpGiven = { html, version, state, console: consoleLog.count, network: network.count, storage };
+  return JSON.stringify(reply);
+}
+commands.mcp = mcp;
+commands.open = ({ storage, cdp }) => { if (storage) putStorage(storage); if (cdp) arrive(cdp); prepare(); };
 function runTimers() {
   const end = Date.now() + TIMER_BUDGET_MS;
   while (Date.now() < end && nextTimer(realTime()));
 }
 return text => {
   const command = JSON.parse(text);
+  if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, html: null, version, requests: [], timer: null });
   // A response continues the command that asked for it, so its result stays in the reply.
   if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; awaited = null; }
   for (const side of ['width', 'height']) if (command[side] > 0) view[side] = command[side];
+  mediaChanged();
   clock = Math.max(clock, realTime());
   try {
     if (!commands[command.op]) throw new Error('unknown command');
@@ -675,9 +948,11 @@ return text => {
   answer.errors.push(...failures.splice(0).map(describe));
   let next = null;
   for (const timer of timers.values()) next = Math.min(next ?? Infinity, Math.max(0, Math.ceil(timer.due - realTime())));
-  const { value, ...rest } = answer;
+  const { finish, value: result, ...rest } = answer;
+  const value = finish ? finish() : result;
+  if (finish) Object.assign(rest, { type: 'object', text: undefined }); // The text is in the value.
   const html = command.known === version ? null : '<!DOCTYPE html>\n' + call('inner', 0);
-  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, html, version, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next });
+  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, html, version, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next, news: news() });
   return `{"value":${value},${reply.slice(1)}`;
 };
 }

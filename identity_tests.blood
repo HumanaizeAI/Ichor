@@ -12,17 +12,25 @@ test "identity user agents stay safe as a header" {
     for agent in ["", "  ", "a\r\nCookie: b", "a\tb", "é"] { assert !identity_agent_ok(agent) }
 }
 
-test "identity files saved before profiles existed still load" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/d")?
-        std.sys.Fs.write("/d/identities.json", std.bytes.of_str("{\"identities\":[{\"name\":\"old\",\"user_agent\":\"Old/1\"}]}"))?
-        match move identity_load("/d") {
-            .Ok(all) => {
-                assert all.len() == 1
-                assert all[0].user_agent == .Some("Old/1")
-                assert all[0].profile is .None
-            },
-            .Err(reason) => { assert reason == "" },
-        }
+priv fn identity_try(args: [str], agent: str, force: bool) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    identity_run(args, agent, .None, force)
+}
+
+test "identity add, show and remove use one folder for each name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/h")
+        let folder = "/h/.config/ichor/identities/ann"
+        let saved = "Saved identity \"ann\" to $folder/identity.json\n"
+        assert identity_try(["add", "ann"], "a/1", false) == .Ok(saved.clone())
+        assert identity_try(["add", "ann"], "b/2", false) is .Err(_)
+        assert identity_agent("ann") == .Ok("a/1")
+        assert identity_try(["add", "ann"], "b/2", true) == .Ok(saved.clone())
+        assert identity_agent("ann") == .Ok("b/2")
+        assert identity_try(["show", "ann"], "", false) == .Ok(
+            "{\n  \"user_agent\": \"b/2\",\n  \"config\": \"$folder/identity.json\",\n  \"storage_dir\": \"$folder/storage\",\n  \"has_cookies\": false\n}\n")
+        assert identity_try(["remove", "ann"], "", false) == .Ok("Removed identity \"ann\"\n")
+        assert identity_try(["show", "ann"], "", false) is .Err(_)
+        assert identity_try(["list"], "", false) == .Ok("")
     }
 }

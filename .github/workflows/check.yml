@@ -34,6 +34,7 @@ jobs:
         if: failure()
         run: git diff -- tests/regressions.json
   # The opt-in V8 build, linked to Homebrew's node.
+  # make check-live also compares it with the recorded Obscura contract, see scripts/gate.py parity.
   live:
     runs-on: macos-15
     timeout-minutes: 20
@@ -50,7 +51,7 @@ jobs:
         run: |
           brew install node || true
           brew link --overwrite node
-      - run: make check-live
+      - run: make lint-live
       - name: Newly required regression tests, commit this patch with the fix
         if: failure()
         run: git diff -- tests/regressions.json

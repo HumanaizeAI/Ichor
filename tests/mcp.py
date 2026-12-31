@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""MCP stdio integration tests against loopback fixtures. Set CLI_BIN to test another build.
+"""MCP stdio integration tests against loopback fixtures. Set CLI_BIN to test another build,
+and add --live for the V8 one.
 
 A failed method is added to tests/regressions.json, see scripts/gate.py.
 """
@@ -16,14 +17,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 import cli
 
 TOOLS = {"browser_" + name for name in
          ("navigate", "back", "forward", "reload", "close", "snapshot", "markdown", "links", "search",
-          "interactive_elements", "detect_forms", "count", "get_attribute", "extract", "screenshot")}
+          "interactive_elements", "detect_forms", "count", "get_attribute", "extract", "screenshot",
+          "tab_list", "tab_new", "tab_switch", "tab_close", "pdf", "get_cookies", "set_cookie", "clear_cookies",
+          "storage_state", "set_storage_state", "wait_for", "wait_for_text", "network_requests")}
 DEEP = "<div>" * 200
+BLANK = "URL: about:blank\nTitle: \n\n"
 FORM = f"""<title>Form</title><base href="/app/"><a href="x">Go</a><a>no</a><div hidden><a href="h">hid</a></div>
 <div aria-hidden="true"><button>gone</button></div><b id="who">Named</b><button aria-labelledby="who">x</button>
 <form id="f" action="go" method="POST"><label for="q">Query <i>text</i></label><input id="q" name="q" value="v" required>
@@ -49,7 +54,31 @@ ref=e1-2 a "link" role=link
 ref=e1-3 a "Example" role=link
 Site header\n\nHome\n\n\nCafé & tea\n\nA bold and soft link.\n\n\nOne\n\nTwo\n\n\n\nFirst\n\n\n\nQuoted\n\n\n
 KeyValue\n\nExample"""
+SCRIPT = ("<title>Old</title><p id=mark>static</p><script>document.title = 'Ran'; "
+          "document.getElementById('mark').textContent = 'ran'</script>")
+STORE = """<title>Store</title><input id=row><button id=save>Save</button><ul></ul><script>console.log('ready');
+document.getElementById('save').addEventListener('click', () => {
+  const row = document.createElement('li');
+  row.textContent = document.getElementById('row').value;
+  document.querySelector('ul').appendChild(row);
+  localStorage.setItem('row', row.textContent);
+});</script>"""
+# {port} becomes the server's own, so localhost is another origin on the same server.
+ASSETS = """<title>Assets</title><base href="/assets/"><img src="z.png"><link rel="Alternate StyleSheet" href="b.css#x">
+<link rel=stylesheet href="a.css"><link rel=icon href="icon.png"><link rel=preload as=style href="early.css">
+<img src="/assets/gone.png"><img src="z.png#again"><img src="moved.png"><img src=""><img><img src="cookie.png">
+<img src="data:image/png;base64,AA"><img src="http://localhost:{port}/assets/other.png"><img src="http://[bad">
+<img src="http://u:p@127.0.0.1:{port}/assets/login.png"><img src="ftp://127.0.0.1/x.png">
+<noscript><img src="noscript.png"></noscript><template><img src="template.png"></template>"""
 PAGES = {
+    "/assets/a.css": "p { color: red }",
+    "/assets/b.css": "é",
+    "/assets/z.png": "png",
+    "/assets/cookie.png": "ok",
+    "/hang": "<title>Hang</title>" + "".join(f'<link rel=stylesheet href="/assets/hang.css?{n}">' for n in range(3)),
+    "/crowd": "<title>Crowd</title>" + "".join(f'<img src="/assets/z.png?{n}">' for n in range(100)),
+    "/script": SCRIPT,
+    "/store": STORE,
     "/links": '<title>Links</title><base href="/dir/"><a href="a">A\n  b</a><a>none</a>'
               '<a href="https://example.org/x">out</a>',
     "/long": "<title>Long</title><p>" + "é" * 5000 + "</p>",
@@ -65,20 +94,39 @@ PAGES = {
 class McpHandler(cli.Handler):
     def do_GET(self):
         self.server.paths.append(self.path)
+        if self.path == "/assets/cookie.png":
+            self.server.sent = self.headers.get("Cookie")
         kind, body = "text/html; charset=utf-8", PAGES.get(self.path)
         if self.path == "/plain":
             kind, body = "text/plain", "1 <b> 2"
         elif self.path == "/changing":
             number = self.server.paths.count(self.path)
             body = f"<title>N{number}</title>" + f"<p id='n{number}' class='x' data-n='{number}'>{number}</p>" * number
+        elif self.path == "/cookies":  # Shows what the client sent.
+            kind, body = "text/plain", self.headers.get("Cookie") or "none"
+        elif self.path == "/assets/moved.png":
+            self.send_response(302)
+            self.send_header("Location", "/assets/target.png")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         elif self.path == "/image":
             kind, body = "image/png", "png"
+        if self.path == "/assets":
+            body = ASSETS.replace("{port}", str(self.server.server_port))
+        elif self.path.startswith("/assets/hang.css?"):
+            self.server.stop.wait(30)
+            return
+        elif self.path.startswith("/assets/z.png?"):
+            body = "png"
         if body is None:
             return super().do_GET()
         data = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
+        if self.path in ("/cookies", "/assets"):
+            self.send_header("Set-Cookie", "sid=1; HttpOnly")
         self.end_headers()
         self.wfile.write(data)
 
@@ -202,34 +250,55 @@ class HttpClient:
         return json.loads(reply)
 
 
-class McpTests(unittest.TestCase):
+class McpCase(unittest.TestCase):
+    """A fixture server, and helpers that call tools on either transport."""
+
     maxDiff = None
 
     @classmethod
     def setUpClass(cls):
         cls.server = cli.Server(("127.0.0.1", 0), McpHandler)
         cls.server.paths = []
+        cls.server.stop = threading.Event()
         cls.base = f"http://127.0.0.1:{cls.server.server_port}"
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
+        cls.server.stop.set()
         cls.server.shutdown()
         cls.server.server_close()
-
-    def setUp(self):
-        self.client = self.start("--allow-private-network")
 
     def start(self, *args):
         client = Client(*args)
         self.addCleanup(client.stop)
         return client
 
-    def call(self, name, client=None, **arguments):
+    def call(self, name, /, client=None, **arguments):
         reply = (client or self.client).request("tools/call", name="browser_" + name, arguments=arguments)
         result = reply["result"]
         self.assertEqual([item["type"] for item in result["content"]], ["text"])
         return result["isError"], result["content"][0]["text"]
+
+    def serve(self, *args):
+        server = HttpServer(*args)
+        self.addCleanup(server.stop)
+        return server
+
+    def clients(self, *args):
+        """The same session on stdio and on HTTP."""
+        return self.start(*args), HttpClient(self.serve(*args))
+
+    def loads_page_only(self, *args):
+        for client in self.clients("--allow-private-network", *args):
+            self.server.paths.clear()
+            self.assertFalse(self.call("navigate", client=client, url=self.base + "/assets")[0])
+            self.assertEqual(self.server.paths, ["/assets"])
+
+
+class McpTests(McpCase):
+    def setUp(self):
+        self.client = self.start("--allow-private-network")
 
     def ok(self, name, **arguments):
         failed, text = self.call(name, **arguments)
@@ -261,18 +330,13 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.client.finish(), (0, b"", b""))
 
     def test_slim_lists_fewer_tools_but_runs_all(self):
-        slim = {"browser_" + name for name in ("navigate", "snapshot", "markdown", "close", "screenshot")}
+        slim = {"browser_" + name for name in ("navigate", "snapshot", "markdown", "close", "screenshot", "wait_for")}
         for client in (self.start("--slim", "--allow-private-network"), HttpClient(self.serve("--slim", "--allow-private-network"))):
             with self.subTest(client=type(client).__name__):
                 tools = client.request("tools/list")["result"]["tools"]
                 self.assertEqual({tool["name"] for tool in tools}, slim)
                 self.assertFalse(self.call("navigate", client=client, url=self.base + "/form")[0])
                 self.assertEqual(self.call("count", client=client, selector="li.r"), (False, "2"))
-
-    def serve(self, *args):
-        server = HttpServer(*args)
-        self.addCleanup(server.stop)
-        return server
 
     def test_http_session_lifecycle(self):
         server = self.serve()
@@ -299,7 +363,9 @@ class McpTests(unittest.TestCase):
         self.assertNotEqual(one.session, two.session)
         self.assertFalse(self.call("navigate", client=one, url=self.base + "/form")[0])
         ref = self.call("interactive_elements", client=one)[1].split(" ")[0].removeprefix("ref=")
-        for name, arguments in (("snapshot", {}), ("back", {}), ("reload", {}), ("screenshot", {}),
+        # The other client sees an empty page of its own.
+        self.assertEqual(self.call("snapshot", client=two), (False, BLANK))
+        for name, arguments in (("back", {}), ("reload", {}), ("screenshot", {}),
                                 ("get_attribute", {"ref": ref, "attribute": "href"})):
             with self.subTest(name=name):
                 failed, text = self.call(name, client=two, **arguments)
@@ -312,7 +378,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(server.send(method="DELETE", session=two.session)[0], 204)
         self.assertIn("Title: Form", self.call("snapshot", client=one)[1])
         # A new client starts empty, even on a slot another client used.
-        self.assertTrue(self.call("snapshot", client=HttpClient(server))[0])
+        self.assertEqual(self.call("snapshot", client=HttpClient(server)), (False, BLANK))
         # No session, a wrong one or a near miss reaches nobody's page.
         call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": {"name": "browser_snapshot"}}).encode()
@@ -514,7 +580,8 @@ div "odd" role=generic""".splitlines()
         self.ok("navigate", url=self.base + "/form")
         self.assertEqual(self.ok("count", selector=".x"), "0")
         self.ok("close")
-        self.fails("no page is open", "count", selector=".x")
+        self.assertEqual(self.ok("count", selector=".x"), "0")
+        self.fails("no page is open", "screenshot")
 
     def test_http_clients_do_not_share_parsed_pages(self):
         self.server.paths.clear()
@@ -526,7 +593,7 @@ div "odd" role=generic""".splitlines()
             for number, client in enumerate(clients, 1):
                 self.assert_page(number, client)
         self.call("close", client=clients[0])
-        self.assertTrue(self.call("count", client=clients[0], selector=".x")[0])
+        self.assertEqual(self.call("count", client=clients[0], selector=".x"), (False, "0"))
         self.assert_page(3, clients[2])
 
     def test_detect_forms(self):
@@ -554,6 +621,7 @@ div "odd" role=generic""".splitlines()
         self.ok("navigate", url=self.base + "/form")
         self.assertEqual(self.ok("count", selector="li.r"), "2")
         self.assertEqual(self.ok("count", selector="video"), "0")
+        self.assertEqual(self.ok("count", selector="li["), "0")
         self.assertEqual(self.ok("get_attribute", selector="a", attribute="href"), "x")
         self.assertEqual(self.ok("get_attribute", selector="a", attribute="title"), "")
         self.assertEqual(self.ok("get_attribute", selector="#who", attribute="id", max_chars=3), "who")
@@ -562,7 +630,7 @@ div "odd" role=generic""".splitlines()
                                          "at": "a[href='x']", "none": "video", "empty[]": "video"})
         self.assertEqual(json.loads(got), {"rows": ["1", "2"], "one": "1", "to": "x", "names": ["q", "h", "c"],
                                            "at": "Go", "none": None, "empty": []})
-        for name, arguments in (("count", {"selector": "li["}), ("extract", {"schema": {"a": "li["}}),
+        for name, arguments in (("extract", {"schema": {"a": "li["}}),
                                 ("get_attribute", {"selector": "li[", "attribute": "id"})):
             with self.subTest(name=name):
                 self.fails("invalid selector", name, **arguments)
@@ -607,7 +675,8 @@ div "odd" role=generic""".splitlines()
         self.fails("page is not text", "navigate", url=self.base + "/image")
 
     def test_history_reload_and_close(self):
-        self.fails("no page is open", "snapshot")
+        self.assertEqual(self.ok("snapshot"), BLANK)
+        self.assertEqual(self.ok("tab_list"), '* tab-1  about:blank  ""')
         self.assertEqual(self.call("reload"), (True, "Error: Nothing to reload."))
         self.fails("No previous page in history.", "back")
         for path in ("/links", "/long", "/docs/article"):
@@ -624,8 +693,104 @@ div "odd" role=generic""".splitlines()
         self.fails("No forward page in history.", "forward")
         self.assertIn("/long", self.ok("back"))
         self.assertEqual(self.ok("close"), "All browser tabs closed.")
-        self.fails("no page is open", "markdown")
+        self.assertEqual(self.ok("markdown"), "")
         self.fails("No previous page in history.", "back")
+
+    def test_tabs(self):
+        """Each transport drives the same browser: tabs have their own page and history, and IDs are never reused."""
+        links, long = self.base + "/links", self.base + "/long"
+        for client in (self.client, HttpClient(self.serve("--allow-private-network"))):
+            with self.subTest(client=type(client).__name__):
+                call = lambda tool, /, **arguments: self.call(tool, client=client, **arguments)
+                self.assertEqual(call("tab_list"), (False, "No tabs open."))
+                self.assertEqual(call("tab_close"), (True, "Error: No tab to close"))
+                self.assertFalse(call("navigate", url=links)[0])
+                self.assertEqual(call("tab_new", url=long), (False, f"Opened tab-2 and navigated to {long}"))
+                self.assertEqual(call("tab_list")[1], f'  tab-1  {links}  "Links"\n* tab-2  {long}  "Long"')
+                self.assertEqual(call("back"), (True, "Error: No previous page in history."))
+                self.assertFalse(call("navigate", url=self.base + "/form")[0])
+                self.assertEqual(call("tab_switch", tab_id="tab-1"), (False, "Active tab: tab-1"))
+                self.assertIn("Title: Links", call("snapshot")[1])
+                self.assertEqual(call("back"), (True, "Error: No previous page in history."))
+                self.assertEqual(call("get_attribute", ref="e1-1", attribute="href"), (False, "a"))
+                self.assertEqual(call("tab_new"), (False, "Opened tab-3 (about:blank)."))
+                self.assertTrue(call("get_attribute", ref="e1-1", attribute="href")[0])
+                self.assertEqual(call("snapshot")[1].rstrip(), "URL: about:blank\nTitle:")
+                self.assertEqual(call("count", selector="*"), (False, "0"))
+                self.assertEqual(call("reload"), (True, "Error: Nothing to reload."))
+                self.assertEqual(call("tab_close", tab_id="tab-1"), (False, "Closed tab-1. Active tab now tab-3."))
+                self.assertEqual(call("tab_close"), (False, "Closed tab-3. Active tab now tab-2."))
+                self.assertEqual(call("back"), (False, f"Back to {long}"))
+                self.assertEqual(call("tab_close"), (False, "Closed tab-2. No tabs remain."))
+                self.assertFalse(call("navigate", url=links)[0])
+                self.assertEqual(call("tab_list")[1], f'* tab-4  {links}  "Links"')
+                self.assertEqual(call("close"), (False, "All browser tabs closed."))
+                self.assertEqual(call("tab_list"), (False, "No tabs open."))
+
+    def test_tab_arguments_and_failures(self):
+        self.ok("navigate", url=self.base + "/links")
+        for name, arguments, reason in (("tab_switch", {}, "Missing tab_id parameter"),
+                                        ("tab_switch", {"tab_id": 1}, "tab_id must be"),
+                                        ("tab_switch", {"tab_id": "nope"}, "No such tab: nope"),
+                                        ("tab_close", {"tab_id": "tab-01"}, "No such tab: tab-01"),
+                                        ("tab_new", {"url": 5}, "url must be"),
+                                        ("tab_new", {"url": f"file:///{cli.SECRET}"}, "invalid HTTP or HTTPS URL")):
+            with self.subTest(name=name, arguments=arguments):
+                self.fails(reason, name, **arguments)
+        # The tab stays open when its page fails to load.
+        self.assertEqual(self.ok("tab_list"), f'  tab-1  {self.base}/links  "Links"\n* tab-2  about:blank  ""')
+        for _ in range(14):
+            self.ok("tab_new")
+        self.fails("too many tabs", "tab_new")
+        self.ok("tab_close")
+        self.ok("tab_new", url="about:blank")
+
+    def test_cookies_follow_the_session(self):
+        """Tabs of one client share cookies, other clients never see them, and closing tabs keeps them."""
+        page = self.base + "/cookies"
+        server = self.serve("--allow-private-network")
+        other = HttpClient(server)
+        for client in (self.client, HttpClient(server)):
+            with self.subTest(client=type(client).__name__):
+                call = lambda tool, /, **arguments: self.call(tool, client=client, **arguments)
+                self.assertEqual(call("get_cookies"), (False, "No cookies."))
+                self.assertFalse(call("set_cookie", name="a", value="b", domain="127.0.0.1")[0])
+                self.assertFalse(call("tab_new", url=page)[0])
+                self.assertTrue(call("snapshot")[1].endswith("\na=b"))
+                self.assertFalse(call("tab_new", url=page)[0])
+                self.assertEqual(set(call("snapshot")[1].split("\n")[-1].split("; ")), {"a=b", "sid=1"})
+                state = json.loads(call("storage_state")[1])
+                self.assertEqual({cookie["name"] for cookie in state["cookies"]}, {"a", "sid"})
+                self.assertFalse(call("close")[0])
+                self.assertIn('"sid"', call("get_cookies")[1])
+                self.assertFalse(call("clear_cookies")[0])
+                self.assertFalse(call("navigate", url=page)[0])
+                self.assertTrue(call("snapshot")[1].endswith("\nnone"))
+                self.assertFalse(call("clear_cookies")[0])
+                self.assertFalse(call("set_storage_state", state=state)[0])
+                self.assertFalse(call("reload")[0])
+                self.assertEqual(set(call("snapshot")[1].split("\n")[-1].split("; ")), {"a=b", "sid=1"})
+        self.assertEqual(self.call("get_cookies", client=other), (False, "No cookies."))
+        self.assertFalse(self.call("navigate", client=other, url=page)[0])
+        self.assertTrue(self.call("snapshot", client=other)[1].endswith("\nnone"))
+
+    def test_pdf(self):
+        self.fails("no page is open", "pdf")
+        for client in (self.client, HttpClient(self.serve("--allow-private-network"))):
+            with self.subTest(client=type(client).__name__):
+                self.assertFalse(self.call("navigate", client=client, url=self.base + "/links")[0])
+                result = client.request("tools/call", name="browser_pdf", arguments={"landscape": True})["result"]
+                self.assertFalse(result["isError"])
+                (item,) = result["content"]
+                self.assertEqual((item["type"], item["resource"]["mimeType"]), ("resource", "application/pdf"))
+                self.assertTrue(base64.b64decode(item["resource"]["blob"], validate=True).startswith(b"%PDF-"))
+
+    def test_http_clients_do_not_share_tabs(self):
+        server = self.serve("--allow-private-network")
+        first, second = HttpClient(server), HttpClient(server)
+        self.assertFalse(self.call("navigate", client=first, url=self.base + "/links")[0])
+        self.assertEqual(self.call("tab_list", client=second), (False, "No tabs open."))
+        self.assertTrue(self.call("tab_switch", client=second, tab_id="tab-1")[0])
 
     def test_history_is_bounded(self):
         for number in range(52):
@@ -662,6 +827,9 @@ div "odd" role=generic""".splitlines()
     def test_bad_arguments(self):
         self.fails("Missing url parameter", "navigate")
         self.fails("url must be", "navigate", url=7)
+        self.fails("waitUntil must be", "navigate", url=self.base + "/links", waitUntil="idle")
+        self.ok("navigate", url=self.base + "/links", waitUntil="networkidle0")
+        self.ok("close")
         self.ok("navigate", url=self.base + "/links")
         for name, arguments, reason in (("snapshot", {"max_chars": -1}, "max_chars must be"),
                                         ("markdown", {"max_chars": "9"}, "max_chars must be"),
@@ -694,7 +862,7 @@ div "odd" role=generic""".splitlines()
         self.error(b'{"jsonrpc":"2.0","id":null,"method":"ping"}', -32600)
         self.error(b'{"jsonrpc":"2.0","id":"a\\"b","method":"nope"}', -32601, 'a"b')
         self.error(b'{"jsonrpc":"2.0","id":5,"method":"tools/call"}', -32602, 5)
-        self.error(b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"browser_click"}}', -32602, 6)
+        self.error(b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"browser_nope"}}', -32602, 6)
         self.error(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_close","arguments":[]}}',
                    -32602, 7)
         big = 2**64 + 1
@@ -731,11 +899,137 @@ div "odd" role=generic""".splitlines()
         self.client.send(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
         self.assertEqual(self.client.process.wait(20), 0)
 
+    def test_pages_load_no_assets_by_default(self):
+        self.loads_page_only()
+
+
+class McpStaticTests(McpCase):
+    live = False  # scripts/gate.py runs this on the normal build only.
+
+    def test_page_scripts_need_the_v8_build(self):
+        for args in ((), ("--http", "--port", "0")):
+            code, out, err = self.start(*args, "--allow-private-network", "--trusted-origin", self.base).finish()
+            self.assertEqual((code, out), (2, b""))
+            self.assertIn(b"needs the opt-in V8 build", err)
+
+
+class McpScriptTests(McpCase):
+    live = True  # And this on the V8 build only.
+
+    def setUp(self):
+        self.trusted = ("--allow-private-network", "--trusted-origin", self.base)
+
+    def test_scripts_run_only_on_the_trusted_origin(self):
+        for client in self.clients(*self.trusted):
+            title = f'Navigated to {self.base}/script — "Ran"'
+            self.assertEqual(self.call("navigate", client=client, url=self.base + "/script"), (False, title))
+            self.assertIn("\nran", self.call("snapshot", client=client)[1])
+            tools = {tool["name"] for tool in client.request("tools/list")["result"]["tools"]}
+            self.assertLessEqual({"browser_click", "browser_evaluate"} | TOOLS, tools)
+        for client in self.clients("--allow-private-network", "--trusted-origin", "http://127.0.0.1:1"):
+            self.assertIn('"Old"', self.call("navigate", client=client, url=self.base + "/script")[1])
+            self.assertIn("static", self.call("snapshot", client=client)[1])
+
+    def test_tools_drive_the_page(self):
+        for client in self.clients(*self.trusted):
+            call = lambda tool, /, **arguments: self.call(tool, client=client, **arguments)
+            value = lambda expression: call("evaluate", expression=expression)
+            self.assertFalse(call("navigate", url=self.base + "/store")[0])
+            self.assertEqual(call("console_messages"), (False, "[log] ready"))
+            ref = call("interactive_elements")[1].split(" ")[0].removeprefix("ref=")
+            self.assertEqual(call("fill", ref=ref, value="tea")[0], False)
+            self.assertEqual(call("click", selector="#save")[0], False)
+            # Reading tools see what the scripts did.
+            self.assertEqual(call("count", selector="li"), (False, "1"))
+            self.assertEqual(call("extract", schema={"row": "li"}), (False, '{\n  "row": "tea"\n}'))
+            self.assertEqual(value("localStorage.getItem('row')"), (False, "tea"))
+            # A ref does not survive a switch of tabs, and tabs do not share scripts.
+            self.assertFalse(call("tab_new", url=self.base + "/store")[0])
+            self.assertTrue(call("fill", ref=ref, value="x")[0])
+            self.assertEqual(value("document.querySelectorAll('li').length")[0], False)
+            self.assertEqual(call("count", selector="li"), (False, "0"))
+            self.assertFalse(call("tab_switch", tab_id="tab-1")[0])
+            self.assertEqual(call("count", selector="li"), (False, "1"))
+
+    def test_storage_state_covers_open_pages(self):
+        for client in self.clients(*self.trusted):
+            call = lambda tool, /, **arguments: self.call(tool, client=client, **arguments)
+            value = lambda expression: call("evaluate", expression=expression)
+            self.assertFalse(call("navigate", url=self.base + "/store")[0])
+            self.assertFalse(value("localStorage.setItem('a', '1'); sessionStorage.setItem('b', '2')")[0])
+            self.assertFalse(call("tab_new")[0])
+            # The page is in a background tab now.
+            state = json.loads(call("storage_state")[1])
+            self.assertEqual(state["origins"], [{"origin": self.base, "localStorage": [["a", "1"]], "sessionStorage": [["b", "2"]]}])
+            state["origins"][0]["localStorage"] = [["a", "9"]]
+            self.assertFalse(call("set_storage_state", state=state)[0])
+            self.assertEqual(call("tab_list")[1].split("\n")[1], '* tab-2  about:blank  ""')
+            self.assertFalse(call("tab_switch", tab_id="tab-1")[0])
+            self.assertEqual(value("localStorage.getItem('a')"), (False, "9"))
+            self.assertFalse(call("close")[0])
+            self.assertFalse(call("navigate", url=self.base + "/store")[0])
+            self.assertEqual(value("localStorage.getItem('a')"), (False, "9"))
+
+    def test_trusted_pages_load_stylesheets_and_images(self):
+        for client in self.clients(*self.trusted):
+            self.server.paths.clear()
+            self.assertFalse(self.call("navigate", client=client, url=self.base + "/assets")[0])
+            wanted = ["/assets", "/assets/b.css", "/assets/a.css", "/assets/cookie.png", "/assets/gone.png", "/assets/moved.png", "/assets/z.png"]
+            self.assertEqual(self.server.paths, wanted)
+            self.assertEqual(self.server.sent, "sid=1")
+            rows = self.call("network_requests", client=client)[1].splitlines()
+            self.assertEqual([row.split(" (")[0].replace(self.base, "") for row in rows],
+                             [f"[{ {'/assets/gone.png': 404, '/assets/moved.png': 302}.get(path, 200)}] GET {path}" for path in wanted])
+            self.assertTrue(rows[1].endswith("(2B)") and rows[2].endswith("(16B)") and rows[6].endswith("(3B)"), rows)
+            # One page starts a limited number of them.
+            self.server.paths.clear()
+            self.assertFalse(self.call("navigate", client=client, url=self.base + "/crowd")[0])
+            self.assertEqual(len(self.server.paths), 33)
+
+    def test_hanging_assets_share_one_deadline(self):
+        client = self.clients(*self.trusted)[0]
+        began = time.monotonic()
+        self.assertFalse(self.call("navigate", client=client, url=self.base + "/hang")[0])
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(len(self.call("network_requests", client=client)[1].splitlines()), 1)
+
+    def test_pages_of_other_origins_load_no_assets(self):
+        self.loads_page_only("--trusted-origin", "http://127.0.0.1:1")
+
+    def test_storage_state_keeps_refs(self):
+        for client in self.clients(*self.trusted):
+            call = lambda tool, /, **arguments: self.call(tool, client=client, **arguments)
+            # Two tabs with different elements. The refs belong to the second.
+            self.assertFalse(call("navigate", url=self.base + "/script")[0])
+            self.assertFalse(call("tab_new", url=self.base + "/store")[0])
+            refs = [line.split(" ")[0].removeprefix("ref=") for line in call("interactive_elements")[1].splitlines()]
+            state = json.loads(call("storage_state")[1])
+            self.assertFalse(call("fill", ref=refs[0], value="tea")[0])
+            self.assertFalse(call("set_storage_state", state=state)[0])
+            self.assertFalse(call("click", ref=refs[1])[0])
+            self.assertEqual(call("extract", schema={"row": "li"}), (False, '{\n  "row": "tea"\n}'))
+
+    def test_closed_pages_free_their_scripts(self):
+        """The engine allows 64 open pages, so more than that must fit one after another."""
+        page = self.base + "/script"
+        for client in self.clients(*self.trusted):
+            for step in range(70):
+                self.assertFalse(self.call("navigate", client=client, url=page)[0], step)
+            for step in range(70):
+                self.assertFalse(self.call("tab_new", client=client, url=page)[0], step)
+                self.assertFalse(self.call("tab_close", client=client)[0], step)
+        server = self.serve(*self.trusted)
+        for step in range(70):
+            client = HttpClient(server)
+            self.assertFalse(self.call("navigate", client=client, url=page)[0], step)
+            self.assertEqual(server.send(session=client.session, method="DELETE")[0], 204)
+
 
 def main():
     if not os.access(cli.BINARY, os.X_OK):
         sys.exit(f"not an executable: {cli.BINARY}")
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(McpTests)
+    cases = (McpTests, McpScriptTests if "--live" in sys.argv else McpStaticTests)
+    suite = unittest.TestSuite(map(unittest.defaultTestLoader.loadTestsFromTestCase, cases))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     failed = set()
     for test, _ in result.failures + result.errors:

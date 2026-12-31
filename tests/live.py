@@ -277,6 +277,103 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.value("(() => { let n = 0; for (let i = 0; i < 30000; i++) n += document.querySelector('.x').id === 'a'; return n; })()",
                                     "<p id=a class=x></p>" + "<p class=x></p>" * 30000, "--timeout", "5"), "30000")
 
+    def test_shadow_roots(self):
+        page = "<div id=host title=t><b id=light>light</b></div><p id=shut></p><my-card id=card></my-card><input id=n><b id=after>out</b>"
+        setup = """const get = id => document.getElementById(id), host = get('host'), root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<b id=in class=x>in</b><p><i class=x>two</i></p><script>globalThis.ran = 1</script>';
+            const shut = get('shut').attachShadow({mode: 'closed'}); shut.innerHTML = '<b>secret</b>';"""
+        self.check(page + "<script>" + setup.replace("</script>", "<\\/script>") + "</script>", [
+            ("[host.shadowRoot === root, root.host === host, root.mode, root.nodeType, root.nodeName, root.parentNode]", [True, True, "open", 11, "#document-fragment", None]),
+            ("[root instanceof ShadowRoot, root instanceof DocumentFragment, host.shadowRoot === host.shadowRoot]", [True, True, True]),
+            ("[root.querySelector('b').textContent, root.querySelector('.x').id, root.querySelector('#in').id, root.getElementById('in').id, root.querySelector('#light')]", ["in", "in", "in", "in", None]),
+            ("Array.from(root.querySelectorAll('.x, p'), e => e.localName)", ["b", "p", "i"]),
+            ("root.querySelectorAll('div b, body b').length", 0),
+            ("[root.innerHTML, root.textContent.slice(0, 5), root.children.length]", ["<b id=\"in\" class=\"x\">in</b><p><i class=\"x\">two</i></p><script>globalThis.ran = 1</script>", "intwo", 3]),
+            # Nothing outside sees in.
+            ("[document.querySelector('.x'), get('in'), document.querySelectorAll('b').length, document.getElementsByClassName('x').length, host.querySelector('i')]", [None, None, 2, 0, None]),
+            ("[host.outerHTML, host.textContent, host.children.length]", ["<div id=\"host\" title=\"t\"><b id=\"light\">light</b></div>", "light", 1]),
+            ("[host.contains(root.firstChild), root.contains(root.firstChild), root.firstChild.closest('div'), root.firstChild.parentElement, root.firstChild.parentNode === root]", [False, True, None, None, True]),
+            ("[root.firstChild.isConnected, root.isConnected, root.firstChild.getRootNode() === root, root.firstChild.getRootNode({composed: true}) === document]", [True, True, True, True]),
+            # A closed root is only for whoever made it.
+            ("[get('shut').shadowRoot, shut.mode, shut.host.id, shut.querySelector('b').textContent, get('shut').outerHTML]", [None, "closed", "shut", "secret", "<p id=\"shut\"></p>"]),
+            ("[get('after').shadowRoot, typeof ran]", [None, "undefined"]),
+            ("host.attachShadow({mode: 'open'})", "NotSupportedError"),
+            ("get('shut').attachShadow({mode: 'open'})", "NotSupportedError"),
+            ("get('n').attachShadow({mode: 'open'})", "NotSupportedError"),
+            ("get('after').attachShadow()", "TypeError"),
+            ("document.createElement('div').attachShadow({mode: 'other'})", "TypeError"),
+            ("new ShadowRoot()", "TypeError"),
+            ("root.cloneNode(true)", "NotSupportedError"),
+            ("document.body.append(root)", "HierarchyRequestError"),
+            ("document.createElement('p').append('a', root)", "HierarchyRequestError"),
+            ("root.append(host)", "HierarchyRequestError"),
+            ("root.querySelector('p').append('a', document.body)", "HierarchyRequestError")])
+
+    def test_shadow_roots_follow_their_host(self):
+        self.check("<div id=a></div>", [
+            ("(() => { const h = document.createElement('x-card'), r = h.attachShadow({mode: 'open'}), b = document.createElement('b'); r.append(b);"
+             "const before = b.isConnected; document.body.append(h); const during = b.isConnected; h.remove(); return [before, during, b.isConnected, b.getRootNode({composed: true}) === h]; })()",
+             [False, True, False, True]),
+            # Scripts run when they are connected, and are not document.currentScript.
+            ("(() => { const h = document.createElement('div'), s = document.createElement('script'); s.textContent = 'globalThis.seen = [document.currentScript]';"
+             "h.attachShadow({mode: 'closed'}).append(s); const before = typeof seen; document.body.append(h); return [before, seen]; })()", ["undefined", [None]]),
+            ("(() => { const h = document.createElement('div'); h.attachShadow({mode: 'open'}).innerHTML = '<b>1</b>'; return h.cloneNode(true).shadowRoot; })()", None),
+            ("(() => { const p = document.createElement('p'), h = document.createElement('div'); p.append(h); h.attachShadow({mode: 'open', clonable: true}).innerHTML = '<b>1</b>';"
+             "const c = p.cloneNode(true).firstChild; c.shadowRoot.firstChild.textContent = '2'; return [h.shadowRoot.innerHTML, c.shadowRoot.innerHTML, c.shadowRoot.host === c]; })()",
+             ["<b>1</b>", "<b>2</b>", True])])
+
+    def test_events_and_shadow_roots(self):
+        """The expected calls follow the DOM standard's path and retargeting rules."""
+        run = """((type, init, mode = 'open', related = null) => {
+            const host = document.createElement('div'), root = host.attachShadow({mode}), out = [];
+            root.innerHTML = '<p><b></b><i></i></p>';
+            document.body.append(host);
+            const [b, i] = root.querySelectorAll('b, i'), names = new Map([[b, 'b'], [i, 'i'], [b.parentNode, 'p'], [root, 'root'], [host, 'host'],
+                [document.body, 'body'], [document.documentElement, 'html'], [document, 'document'], [window, 'window'], [null, null]]);
+            const on = (node, capture) => node.addEventListener(type, e => out.push([names.get(node), capture ? 'down' : 'up', names.get(e.target), e.eventPhase, e.composedPath().length,
+                ...related ? [names.get(e.relatedTarget)] : []].join(' ')), capture);
+            for (const node of [b, root, host, document.body]) { on(node, true); on(node, false); }
+            const event = new Event(type, init);
+            if (related) event.relatedTarget = related === 'i' ? i : document.body;
+            b.dispatchEvent(event);
+            host.remove();
+            return [...out, names.get(event.target), event.composedPath().length];
+        })"""
+        self.check("<body></body>", [
+            (run + "('a', {bubbles: true, composed: true})",
+             ["body down host 1 8", "host down host 2 8", "root down b 1 8", "b down b 2 8", "b up b 2 8", "root up b 3 8", "host up host 2 8", "body up host 3 8", "host", 0]),
+            (run + "('a', {bubbles: true})", ["root down b 1 3", "b down b 2 3", "b up b 2 3", "root up b 3 3", None, 0]),
+            (run + "('a', {composed: true})",
+             ["body down host 1 8", "host down host 2 8", "root down b 1 8", "b down b 2 8", "b up b 2 8", "host up host 2 8", "host", 0]),
+            (run + "('a', {bubbles: true, composed: true}, 'closed')",
+             ["body down host 1 5", "host down host 2 5", "root down b 1 8", "b down b 2 8", "b up b 2 8", "root up b 3 8", "host up host 2 5", "body up host 3 5", "host", 0]),
+            (run + "('a', {bubbles: true, composed: true}, 'open', 'i')",
+             ["root down b 1 3 i", "b down b 2 3 i", "b up b 2 3 i", "root up b 3 3 i", None, 0]),
+            ("(() => { const h = document.createElement('div'); let seen = null; h.attachShadow({mode: 'open'}).innerHTML = '<b></b>'; h.onclick = e => { seen = e.target === h; }; h.shadowRoot.firstChild.click(); return seen; })()", True)])
+
+    def test_control_types(self):
+        page = ("<input id=a><input id=b type=CheckBox><input id=c type=nonsense><input id=d type=''><button id=e></button><button id=f type=RESET></button>"
+                "<button id=g type=menu></button><textarea id=h></textarea><select id=i></select><select id=j multiple></select><a id=k type=Text/HTML></a>")
+        self.check(page, [
+            ("Array.from(document.body.children, e => e.type)",
+             ["text", "checkbox", "text", "text", "submit", "reset", "submit", "textarea", "select-one", "select-multiple", "Text/HTML"]),
+            ("['a', 'b', 'c', 'e'].map(id => document.getElementById(id).getAttribute('type'))", [None, "CheckBox", "nonsense", None]),
+            ("(() => { const e = document.createElement('input'); e.type = 'RADIO'; return [e.type, e.value, e.outerHTML]; })()", ["radio", "on", '<input type="RADIO">']),
+            ("(() => { const e = document.createElement('button'); e.type = 'button'; const set = e.type; e.removeAttribute('type'); return [set, e.type]; })()", ["button", "submit"])])
+
+    def test_sibling_queries_recheck_parent_and_mutations(self):
+        page = "<div id=a><b>1</b><b class=x>2</b><i><b>3</b></i><b>4</b></div><div><b>5</b><b>6</b></div>"
+        self.check(page, [("""(() => {
+            const read = s => Array.from(document.querySelectorAll(s), b => b.textContent).join('');
+            const a = document.getElementById('a');
+            const before = [read('#a b'), read('#a > b'), read('#a b.x'), read('#a b:first-child'),
+                            read('b + b'), read('#a > b, i b'), read('#a > b:not(.x)')];
+            a.nextElementSibling.appendChild(a.firstElementChild);
+            a.removeAttribute('id');
+            a.nextElementSibling.id = 'a';
+            return [...before, read('#a b'), read('#a > b')];
+        })()""", ['1234', '124', '2', '13', '26', '1234', '14', '561', '561'])])
+
     def test_class_names_in_queries(self):
         page = "<p id=a class='one\ttwo\nthree'></p><p id=b class='One'></p><p id=c class='a:b 1x é'></p><p id=d class></p><p id=e class='onetwo'></p>"
         ids = "[...document.querySelectorAll(%s)].map(e => e.id).join('')"
@@ -374,6 +471,64 @@ class LiveTests(unittest.TestCase):
                             page, "--base-url", "https://example.org/d/e/f?x#y")
         self.assertEqual(json.loads(result), ["https://example.org/d/n?q=1", "typed", "url(a;b)", "n", "x k w", "/d/e/f",
                                               "https://example.org/d/e/f?x#y"])
+
+    def test_namespaces(self):
+        page = """<body><svg id=s viewBox="0 0 1 1"><g id=g><circle/></g><foreignObject><p id=p></p></foreignObject></svg><math id=m><mi>x</mi></math><i id=i></i>
+<script>
+  var SVG = 'http://www.w3.org/2000/svg', HTML = 'http://www.w3.org/1999/xhtml', XLINK = 'http://www.w3.org/1999/xlink';
+  var get = id => document.getElementById(id), make = (space, name) => document.createElementNS(space, name);
+  var last = space => space?.split('/').at(-1) ?? null;
+  var made = make(SVG, 'linearGradient'), use = make(SVG, 'use');
+  use.setAttributeNS(XLINK, 'xlink:href', '#a');
+</script></body>"""
+        self.check(page, [
+            ("['s', 'g', 'p', 'm', 'i'].map(id => last(get(id).namespaceURI))", ["svg", "svg", "xhtml", "MathML", "xhtml"]),
+            ("[get('g').firstChild instanceof SVGElement, get('s') instanceof SVGSVGElement, get('p') instanceof HTMLElement, get('m') instanceof MathMLElement, get('i') instanceof SVGElement]",
+             [True, True, True, True, False]),
+            ("[made.localName, made.tagName, last(made.namespaceURI), made instanceof SVGElement, made instanceof HTMLElement]",
+             ["linearGradient", "linearGradient", "svg", True, False]),
+            ("[make(HTML, 'div').tagName, make(HTML, 'input') instanceof HTMLInputElement, make(null, 'a').namespaceURI, make('', 'a') instanceof HTMLElement]",
+             ["DIV", True, None, False]),
+            ("(e => [e.prefix, e.localName, e.tagName])(make('urn:x', 'x:Thing'))", ["x", "Thing", "x:Thing"]),
+            # An element keeps its namespace wherever it goes, and copies share it.
+            ("last(document.createElement('svg').namespaceURI)", "xhtml"),
+            ("(c => { get('s').cloneNode(true); return [last(c.namespaceURI), c.localName, last(c.firstChild.namespaceURI)]; })((e => { e.append(make(SVG, 'path')); return e.cloneNode(true); })(make(SVG, 'clipPath')))",
+             ["svg", "clipPath", "svg"]),
+            ("(e => { e.innerHTML = '<path/><rect/>'; return [...e.children].map(c => c.localName + last(c.namespaceURI)); })(make(SVG, 'g'))", ["pathsvg", "rectsvg"]),
+            ("(t => { t.innerHTML = '<svg><path/></svg>'; const p = t.content.firstChild.firstChild; t.content.append(p); return last(p.namespaceURI); })(document.createElement('template'))", "svg"),
+            ("[document.getElementsByTagNameNS(SVG, '*').length, document.getElementsByTagNameNS(SVG, 'circle').length, document.getElementsByTagNameNS(HTML, 'circle').length]", [4, 1, 0]),
+            ("(e => { e.classList.add('k'); return [e.className.baseVal, e.getAttribute('class'), e.classList.contains('k')]; })(make(SVG, 'g'))", ["k", "k", True]),
+            ("[use.getAttributeNS(XLINK, 'href'), use.getAttribute('xlink:href'), use.getAttributeNS(null, 'href'), use.hasAttributeNS(XLINK, 'href')]", ["#a", "#a", None, True]),
+            ("(e => { e.setAttributeNS(XLINK, 'xlink:href', '#b'); e.removeAttributeNS(XLINK, 'href'); return e.getAttributeNames(); })(make(SVG, 'use'))", []),
+            ("[make(SVG, '')]", "InvalidCharacterError"), ("make(SVG, 'a b')", "InvalidCharacterError"), ("make(SVG, 'a:b:c')", "InvalidCharacterError"),
+            ("make(null, 'a:b')", "NamespaceError"), ("make(SVG, 'xmlns:a')", "NamespaceError"), ("use.setAttributeNS(null, 'xlink:href', 1)", "NamespaceError"),
+            ("new SVGElement()", "TypeError"),
+        ])
+        # The HTML of the page has the new elements where scripts put them.
+        self.assertIn('<svg id="a"><path d="M0"></path></svg>', self.html(
+            "<body><script>const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.id = 'a'; s.innerHTML = '<path d=\"M0\"/>'; document.body.append(s);</script></body>"))
+
+    def test_scripts_inside_svg_run_once(self):
+        self.assertEqual(self.value("document.title", "<body><svg><script>document.title += 'a'</script></svg><script>document.querySelector('svg').cloneNode(true)</script></body>"), "a")
+
+    def test_frames_have_an_interface_and_no_page(self):
+        self.check("<iframe id=f src=/x width=5 srcdoc='<p>'></iframe>", [
+            ("(f => [f instanceof HTMLIFrameElement, f.contentWindow, f.contentDocument, f.width, f.srcdoc])(document.getElementById('f'))", [True, None, None, "5", "<p>"]),
+            ("document.createElement('iframe') instanceof HTMLIFrameElement", True),
+            ("document.body instanceof window.HTMLIFrameElement", False),
+        ])
+
+    def test_event_handler_properties(self):
+        page = """<body><button id=b onclick="log.push('attribute')"></button><script>
+  var log = [], b = document.getElementById('b'), made = () => document.createElement('p');
+</script></body>"""
+        self.check(page, [
+            ("['onclick' in b, 'oninput' in made(), 'onclick' in document.createElementNS('http://www.w3.org/2000/svg', 'g'), 'onfocusin' in b, 'onclick' in document]", [True, True, True, False, True]),
+            ("[made().onclick, typeof b.onclick, b.onclick === b.onclick]", [None, "function", True]),
+            ("(() => { b.click(); b.onclick = () => log.push('property'); b.click(); b.onclick = null; b.click(); b.setAttribute('onclick', 'log.push(2)'); b.click(); b.removeAttribute('onclick'); b.click(); return log; })()",
+             ["attribute", "property", 2]),
+            ("(e => { e.onclick = 'x'; return e.onclick; })(made())", None),
+        ])
 
     def test_templates_stay_inert(self):
         page = """<template id="t"><li>row</li><script>window.bad = 1</script></template><ul></ul><script>

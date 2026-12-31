@@ -1,47 +1,52 @@
 # Ichor plan
 
-Ichor is a complete rewrite of [Obscura](https://github.com/h4ckf0r0day/obscura), a headless
-browser, in original [Blood](https://github.com/anomalyco/blood). Every area is in scope and
-work runs in parallel. A lane waits only for the code listed under
-[Hard dependencies](#hard-dependencies).
+Ichor aims to replace [Obscura](https://github.com/h4ckf0r0day/obscura) with a headless browser
+written in original [Blood](https://github.com/anomalyco/blood). The [usage guide](README.md)
+describes what you can run today. The [release criteria](#evidence-for-full-replacement) are targets.
 
-Status is as of 2026-12-31. The first set of parallel lanes was integrated in `96d5e1d`.
+This status describes the working tree on 2026-12-31. The first parallel changes landed in
+`96d5e1d`. For historical CI results, see [Tests](#tests).
 
 ## Where it stands
 
-| Part | State |
+The default build has no JavaScript engine. The opt-in V8 build also keeps network pages static
+unless the caller gives both `--allow-private-network` and `--trusted-origin http://127.0.0.1:PORT`.
+The final URL after redirects must match that origin for scripts to run. Only `fetch` from stdin
+accepts the separate `--trusted-scripts` flag.
+
+| Area | Current behavior and tests |
 | --- | --- |
-| Tests | `b3815a0` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53046977801), as did `896b47e` in an [earlier run](https://github.com/HumanaizeAI/Ichor/actions/runs/53044714075). Both runs predate live pages and the static V8 build. Linux arm64 is untested. |
-| Static pages | `fetch`, `scrape`, `--file`, `--selector`, robots.txt, exact-host cookies and user-agent identities. `--wait` is a fixed delay, and `--wait-until` accepts milestones that a static page has already reached. |
-| HTML | An original parser based on the HTML Standard's insertion modes. All 37 [recorded outputs](tests/html_mismatches.py), including the original 19, match Obscura 0.3.0. No `html5lib-tests` run yet. |
-| Agents | JSON worker, and MCP over stdio and loopback HTTP, for static pages |
-| Screenshots | PNG from CSS and `data:` images inside the page. CDP and WebDriver can capture them too. |
-| CDP and WebDriver | Loopback subsets, without scripts or input in the default build. Playwright's `connectOverCDP`, `newPage` and `goto` work for `http:` and `data:` URLs. `page.title()` fails because it needs scripts. |
-| V8 | A separate build for trusted scripts only, with no OS sandbox. It runs inline scripts in HTML from stdin, and live pages over CDP. TurboFan is off so that deadlines work, which can slow long scripts. It links Homebrew's `libnode`, or a pinned static V8 on Apple Silicon. Untested on Linux. |
-| Live pages | `serve --allow-private-network --trusted-origin http://127.0.0.1:PORT` in the V8 build. Script state and the DOM last between CDP commands. `Runtime.evaluate` with `awaitPromise` (10-second limit), mouse, wheel and key events, `Input.insertText`, classic external scripts and `fetch` work. Loading is limited to GET on the same origin, without redirects or cookies. Wheel events do not scroll. Tests are in [tests/session.py](tests/session.py). |
+| [CLI](tests/cli.py) | `fetch` prints HTTP error pages. `fetch --file` reports status without running scripts. `scrape` produces JSON or text reports, or JSON Lines with `--dump`. [Identities](tests/identity.py) select user agents. |
+| [Live CLI](tests/features.py) | Trusted `fetch` runs scripts, processes timers, waits for selectors and evaluates expressions, including promises. Trusted `scrape` can evaluate each page. |
+| [HTML](tests/html_mismatches.py) | The parser implements HTML insertion modes. Selected malformed inputs have recorded outputs. We have no full `html5lib-tests` result. |
+| [Live DOM](tests/live.py) | Blood owns mutable nodes. JavaScript can query, move and edit them, dispatch events, attach shadow roots and use template contents. [Geometry tests](tests/session.py) compare live boxes, clicks and screenshots after edits. |
+| [Worker](tests/worker.py) | One document per JSON Lines stream. Navigation returns the final HTTP status. A trusted page keeps a script session across `evaluate`, queries and dumps. Closing or replacing the page releases it. |
+| [MCP](tests/mcp.py) | Stdio and loopback HTTP support tabs, history, extraction, PNG and PDF. [Session state](tests/storage.py) includes cookies and per-origin storage that clients can export and restore. [Live tools](tests/mcp_live.py) cover input, forms, scrolling, waits, console output and requests. |
+| [WebDriver](tests/webdriver.py) | Each session controls one page. Static pages support navigation, element queries, CSS, bounds and screenshots. Trusted pages add synchronous execution, form input, implicit waits and shadow-root queries. |
+| [CDP](tests/server.py) | Target discovery, contexts, history, DOM reads and edits, accessibility data, layout, cookies, PNG screencasts and PDF streams. Both builds support selected network controls and interception. Trusted pages support runtime handles, function calls, promises, mouse and keyboard input. |
+| [Rendering](render.blood) | PNG and [PDF](pdf.blood) share layout. PDF uses vector drawing and selectable text. The renderer uses inline CSS and embedded images. MCP can fetch linked assets on a trusted origin for request reporting. |
+| [V8](scripts/build-live) | The separate build links `libnode` or a pinned V8 on Apple Silicon. TurboFan is off so deadlines can interrupt loops. The [isolation experiment](#process-isolation) is separate from both builds. |
 | Benchmarks | [Static pages](benchmarks/results/integrated.html) and [screenshots](benchmarks/results/render.json) on one busy macOS arm64 machine, and static pages on [hosted Linux x86-64](benchmarks/results/ubuntu-96d5e1d.json). Charts for [queries](benchmarks/results/queries.html) at three page sizes and the [browser suites](benchmarks/results/browser.html). |
 
-On the three screenshot test pages, 0% (boxes), 0.5% (layout) and 2.8% (text) of pixels differ from
-Obscura's. Three small pages do not show general rendering parity. `tests/coverage.py` prints the current
-count of advertised and matching features.
+The [screenshot comparison](benchmarks/results/render.json) covers a small set of pages.
+Run the [coverage checks](#tests) for the current differences by build. A successful protocol
+probe only shows that a command is reachable. It does not establish its behavior.
 
 ## What still prevents switching
 
-1. Pages from the public web cannot run JavaScript, because there is no isolated process to run it in.
-   Only one trusted loopback origin can.
-2. Live pages are partial. They have no scrolling, editing commands, module scripts, XHR, POST, remote objects
-   or scripts in isolated worlds. Timers run only during a command or while a promise is awaited. WebDriver,
-   MCP and the worker have no live pages.
-3. HTML5 conformance is unmeasured beyond the recorded cases.
-4. Screenshots do not load linked stylesheets, images or fonts.
-5. There are no proxies, saved cookies or saved storage.
-6. Most CDP methods are missing. Client libraries get only basic navigation.
-7. There is no license or release package, and the pinned V8 covers only macOS on Apple Silicon.
+1. Public sites cannot run scripts. The shipping V8 build shares one process across pages.
+2. The live runtime lacks module scripts, cross-origin requests, XHR, POST submission and full frame
+   documents. Timers need a command or an active wait. Classic scripts and `fetch()` use same-origin
+   GET without resource redirects or cookies.
+3. Protocol behavior varies by build. CDP has gaps in event delivery, file input, debugging and isolated
+   JavaScript worlds. Trusted scripts can request resources only from their own loopback origin. A client connecting successfully does not establish Playwright or Puppeteer compatibility.
+4. HTML conformance and rendering fidelity need broader tests. Linked CSS, remote images and web
+   fonts do not feed the renderer. Wheel events reach CDP listeners without scrolling the viewport.
+5. Session storage export does not give the CLI a persistent login profile. Proxy support, fingerprint
+   matching and authenticated server access are still missing.
+6. Release packaging, a license and pinned V8 builds outside macOS on Apple Silicon remain open.
 
-All of these can progress in parallel, except that the remaining script and input parts of item 6 build on
-the live pages in item 2.
-
-The rest is large. At the pinned commit, Obscura has 265,941 lines of Rust and 29,234 of
+At the pinned source revision, Obscura has 265,941 lines of Rust and 29,234 of
 JavaScript, including tests and excluding vendored libraries. Rendering is 94,279 of the Rust
 lines, the JavaScript runtime 64,428, CDP 34,961, browser and page 20,552, and WebGL 14,901.
 It also relies on html5ever, V8 and Taffy.
@@ -55,11 +60,11 @@ Parallel lanes use these boundaries, so each file has one owner at a time.
 | HTML | `parser*.blood`, `document.blood`, `document_tests.blood`, `tests/html_mismatches.py` |
 | Selectors | `selectors.blood`, `selectors_tests.blood` |
 | Navigation | `transport.blood`, `charset.blood`, `net_*.blood` |
-| Agents | `mcp*.blood`, `worker.blood`, `tests/mcp.py`, `tests/worker.py` |
-| Protocols | `cdp*.blood`, `driver.blood`, `tests/server.py` |
-| Rendering | `render*.blood` |
-| V8 | `live/`, `js.blood`, `scripts/build-live`, `tests/live.py`, `tests/platform.py`, `tests/session.py`, `experiments/v8/` |
-| Integration | `main.blood`, `cli.blood`, `batch.blood`, `identity*.blood`, `package.blood`, `package.lock`, `tests/cli.py`, `tests/features.py`, `tests/identity.py`, `README.md` |
+| Agents | `mcp*.blood`, `worker.blood`, `tests/mcp.py`, `tests/mcp_live.py`, `tests/storage.py`, `tests/worker.py` |
+| Protocols | `cdp*.blood`, `driver.blood`, `tests/server.py`, `tests/webdriver.py` |
+| Rendering | `render*.blood`, `layout_boxes*.blood`, `pdf*.blood` |
+| V8 | `live/`, `js.blood`, `scripts/build-live`, `tests/live.py`, `tests/platform.py`, `tests/session.py`, `experiments/v8/`, `experiments/isolation/` |
+| Integration | `main.blood`, `cli.blood`, `batch.blood`, `identity*.blood`, `package.blood`, `package.lock`, `tests/cli.py`, `tests/features.py`, `tests/identity.py`, `README.md`, `PLAN.md` |
 | Evidence | `Makefile`, `.github/`, `scripts/` except `build-live`, `benchmarks/`, `tests/coverage.py`, `tests/obscura.json`, `tests/regressions.json` |
 
 A lane that needs a change in someone else's file sends the owner the exact change. Only
@@ -68,27 +73,21 @@ Integration connects a finished module to the CLI, so other lanes never wait to 
 
 ## Remaining scope
 
-Each row can go to its own session, in new files. Split a row again at the commas if its parts use
-different files.
-
-| Area | Work packages |
+| Area | Work still needed |
 | --- | --- |
-| Document | `html5lib-tests` run and fixes, one editable DOM for all modules, shadow roots, iframes with `srcdoc` and sandboxing |
-| Network | HTTP proxies, SOCKS5 proxies, remaining encodings and Brotli, cookies shared across subdomains, referrer and origin rules, tracker blocking, request interception |
-| JavaScript core | Module scripts, timers that run between commands, observers |
-| Web APIs | Fetch beyond same-origin GET, XHR, Web Crypto, storage and IndexedDB, workers |
-| Live CLI | `--eval` on web pages, waits that follow scripts and network activity, adaptive settling |
-| CDP | One package per missing group of domains, remote objects and isolated worlds, scrolling and editing commands, child frames, file inputs, tokens, worker recycling, ready file |
-| Profiles | Saved cookies and localStorage, isolation between connections |
-| MCP | Live and input tools, access tokens, PDF |
-| Layout | Linked stylesheets, remaining CSS, scrolling, animation, DOM geometry |
-| Paint | Network images, web fonts and text shaping, PDF, screencast |
-| WebDriver | Scripts, input, cookies and windows from the reference's single-session subset |
-| Stealth | Matching TLS, HTTP and `navigator` profiles for each `--platform` |
-| WebGL | Opt-in WebGL 1 on Linux in its own process |
-| Library | Public Blood API for browser, page, element and cookies |
-| Isolation | Restricted page processes, crash recovery, resource limits |
-| Operations | Environment variables, V8 flags, preparation and compaction options, install packages, license file |
+| Document | Run `html5lib-tests`, unify the editable DOM with the trees used for extraction and layout, extend shadow DOM behavior and load frame documents with sandbox rules. |
+| Network | HTTP and SOCKS5 proxies, remaining encodings and Brotli, cookie domain rules, referrers, tracker blocking and interception for page resources. |
+| JavaScript and Web APIs | Modules, independent timer scheduling, observers, XHR, broader Fetch support, Web Crypto, IndexedDB and web workers. |
+| CLI and worker | Test network-idle semantics, delayed navigation, engine failures and the worker's remaining wait behavior. |
+| CDP | Fill behavior gaps in events, execution contexts, frames, file input, editing commands and network controls on live pages. |
+| Profiles and MCP | Persist identity state, isolate sessions across sites, extend HTTP session and streaming behavior and add access controls. |
+| Rendering | Use linked resources in layout and paint, expand CSS and font shaping, improve viewport scrolling, animation and print fidelity. |
+| WebDriver | Extend session and window handling, cookies and actions. Test behavior beyond route discovery. |
+| Stealth | Check TLS, HTTP and `navigator` behavior independently of the selected user agent. |
+| WebGL | Opt-in WebGL 1 on Linux in its own process. |
+| Library | Public Blood API for browser, page, element and cookies. |
+| Isolation | Integrate restricted page processes, request mediation, crash recovery and resource limits. |
+| Operations | Server tokens, worker recycling, ready file, environment variables, V8 flags, installation packages and license. |
 
 ## Hard dependencies
 
@@ -96,20 +95,33 @@ Anything not listed here can start now against fixtures.
 
 | Work | Needs | Until then |
 | --- | --- | --- |
-| DOM bindings on web pages, live geometry | One editable DOM for all modules | Extend the trusted-only DOM in `live/`. CDP and screenshots parse its HTML again after each change, so node IDs change. |
+| Consistent node identity across protocols and rendering | Shared DOM and mutation tracking | [Live geometry](live/geometry.blood) maps layout boxes back to editable nodes. Some consumers reparse serialized HTML, which can invalidate node IDs. |
 | Cross-origin `fetch` | Origin rules and isolation | Same-origin GET on the trusted loopback origin |
 | JavaScript on public web pages | Isolation | Trusted HTML from stdin, or one trusted loopback origin, in a separate build |
 
-Four shared interfaces keep the lanes compatible. Whoever needs one first writes the smallest
-version, and its file owner keeps it.
+The long-term design needs four shared interfaces.
 
-- **DOM:** integer node IDs with a generation, so stale handles fail. One mutation function.
-- **Request:** one function for every page request, so SSRF checks, blocking, cookies and size
-  limits cannot be bypassed.
-- **Page:** `navigate`, `evaluate`, `wait`, `snapshot`, `capture` and `close`, shared by the
-  CLI, CDP, MCP and WebDriver.
-- **V8 callbacks:** only handles, bytes and status codes cross. A Blood trap cannot unwind
-  safely through V8, so callbacks validate arguments and return errors.
+- Give DOM handles a generation so stale references fail. Route mutations through one implementation.
+- Route every page request through the guarded network path for address checks, cookies and size limits.
+- Share navigation, evaluation, waits, snapshots, capture and cleanup across the CLI and protocol servers.
+- Pass only handles, bytes and status codes through V8 callbacks. Validate arguments before use because a
+  Blood trap cannot safely unwind through V8.
+
+## Process isolation
+
+The [V8 embedding experiment](experiments/v8/README.md) tested calls between Blood and V8.
+The [macOS isolation experiment](experiments/isolation/README.md) runs the live engine for one
+trusted document in a child process. The child enters a sandbox, checks that restricted operations
+fail and applies resource limits before reading the document. The parent limits the reply and
+terminates the child at the deadline. If confinement fails, the child refuses the document.
+
+Run `python3 experiments/isolation/test.py` separately on macOS with Homebrew Node and the Blood
+toolchain. The experiment tests denied operations and failure containment. Neither `ichor` nor
+`ichor-live` uses this sandbox. The proof depends on a deprecated macOS API and has no Linux backend.
+
+Before enabling public scripts, keep sessions in restricted processes, mediate their network requests
+through the parent, and keep cookies and storage scoped to each site. Review the native restrictions,
+fuzz the message parser and test crash recovery on each supported platform.
 
 ## Sessions and cloud
 
@@ -120,9 +132,8 @@ version, and its file owner keeps it.
 - Run the lane's own tests while working and `make check` once before handoff. CI covers the
   platforms, so sessions do not repeat them.
 - Merge each lane when it passes. Do not hold it for the others.
-- GitHub Actions runs everything that needs this private repository on Linux. Pin actions by
-  commit, and pin toolchains, V8 and the oracle by version and checksum. `check.yml` runs on
-  pull requests and `main`, not on every branch push.
+- Pin actions by commit and toolchains, V8 and the oracle by version and checksum.
+  [Hosted checks](.github/workflows/check.yml) run on pull requests and pushes to `main`.
 - The linked Linux machine cannot read the repository. Use it only for standalone public work,
   such as testing V8 packages. Do not copy private source or credentials to it.
 
@@ -163,9 +174,9 @@ specification.
 - **V8 threads.** Blood tasks move between threads, and an isolate must not be used from two at
   once. Each live page has its own isolate and takes a lock for every command, but all pages share one
   process, so a V8 crash ends them all.
-- **HTML parsing.** Extraction uses Ichor's own parser. Selectors, screenshots and the protocol servers
-  still read trees from the `html` package, which does not follow HTML5 and cannot be edited. Both
-  parsers limit how deeply a page can nest.
+- **HTML parsing.** Extraction uses Ichor's parser and trusted scripts edit [LiveDom](live/dom.blood).
+  Selectors, screenshots and protocol commands still use the Blood `html` package for some reads.
+  Rebuilding trees can change markup and invalidate references. Both parsers bound nesting.
 - **TLS.** Blood's own TLS is unaudited, so releases use `tls.awslc`.
 - **Blood is pre-alpha.** Stay on the last working version if an upgrade fails.
 
@@ -173,19 +184,27 @@ specification.
 
 | Command | Contract |
 | --- | --- |
-| `make setup` | Installs the pinned, checksummed Blood toolchain and packages |
-| `make check` or `make lint` | One gate: compiles, lints and runs every offline test on loopback, then reports coverage |
-| `make setup-oracle` | Installs the pinned, checksummed Obscura 0.3.0 binary |
-| `make parity` | Compares static output with that binary, or with `OBSCURA=/absolute/path` |
-| `make bench` | Times static pages against the same binary |
-| `make check-live` | Builds and tests the opt-in V8 version, including its native Blood tests and live pages. `make check` does not run it. Add `LIVE_FLAGS=--static-v8` for the pinned V8. |
+| `make setup` | Installs the pinned, checksummed Blood toolchain and packages. |
+| `make check` or `make lint` | Runs benchmark self-tests, compile and lint checks, Blood tests and the default build's integration suites, malformed HTML fixtures and static contract. Requires Node 22 or later. |
+| `make check-live` | Builds the V8 version and runs native live tests, the live integration suites and the trusted contract. Add `LIVE_FLAGS=--static-v8` on Apple Silicon. The platform tests still need Node. |
+| `make setup-oracle` | Installs the pinned, checksummed Obscura 0.3.0 binary. |
+| `make parity` | Compares selected static CLI outputs with that binary. Override it with `OBSCURA=/absolute/path`. |
+| `make bench` | Times static pages against the same binary. |
 
-- A bug fix starts with a test that fails for the original reason and stays in the
-  [regression gate](tests/regressions.json). The gate records new failures itself, a recorded test must
-  exist and pass, and hosted CI rejects removing one from the list.
-- The lint gate also checks that the original malformed-HTML cases have not been changed.
-- `tests/coverage.py` reports advertised and matching features separately. Only IDs under `verified` in
-  [tests/obscura.json](tests/obscura.json) count as done, and losing one fails `make check`.
+The [workflow](.github/workflows/check.yml) runs default checks on Ubuntu and macOS, live checks
+on macOS and the oracle comparison on Ubuntu. The [run for `b3815a0`](https://github.com/HumanaizeAI/Ichor/actions/runs/53046977801)
+and [earlier run for `896b47e`](https://github.com/HumanaizeAI/Ichor/actions/runs/53044714075)
+passed those checks before live pages and static V8 landed. Neither run covers the current tree.
+Linux arm64 and Linux V8 still need separate evidence.
+
+- Start each fix with a failing test. The [gate](scripts/gate.py) adds failed tests to
+  [tests/regressions.json](tests/regressions.json). Keep the entries with the fix. Missing and skipped
+  tests fail the gate. CI also checks for removed contract entries and required regressions.
+- The [coverage runner](tests/coverage.py) compares loopback behavior with
+  [tests/obscura.json](tests/obscura.json). It reports availability, matching cases and unmeasured areas
+  separately. Both builds must keep `verified`. The `--trusted-live` run also requires `verified_live`.
+  A `promotable` match becomes a requirement only after review. See the [commands](README.md#develop).
+- The lint gate also checks that the original malformed HTML cases have not changed.
 - Compare bytes. Normalize only named, unstable fields such as ports and dates.
 - Fuzz every parser of outside data, including HTML, CSS, URLs, cookies, WebSocket frames and
   JavaScript callback arguments.

@@ -20,18 +20,19 @@ priv fn page_source(page: Page) -> Result<str, str> {
     .Ok(move text)
 }
 
+priv fn has_match(source: str, selector: str) -> Result<bool, str> {
+    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    match select_nodes(tree, selector) {
+        .Ok(found) => .Ok(!found.is_empty()),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
 /// Requires the selector to match.
 priv fn prepare(move page: Page, o: Options) -> Result<Page, str> {
     if o.selector is .Some(selector) {
-        let source = match page_source(page) {
-            .Ok(text) => text.clone(),
-            .Err(reason) => return .Err(reason.clone()),
-        }
-        let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
-        match select_nodes(tree, selector) {
-            .Ok(found) => { if found.is_empty() { return .Err("no element matches --selector") } },
-            .Err(reason) => return .Err(reason.clone()),
-        }
+        let source = page_source(page)?
+        if !has_match(source, selector)? { return .Err("no element matches --selector") }
     }
     .Ok(move page)
 }
@@ -106,26 +107,185 @@ priv fn write_batch(start: u64, results: [Result<str, str>]) -> u8 needs { std.s
     exit
 }
 
-pub fn request(url: str, o: Options) -> Result<Page, str>
+/// Loads a page whatever its HTTP status is.
+priv fn request(url: str, o: Options) -> Result<Page, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if o.obey_robots || dump_mode(o) == "cookies" {
-        return fetch_with_policy(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout, o.obey_robots)
-    }
-    fetch_url(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout)
+    fetch_page(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout, o.obey_robots)
 }
 
-priv fn prepare_result(move result: Result<Page, str>, o: Options) -> Result<Page, str> {
-    match move result {
-        .Ok(page) => prepare(move page, o),
-        .Err(reason) => .Err(reason),
+// How long scripts may keep changing a page when neither --wait nor --selector is given.
+priv const SETTLE_MS: u64 = 500
+priv const SELECTOR_WAIT_S: u64 = 5
+priv const MAX_PAGE_MOVES: u64 = 10
+
+/// A page while its scripts run. `live` is the session, or 0 when the page has none.
+priv struct LivePage {
+    page: Page
+    live: u64 = 0
+    timer: Option<u64> = .None
+    waiting: bool = false
+    moves: u64 = 0
+}
+
+priv fn trusts(o: Options, url: str) -> bool {
+    let origin = match o.trusted_origin {
+        .Some(text) => text.clone(),
+        .None => return false,
+    }
+    browser_trusts(BrowserPolicy { allow_private: o.allow_private_network, trusted: origin }, url)
+}
+
+/// Only HTML whose final URL is on the exact trusted origin may run scripts, so a redirect cannot carry trust along.
+priv fn runs_scripts(page: Page, o: Options) -> bool {
+    if dump_mode(o) == "original" || dump_mode(o) == "cookies" { return false }
+    let kind = std.text.ascii_lower_str(page.content_type)
+    (kind.is_empty() || kind.contains("html")) && trusts(o, page.url)
+}
+
+/// Sends one command and keeps the page it leaves. Returns the command's value as raw JSON, empty for undefined.
+/// The caller closes the session, also after an error.
+priv fn live_send(mut p: LivePage, command: str, o: Options, end: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let next = command.clone()
+    let source = if p.live == 0 { page_source(p.page)? } else { "" }
+    let value: Option<str> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return .Err("page scripts ran out of time") }
+        let update = live_step_for(p.live, source, p.page.url, next, o.allow_private_network, (end - now) / 1_000_000 + 1)?
+        p.live = update.handle
+        p.timer = update.timer
+        p.waiting = update.waiting
+        if value is .None { value = .Some(update.value.clone()) }
+        if update.navigate.is_empty() {
+            p.page.body = std.bytes.of_str(update.html)
+            p.page.content_type = "text/html; charset=utf-8"
+            return .Ok(value ?? "")
+        }
+        // The page moved on, for example by clicking a link. As in the browser commands, it may not leave its origin.
+        p.moves += 1
+        if p.moves > MAX_PAGE_MOVES { return .Err("the page opened too many other pages") }
+        live_close(p.live)
+        p.live = 0
+        p.timer = .None
+        p.waiting = false
+        let url = update.navigate.clone()
+        if !trusts(o, url) { return .Err("the page tried to open another origin, which is blocked") }
+        p.page = request(url, o)?
+        if !runs_scripts(p.page, o) { return .Ok(value ?? "") }
+        source = page_source(p.page)?
+        next = "{\"op\":\"open\"}"
     }
 }
 
+/// Runs timers as they come due. Stops when --selector matches, when --wait has passed,
+/// or without both when no timer is due soon. Returns whether the selector was found.
+priv fn live_settle(mut p: LivePage, o: Options, end: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let limit = if o.wait is .Some(seconds) { seconds * 1000 } else if o.selector is .Some(_) { SELECTOR_WAIT_S * 1000 } else { SETTLE_MS }
+    let until = std.sys.Clock.now() + limit * 1_000_000
+    loop {
+        if o.selector is .Some(selector) {
+            let source = page_source(p.page)?
+            if has_match(source, selector)? { return .Ok(true) }
+        }
+        let now = std.sys.Clock.now()
+        let left = if now < until { (until - now) / 1_000_000 } else { 0 }
+        let pause = std.num.max(p.timer ?? left, 1)
+        if pause >= left {
+            // Nothing can change in the time left. Only --wait promises to use it up.
+            if o.wait is .Some(_) && o.selector is .None { std.sys.Clock.sleep(std.time.millis(left.to_i64())) }
+            return .Ok(o.selector is .None)
+        }
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        let _ = live_send(mut p, "{\"op\":\"tick\"}", o, end)?
+    }
+}
+
+/// Evaluates an expression and awaits a promise. Returns raw JSON, or empty for undefined.
+priv fn live_value(mut p: LivePage, expression: str, o: Options, end: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if p.live == 0 { return .Err("--eval runs only in HTML pages from --trusted-origin") }
+    let value = live_send(mut p, "{\"op\":\"eval\",\"key\":\"cli\",\"expression\":${std.json.encode(expression)}}", o, end)?
+    while p.waiting {
+        let .Some(due) = p.timer else { return .Err("the promise from --eval cannot settle") }
+        let now = std.sys.Clock.now()
+        let left = if now < end { (end - now) / 1_000_000 + 1 } else { 1 }
+        std.sys.Clock.sleep(std.time.millis(std.num.max(std.num.min(due, left), 1).to_i64()))
+        value = live_send(mut p, "{\"op\":\"await\",\"key\":\"cli\"}", o, end)?
+    }
+    .Ok(value)
+}
+
+/// What running a page left behind. `value` is the raw JSON of --eval.
+priv struct Ran {
+    page: Page
+    value: Option<str> = .None
+    found: bool = true
+}
+
+/// Runs the scripts of a page from the trusted origin and returns any other page unchanged.
+/// `settle` also waits for timers and --selector.
+priv fn run_trusted(move page: Page, o: Options, end: u64, settle: bool) -> Result<Ran, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let trusted = runs_scripts(page, o)
+    let p = LivePage { page: move page }
+    if !trusted && o.eval is .None { return .Ok(Ran { page: move p.page }) }
+    let done = run_steps(mut p, o, end, trusted, settle)
+    if p.live != 0 { live_close(p.live) }
+    match done {
+        .Ok(found) => .Ok(Ran { page: move p.page, value: found.0.clone(), found: found.1 }),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+priv fn run_steps(mut p: LivePage, o: Options, end: u64, trusted: bool, settle: bool) -> Result<(Option<str>, bool), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if trusted { let _ = live_send(mut p, "{\"op\":\"open\"}", o, end)? }
+    let found = if trusted && settle { live_settle(mut p, o, end)? } else { true }
+    let .Some(expression) = o.eval else { return .Ok((.None, found)) }
+    let value = live_value(mut p, expression, o, end)?
+    .Ok((.Some(value), found))
+}
+
+priv fn deadline(o: Options) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + o.timeout * 1_000_000_000
+}
+
+/// One page of scrape --dump. An HTTP error status is an error here.
 priv fn load(url: str, o: Options) -> Result<Vec<u8>, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    match move prepare_result(request(url, o), o) {
-        .Ok(page) => extract(move page, o),
-        .Err(reason) => .Err(reason),
+    let end = deadline(o)
+    let page = request(url, o)?
+    if page.status < 200 || page.status > 299 { return .Err("HTTP status ${page.status}") }
+    let ran = run_trusted(move page, o, end, false)?
+    let ready = prepare(move ran.page, o)?
+    extract(move ready, o)
+}
+
+/// Loads one page for the scrape report. Returns its title and the raw JSON of --eval, "null" without it.
+priv fn visit(url: str, o: Options, end: u64) -> Result<(str, str), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let page = request(url, o)?
+    let ran = run_trusted(move page, o, end, false)?
+    let value = ran.value ?? "null"
+    let ready = prepare(move ran.page, o)?
+    let source = page_source(ready)?
+    let (_, _, title) = browser_parse(source, ready.url)?
+    // A report has no undefined, so it becomes an empty string.
+    .Ok((title, if value.is_empty() { "\"\"" } else { value }))
+}
+
+priv fn scrape_page(url: str, o: Options) -> Scraped
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let began = std.sys.Clock.now()
+    let end = deadline(o)
+    let seen = visit(url, o, end)
+    let now = std.sys.Clock.now()
+    let ms = (now - began) / 1_000_000
+    match seen {
+        .Ok(found) => Scraped { title: found.0.clone(), value: found.1.clone(), ms },
+        .Err(reason) => Scraped { error: if now >= end || reason == "request timed out" { "timeout" } else { reason.clone() }, ms },
     }
 }
 
@@ -152,9 +312,38 @@ priv fn fetch_one(o: Options) -> Result<(), str>
             .Err(reason) => return .Err(reason.clone()),
         }
     }
-    match move prepare_result(move fetched, o) {
+    let live = false
+    if fetched is .Ok(page) {
+        if !o.quiet && page.status >= 400 { std.sys.Stdio.eprintln("ichor: HTTP status ${page.status}") }
+        live = !page.url.is_empty() && runs_scripts(page, o)
+    }
+    if live || (o.eval is .Some(_) && !o.trusted_scripts) {
+        // Waiting comes on top of the time limit.
+        let end = deadline(o) + (o.wait ?? SELECTOR_WAIT_S) * 1_000_000_000
+        let ran: Result<Ran, str> = match move fetched {
+            .Ok(page) => run_trusted(move page, o, end, true),
+            .Err(reason) => .Err(reason),
+        }
+        match move ran {
+            .Ok(done) => {
+                // Even --quiet must not hide that the page is not the one asked for.
+                if !done.found { std.sys.Stdio.eprintln("ichor: no element matched --selector within ${o.wait ?? SELECTOR_WAIT_S} seconds") }
+                if done.value is .Some(value) {
+                    write_fetch(std.bytes.of_str(eval_text(value)), o)?
+                    return .Ok(())
+                }
+                fetched = .Ok(move done.page)
+            },
+            .Err(reason) => return .Err(reason),
+        }
+    }
+    let ready: Result<Page, str> = match move fetched {
+        .Ok(page) => if live { .Ok(move page) } else { prepare(move page, o) },
+        .Err(reason) => .Err(reason),
+    }
+    match move ready {
         .Ok(page) => {
-            if o.wait is .Some(seconds) { std.sys.Clock.sleep(std.time.millis((seconds * 1000).to_i64())) }
+            if !live && o.wait is .Some(seconds) { std.sys.Clock.sleep(std.time.millis((seconds * 1000).to_i64())) }
             if o.screenshot is .Some(path) {
                 match capture(page, o) {
                     .Ok(png) => std.sys.Fs.write_atomic(path, png)?,
@@ -162,6 +351,12 @@ priv fn fetch_one(o: Options) -> Result<(), str>
                 }
             }
             if !wants_page(o) { return .Ok(()) }
+            // live_send already serialized this DOM. Parsing it again can insert nodes,
+            // such as a tbody around rows appended directly to a table by a script.
+            if live && runs_scripts(page, o) && dump_mode(o) == "html" {
+                write_fetch(page.body, o)?
+                return .Ok(())
+            }
             match extract(move page, o) {
                 .Ok(output) => write_fetch(output, o)?,
                 .Err(reason) => return .Err(reason.clone()),
@@ -172,7 +367,7 @@ priv fn fetch_one(o: Options) -> Result<(), str>
     }
 }
 
-/// Fetches one window of URLs at a time, which bounds memory and keeps output in input order.
+/// Prints whole pages. Fetches one window of URLs at a time, which bounds memory and keeps output in input order.
 priv fn scrape(o: Options) -> u8
     needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
     fails { std.sys.IoError } {
@@ -196,18 +391,17 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("ichor: $reason. See --help.")
             return 2
         }
+        if o.trusted_origin is .Some(_) && !live_available() {
+            std.sys.Stdio.eprintln("ichor: --trusted-origin needs the opt-in V8 build, see scripts/build-live")
+            return 2
+        }
         if o.command == "mcp" { return mcp_start(o) }
-        if o.command == "worker" { return worker_main(o.allow_private_network) }
+        if o.command == "worker" { return worker_main(BrowserPolicy { allow_private: o.allow_private_network, trusted: o.trusted_origin ?? "" }) }
         if o.command == "identity" { return identity_main(o.urls, o.user_agent ?? "", o.profile, o.force) }
         if o.command == "serve" || o.command == "webdriver" {
             let webdriver = o.command == "webdriver"
             let port = o.port ?? (if webdriver { 4444 } else { 9222 })
-            if o.trusted_origin is .Some(_) && !live_available() {
-                std.sys.Stdio.eprintln("ichor: --trusted-origin needs the opt-in V8 build, see scripts/build-live")
-                return 2
-            }
-            let policy = BrowserPolicy { allow_private: o.allow_private_network, trusted: o.trusted_origin ?? "" }
-            return serve_main(port.to_u16(), policy, webdriver)
+                return serve_main(port.to_u16(), BrowserPolicy { allow_private: o.allow_private_network, trusted: o.trusted_origin ?? "" }, webdriver)
         }
         if o.identity is .Some(name) && o.user_agent is .None {
             match identity_agent(name) {
@@ -219,7 +413,7 @@ pub fn main() -> u8 {
             }
         }
         try {
-            if o.command == "scrape" { return scrape(o)? }
+            if o.command == "scrape" { return if o.dump is .Some(_) { scrape(o)? } else { scrape_report(o)? } }
             if o.file is .Some(path) { return fetch_file(path, o)? }
             match fetch_one(o)? {
                 .Ok(_) => 0,

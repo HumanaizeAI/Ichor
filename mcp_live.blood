@@ -1,0 +1,431 @@
+namespace ichor
+
+/// Tool objects for tools/list, one per line, without the enclosing array. The first
+/// MCP_LIVE_STATIC also work on pages without scripts.
+priv const MCP_LIVE_TOOLS: str = r#"{"name":"browser_wait_for","description":"Wait until an element matches a CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"timeout":{"type":"number","description":"Seconds (default 30, at most 300)"}},"required":["selector"]}},
+{"name":"browser_wait_for_text","description":"Wait until a substring appears in the page text that browser_search reads.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"timeout":{"type":"number","description":"Seconds (default 30, at most 300)"}},"required":["text"]}},
+{"name":"browser_network_requests","description":"List the requests of the current page, one per line: [status] method URL (size). The page comes first, then what its scripts loaded. Status 0 means that a request was blocked or failed.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_click","description":"Click an element. Give a ref from browser_snapshot or browser_interactive_elements, or a CSS selector.","inputSchema":{"type":"object","properties":{"ref":{"type":"string","description":"Element ref such as e1-3"},"selector":{"type":"string"}}}},
+{"name":"browser_fill","description":"Replace the value of a form field or editable element.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"}},"required":["value"]}},
+{"name":"browser_type","description":"Add text to the end of a form field or editable element.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"}},"required":["text"]}},
+{"name":"browser_press_key","description":"Send keydown and keyup events to an element, or to the document. Only the page's own handlers react: it does not enter text, move the focus or submit a form.","inputSchema":{"type":"object","properties":{"key":{"type":"string","description":"Key name such as Enter, Tab or Escape"},"selector":{"type":"string","description":"Default the document"}},"required":["key"]}},
+{"name":"browser_select_option","description":"Choose an option of a <select> by its value or text.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"value":{"type":"string"}},"required":["selector","value"]}},
+{"name":"browser_evaluate","description":"Run JavaScript in the page and return the result. A promise is awaited.","inputSchema":{"type":"object","properties":{"expression":{"type":"string"},"timeoutMs":{"type":"number","description":"Milliseconds (default 5000, at most 300000)"}},"required":["expression"]}},
+{"name":"browser_wait_for_function","description":"Wait until a JavaScript expression is truthy. A function or promise is always truthy, so call the function yourself.","inputSchema":{"type":"object","properties":{"function":{"type":"string","description":"JavaScript expression"},"timeout":{"type":"number","description":"Milliseconds (default 30000, at most 300000)"},"pollIntervalMs":{"type":"number","description":"Milliseconds between checks (default 100)"}},"required":["function"]}},
+{"name":"browser_fill_form","description":"Fill several fields in one call, then click a submit button if one is given. A field that fails stops the submit.","inputSchema":{"type":"object","properties":{"fields":{"type":"array","description":"At most 200 fields","items":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"type":{"type":"string","enum":["text","check","uncheck","select"],"description":"Default text"}}}},"submit_ref":{"type":"string"},"submit_selector":{"type":"string"}},"required":["fields"]}},
+{"name":"browser_scroll","description":"Scroll the page, or bring an element into view.","inputSchema":{"type":"object","properties":{"direction":{"type":"string","enum":["top","bottom","up","down","left","right"],"description":"Default down"},"amount":{"type":"number","description":"Pixels (default one viewport)"},"ref":{"type":"string"},"selector":{"type":"string"}}}},
+{"name":"browser_console_messages","description":"List what the pages of this tab logged, one message per line with its level.","inputSchema":{"type":"object","properties":{}}}"#
+priv const MCP_LIVE_STATIC: u64 = 3
+
+priv const MCP_NO_SCRIPTS: str = "scripts do not run on this page. Start ichor with --trusted-origin for the page's exact origin"
+priv const MCP_MAX_WAIT_MS: u64 = 300_000
+/// Clicks and other input share this limit with the page's handlers.
+priv const MCP_INPUT_MS: u64 = 10_000
+priv const MCP_POLL_MS: u64 = 100
+priv const MCP_MAX_LOG: u64 = 1000
+priv const MCP_MAX_FILL: u64 = 200
+
+/// What one command did, apart from what the tab took over.
+priv struct McpDone {
+    text: str
+    failed: Option<str>
+    navigate: str
+    waiting: bool
+    timer: Option<u64>
+}
+
+/// Starts the scripts of a page that just loaded, if its final URL is trusted.
+priv fn mcp_live_open(mut tab: McpTab, policy: BrowserPolicy, mut cookies: Cookies) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if !live_available() || !browser_trusts(policy, tab.page.url) { return .Ok(()) }
+    let seed = mcp_live_seed(tab.page.url, cookies)
+    let opened = live_step(0, tab.page.source, tab.page.url, "{\"op\":\"open\",\"storage\":$seed}", policy.allow_private)?
+    tab.live = opened.handle
+    let refs = McpRefs {}
+    let _ = mcp_live_step(mut tab, mut refs, mut cookies, policy, "\"do\":\"none\"", MCP_INPUT_MS)?
+    .Ok(())
+}
+
+/// The web storage kept for a page's exact origin, as JSON for live/session.js.
+priv fn mcp_live_seed(url: str, cookies: Cookies) -> str {
+    let origin = mcp_origin(url)
+    for entry in cookies.storage {
+        if entry.origin == origin { return "{\"local\":${mcp_pairs(entry.local)},\"session\":${mcp_pairs(entry.session)}}" }
+    }
+    "{\"local\":[],\"session\":[]}"
+}
+
+/// Saves the web storage of every open page, or with `restore` gives each page what the session holds for its origin.
+priv fn mcp_live_storage(mut s: McpSession, restore: bool) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let shown = s.active
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].live == 0 { continue }
+        let command = if restore { "\"do\":\"store\",\"storage\":${mcp_live_seed(s.tabs[i].page.url, s.cookies)}" } else { "\"do\":\"none\"" }
+        // Refs name elements of the shown tab only.
+        let refs = if i == shown { McpRefs {} } else { std.mem.replace(mut s.refs, McpRefs {}) }
+        s.active = i
+        let ran = mcp_live_run(mut s, command, MCP_INPUT_MS)
+        let followed: Result<(), str> = match move ran {
+            .Ok(done) => mcp_live_follow(mut s, done),
+            .Err(reason) => .Err(reason),
+        }
+        s.active = shown
+        if i != shown { s.refs = move refs }
+        followed?
+    }
+    .Ok(())
+}
+
+priv fn mcp_pairs(pairs: Vec<(str, str)>) -> str {
+    let rows: Vec<str> = []
+    for pair in pairs { rows.push("[${std.json.encode(pair.0)},${std.json.encode(pair.1)}]") }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// Lets the active page run what is due, and takes over what changed. A page whose session ended stays as it was, without scripts.
+priv fn mcp_live_refresh(mut s: McpSession) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if s.tabs[s.active].live == 0 { return .Ok(()) }
+    let done = mcp_live_run(mut s, "\"do\":\"none\"", MCP_INPUT_MS)?
+    mcp_live_follow(mut s, done)
+}
+
+/// Runs a command on the active page.
+priv fn mcp_live_run(mut s: McpSession, command: str, limit: u64) -> Result<McpDone, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let at = s.active
+    let policy = BrowserPolicy { allow_private: s.policy.allow_private, trusted: s.policy.trusted.clone() }
+    let ran = mcp_live_step(mut s.tabs[at], mut s.refs, mut s.cookies, policy, command, limit)
+    if ran is .Ok(_) { return ran }
+    // The reply was lost, for example because a script ran too long. The page may still have changed.
+    let again = mcp_live_step(mut s.tabs[at], mut s.refs, mut s.cookies, policy, "\"do\":\"none\",\"full\":true", MCP_INPUT_MS)
+    if again is .Err(_) {
+        live_close(s.tabs[at].live)
+        s.tabs[at].live = 0
+    }
+    ran
+}
+
+/// Opens the URL that a clicked link, a form or a script asked for.
+priv fn mcp_live_follow(mut s: McpSession, done: McpDone) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if done.navigate.is_empty() { return .Ok(()) }
+    if !browser_trusts(s.policy, done.navigate) { return .Err("the page tried to open another origin, which is blocked") }
+    let _ = mcp_navigate(mut s, done.navigate)?
+    .Ok(())
+}
+
+/// Sends one command to a page and takes over its HTML, console, requests and web storage. Refs are sent as
+/// positions among all elements and come back the same way, so they follow elements that moved.
+priv fn mcp_live_step(mut tab: McpTab, mut refs: McpRefs, mut cookies: Cookies, policy: BrowserPolicy, command: str, limit: u64) -> Result<McpDone, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let view = mcp_take_view(mut tab)?
+    let places: Vec<str> = []
+    for entry in refs.nodes {
+        let at = view.live.binary_search(entry.1) catch { NotFound => continue }
+        places.push("[${entry.0},$at]")
+    }
+    let total = view.live.len()
+    tab.parsed = .Some(move view)
+    let update = live_step_for(tab.live, "", tab.page.url, "{\"op\":\"mcp\",\"refs\":[${std.text.join(places, ",")}],\"total\":$total,$command}", policy.allow_private, limit)?
+    let reply = std.json.Value.parse(update.value) catch { std.json.Bad { .. } => return .Err("the page session sent a bad reply") }
+    if storage_text(reply, "html") is .Some(source) { mcp_replace(mut tab, source)? }
+    mcp_live_refs(tab, mut refs, reply)
+    if reply.get_view("console") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { continue }
+            tab.console.push("[${storage_text(entry, "type") ?? "log"}] ${storage_text(entry, "text") ?? ""}")
+        }
+    }
+    if tab.console.len() > MCP_MAX_LOG { tab.console = tab.console.slice(tab.console.len() - MCP_MAX_LOG, tab.console.len()) }
+    if reply.get_view("network") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { continue }
+            if tab.requests.len() >= MCP_MAX_LOG { break }
+            tab.requests.push(McpRequest {
+                method: storage_text(entry, "method") ?? "", url: storage_text(entry, "url") ?? "",
+                status: std.num.min(mcp_live_number(entry, "status"), 999).to_u16(), bytes: mcp_live_number(entry, "bytes"),
+            })
+        }
+    }
+    let local = mcp_live_changes(reply, "local")
+    let session = mcp_live_changes(reply, "session")
+    if !(local.is_empty() && session.is_empty()) && !mcp_live_store(mcp_origin(tab.page.url), mut cookies, local, session) {
+        tab.console.push("[warning] ichor keeps at most 4 MiB of web storage. What this page just stored is lost when it closes.")
+    }
+    .Ok(McpDone {
+        text: storage_text(reply, "text") ?? "", failed: storage_text(reply, "failed"),
+        navigate: update.navigate.clone(), waiting: update.waiting, timer: update.timer,
+    })
+}
+
+priv fn mcp_live_number(entry: std.json.Value, key: str) -> u64 {
+    let .Some(value) = entry.get_view(key) else { return 0 }
+    value.as_u64() ?? 0
+}
+
+/// Gives refs the node numbers of the tab's present tree. Without a sure match they end.
+priv fn mcp_live_refs(tab: McpTab, mut refs: McpRefs, reply: std.json.Value) {
+    refs.nodes = []
+    let .Some(view) = tab.parsed else { return }
+    if !view.ordered || mcp_live_number(reply, "total") != view.live.len() { return }
+    let .Some(list) = reply.get_view("refs") else { return }
+    for i in 0..list.len() {
+        let .Some(pair) = list.at_view(i) else { continue }
+        let .Some(number) = pair.at_view(0) else { continue }
+        let .Some(place) = pair.at_view(1) else { continue }
+        let at = place.as_u64() ?? view.live.len()
+        if at < view.live.len() { refs.nodes.push((number.as_u64() ?? 0, view.live[at])) }
+    }
+}
+
+/// Applies what a page did to its web storage. False if that would pass the size limit, and then nothing changes.
+priv fn mcp_live_store(origin: str, mut cookies: Cookies, local: Vec<(str, Option<str>)>, session: Vec<(str, Option<str>)>) -> bool {
+    let entry = OriginStorage { origin: origin.clone() }
+    let at = cookies.storage.len()
+    let others: u64 = 0
+    for i in 0..cookies.storage.len() {
+        if cookies.storage[i].origin == origin {
+            at = i
+            entry = cookies.storage[i].clone()
+        } else { others += storage_size(cookies.storage[i]) }
+    }
+    mcp_live_merge(mut entry.local, local)
+    mcp_live_merge(mut entry.session, session)
+    if others + storage_size(entry) > MAX_WEB_STORAGE { return false }
+    if at == cookies.storage.len() { cookies.storage.push(move entry) } else { cookies.storage[at] = move entry }
+    true
+}
+
+priv fn mcp_live_merge(mut area: Vec<(str, str)>, changes: Vec<(str, Option<str>)>) {
+    let out: Vec<(str, str)> = []
+    for old in area {
+        let kept = true
+        for change in changes { if change.0 == old.0 { kept = false } }
+        if kept { out.push((old.0.clone(), old.1.clone())) }
+    }
+    for change in changes {
+        if change.1 is .Some(value) { out.push((change.0.clone(), value.clone())) }
+    }
+    area = out
+}
+
+/// Pairs of a key and its new value, or none if the page removed it.
+priv fn mcp_live_changes(reply: std.json.Value, name: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let .Some(list) = reply.get_view(name) else { return out }
+    for i in 0..list.len() {
+        let .Some(pair) = list.at_view(i) else { continue }
+        let .Some(key) = pair.at_view(0) else { continue }
+        let .Some(value) = pair.at_view(1) else { continue }
+        out.push((key.as_str() ?? "", if value.as_str() is .Some(text) { .Some(text.clone()) } else { .None }))
+    }
+    out
+}
+
+/// A string argument that may be empty.
+priv fn mcp_live_text(args: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(text) = storage_text(args, key) else { return .Err("Missing $key parameter") }
+    .Ok(text)
+}
+
+/// A time argument in milliseconds. `unit` is how many of them one of its units has.
+priv fn mcp_live_time(args: std.json.Value, key: str, unit: f64, fallback: u64) -> u64 {
+    let .Some(value) = args.get_view(key) else { return fallback }
+    let .Some(n) = value.as_f64() else { return fallback }
+    if !(n >= 0.0) { return fallback }
+    std.f64.min(n * unit, MCP_MAX_WAIT_MS.to_f64()).to_u64()
+}
+
+/// The JSON fields that name an element for live/session.js, from arguments called `ref` and `selector`.
+/// A ref wins over a selector, and one that is not in the latest listing is an error.
+priv fn mcp_live_at(refs: McpRefs, args: std.json.Value, ref_key: str, selector_key: str) -> Result<str, str> {
+    if storage_text(args, ref_key) is .Some(label) {
+        let _ = mcp_deref(refs, label)?
+        let dash = label.find("-") catch { NotFound => return .Err("unknown ref '$label'") }
+        let number = label[dash + 1..].clone()
+        return .Ok("\"ref\":$number,\"label\":${std.json.encode(label)}")
+    }
+    let .Some(selector) = storage_text(args, selector_key) else { return .Err("Missing 'ref' or 'selector' parameter") }
+    .Ok("\"selector\":${std.json.encode(selector)}")
+}
+
+priv fn mcp_live_name(args: std.json.Value) -> str {
+    storage_text(args, "ref") ?? storage_text(args, "selector") ?? ""
+}
+
+/// Runs a tool that acts on the active page.
+priv fn mcp_live_tool(mut s: McpSession, name: str, args: std.json.Value) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match name {
+        "browser_wait_for" => return mcp_wait(mut s, mcp_live_text(args, "selector")?, true, mcp_live_time(args, "timeout", 1000.0, 30_000)),
+        "browser_wait_for_text" => return mcp_wait(mut s, mcp_live_text(args, "text")?, false, mcp_live_time(args, "timeout", 1000.0, 30_000)),
+        "browser_network_requests" => {
+            mcp_live_refresh(mut s)?
+            let rows: Vec<str> = []
+            for r in s.tabs[s.active].requests { rows.push("[${r.status}] ${r.method} ${r.url} (${r.bytes}B)") }
+            return .Ok(if rows.is_empty() { "No network requests recorded." } else { std.text.join(rows, "\n") })
+        },
+        "browser_console_messages" => {
+            mcp_live_refresh(mut s)?
+            let lines = s.tabs[s.active].console
+            return .Ok(if lines.is_empty() { "No console messages." } else { std.text.join(lines, "\n") })
+        },
+        _ => {},
+    }
+    let (command, answer) = mcp_live_command(s.refs, name, args)?
+    if s.tabs[s.active].live == 0 { return .Err(MCP_NO_SCRIPTS) }
+    if name == "browser_evaluate" { return mcp_evaluate(mut s, command, mcp_live_time(args, "timeoutMs", 1.0, 5000)) }
+    if name == "browser_wait_for_function" { return mcp_wait_function(mut s, args) }
+    let done = mcp_live_run(mut s, command, MCP_INPUT_MS)?
+    if done.failed is .Some(reason) { return .Err(reason.clone()) }
+    mcp_live_follow(mut s, done)?
+    .Ok(if answer.is_empty() { done.text } else { answer })
+}
+
+/// Checks a tool's arguments. Gives its command for live/session.js, and its answer unless the page words that.
+priv fn mcp_live_command(refs: McpRefs, name: str, args: std.json.Value) -> Result<(str, str), str> {
+    match name {
+        "browser_click" => {
+            let at = mcp_live_at(refs, args, "ref", "selector")?
+            .Ok(("\"do\":\"click\",\"at\":{$at}", "Clicked '${mcp_live_name(args)}'"))
+        },
+        "browser_fill" | "browser_type" => {
+            let fill = name == "browser_fill"
+            let value = mcp_live_text(args, if fill { "value" } else { "text" })?
+            let at = mcp_live_at(refs, args, "ref", "selector")?
+            let who = mcp_live_name(args)
+            .Ok(("\"do\":\"${if fill { "fill" } else { "type" }}\",\"at\":{$at},\"value\":${std.json.encode(value)}", if fill { "Filled '$who' with value" } else { "Typed into '$who'" }))
+        },
+        "browser_press_key" => {
+            let key = mcp_live_text(args, "key")?
+            let at = if storage_text(args, "selector") is .Some(selector) { ",\"at\":{\"selector\":${std.json.encode(selector)}}" } else { "" }
+            .Ok(("\"do\":\"key\",\"value\":${std.json.encode(key)}$at", "Pressed key '$key'"))
+        },
+        "browser_select_option" => {
+            let selector = mcp_live_text(args, "selector")?
+            let value = mcp_live_text(args, "value")?
+            .Ok(("\"do\":\"select\",\"at\":{\"selector\":${std.json.encode(selector)}},\"value\":${std.json.encode(value)}", "Selected '$value' in '$selector'"))
+        },
+        "browser_evaluate" => .Ok(("\"do\":\"eval\",\"key\":\"mcp\",\"expression\":${std.json.encode(mcp_live_text(args, "expression")?)}", "")),
+        "browser_wait_for_function" => {
+            let _ = mcp_live_text(args, "function")?
+            .Ok(("", ""))
+        },
+        "browser_fill_form" => .Ok((mcp_live_form(refs, args)?, "")),
+        "browser_scroll" => {
+            if storage_text(args, "ref") is .Some(_) || storage_text(args, "selector") is .Some(_) {
+                let at = mcp_live_at(refs, args, "ref", "selector")?
+                return .Ok(("\"do\":\"scroll\",\"at\":{$at}", ""))
+            }
+            let direction = storage_text(args, "direction") ?? "down"
+            if !(direction is "top" | "bottom" | "up" | "down" | "left" | "right") { return .Err("direction must be top, bottom, up, down, left or right") }
+            let amount = ""
+            if args.get_view("amount") is .Some(value) {
+                if value.is_number() { amount = ",\"amount\":${value.encode()}" }
+            }
+            .Ok(("\"do\":\"scroll\",\"direction\":\"$direction\"$amount", ""))
+        },
+        _ => .Err("unknown tool"),
+    }
+}
+
+/// A field with a bad ref does not stop the others. live/session.js reports it with the rest.
+priv fn mcp_live_form(refs: McpRefs, args: std.json.Value) -> Result<str, str> {
+    let .Some(fields) = args.get_view("fields") else { return .Err("Missing fields array") }
+    if !fields.is_array() { return .Err("Missing fields array") }
+    if fields.len() > MCP_MAX_FILL { return .Err("fields must have at most $MCP_MAX_FILL entries") }
+    let rows: Vec<str> = []
+    for i in 0..fields.len() {
+        let .Some(field) = fields.at_view(i) else { continue }
+        let kind = storage_text(field, "type") ?? "text"
+        let at = match mcp_live_at(refs, field, "ref", "selector") {
+            .Err(reason) => "\"problem\":${std.json.encode(reason)}",
+            .Ok(found) => if kind is "text" | "check" | "uncheck" | "select" { found.clone() } else { "\"problem\":${std.json.encode("unknown field type '$kind'")}" },
+        }
+        rows.push("{$at,\"kind\":${std.json.encode(kind)},\"value\":${std.json.encode(storage_text(field, "value") ?? "")}}")
+    }
+    let submit = ""
+    if storage_text(args, "submit_ref") is .Some(_) || storage_text(args, "submit_selector") is .Some(_) {
+        submit = ",\"submit\":{${mcp_live_at(refs, args, "submit_ref", "submit_selector")?}}"
+    }
+    .Ok("\"do\":\"form\",\"fields\":[${std.text.join(rows, ",")}]$submit")
+}
+
+/// Sleeps until the page has work again, at most one poll interval and not past `end`.
+priv fn mcp_live_pause(timer: Option<u64>, most: u64, end: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= end { return }
+    let rest = std.num.min(std.num.clamp(timer ?? most, 1, std.num.max(most, 1)), (end - now) / 1_000_000 + 1)
+    std.sys.Clock.sleep(std.time.millis(rest.to_i64()))
+}
+
+priv fn mcp_evaluate(mut s: McpSession, command: str, asked: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let limit = if asked == 0 { 5000 } else { asked }
+    let end = std.sys.Clock.now() + limit * 1_000_000
+    let next = command.clone()
+    loop {
+        let left = (end - std.num.min(std.sys.Clock.now(), end)) / 1_000_000 + 1
+        let done = match mcp_live_run(mut s, next, left) {
+            .Ok(ready) => ready,
+            .Err(reason) => return .Err(if reason.starts_with("page scripts exceeded") { "JavaScript evaluation exceeded ${limit}ms" } else { reason.clone() }),
+        }
+        if done.failed is .Some(reason) { return .Err(reason.clone()) }
+        if !done.navigate.is_empty() {
+            mcp_live_follow(mut s, done)?
+            return .Ok(if done.waiting { "null" } else { done.text })
+        }
+        if !done.waiting { return .Ok(done.text) }
+        if std.sys.Clock.now() >= end {
+            let _ = mcp_live_run(mut s, "\"do\":\"forget\",\"key\":\"mcp\"", MCP_INPUT_MS)
+            return .Err("Runtime.evaluate promise did not settle within ${limit}ms")
+        }
+        mcp_live_pause(done.timer, MCP_POLL_MS / 10, end)
+        next = "\"do\":\"await\",\"key\":\"mcp\""
+    }
+}
+
+priv fn mcp_wait_function(mut s: McpSession, args: std.json.Value) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let source = mcp_live_text(args, "function")?
+    let limit = mcp_live_time(args, "timeout", 1.0, 30_000)
+    let every = std.num.max(mcp_live_time(args, "pollIntervalMs", 1.0, MCP_POLL_MS), 1)
+    let end = std.sys.Clock.now() + limit * 1_000_000
+    let polls: u64 = 0
+    loop {
+        polls += 1
+        let left = (end - std.num.min(std.sys.Clock.now(), end)) / 1_000_000 + 1
+        let done = mcp_live_run(mut s, "\"do\":\"test\",\"expression\":${std.json.encode(source)}", left)?
+        if done.failed is .Some(reason) { return .Err(reason.clone()) }
+        mcp_live_follow(mut s, done)?
+        if done.text == "yes" { return .Ok("condition met after $polls poll(s)") }
+        if s.tabs[s.active].live == 0 { return .Err(MCP_NO_SCRIPTS) }
+        if std.sys.Clock.now() >= end { return .Err("condition not met within $limit ms after $polls poll(s): ${mcp_cut(source, 200)}") }
+        mcp_live_pause(.None, every, end)
+    }
+}
+
+/// Waits for a selector or a text. The tab's tree follows the page, so this needs no script and works on static pages.
+priv fn mcp_wait(mut s: McpSession, wanted: str, by_selector: bool, limit: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let end = std.sys.Clock.now() + limit * 1_000_000
+    let missing = if by_selector { "Timeout waiting for '$wanted'" } else { "Timeout waiting for text ${std.json.encode(wanted)}" }
+    loop {
+        mcp_live_refresh(mut s)?
+        let at = s.active
+        let view = mcp_take_view(mut s.tabs[at])?
+        let found: Result<bool, str> = if by_selector {
+            match mcp_select(mut view, wanted, true) {
+                .Ok(ids) => .Ok(!ids.is_empty()),
+                .Err(reason) => .Err(reason.clone()),
+            }
+        } else { .Ok(mcp_body_text(view.tree).contains(wanted)) }
+        s.tabs[at].parsed = .Some(move view)
+        if found? { return .Ok(if by_selector { "Found '$wanted'" } else { "Found text ${std.json.encode(wanted)}" }) }
+        if s.tabs[at].live == 0 { return .Err("$missing. This page runs no scripts, so it cannot change") }
+        if std.sys.Clock.now() >= end { return .Err(missing) }
+        mcp_live_pause(.None, MCP_POLL_MS, end)
+    }
+}

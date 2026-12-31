@@ -236,17 +236,21 @@ priv fn LiveDom.open(d: LiveDom, mut out: str, id: u64) {
     let node: view LiveNode = d.nodes[id]
     match node.kind {
         .Element => {
-            out.push("<${node.tag}")
+            out.push("<")
+            out.push(node.tag)
             for attr in node.attrs {
-                let value = escaped(attr.value).replace("\"", "&quot;")
-                out.push(" ${attr.name}=\"$value\"")
+                out.push(" ")
+                out.push(attr.name)
+                out.push("=\"")
+                push_escaped_html(mut out, attr.value, true)
+                out.push("\"")
             }
             out.push(">")
         },
         .Text => {
             let raw = node.parent != NIL && d.nodes[node.parent].tag is "script" | "style" | "xmp" | "iframe" |
                 "noembed" | "noframes" | "noscript" | "plaintext"
-            out.push(if raw { node.text.clone() } else { escaped(node.text) })
+            if raw { out.push(node.text) } else { push_escaped_html(mut out, node.text, false) }
         },
         .Comment => out.push("<!--${node.text}-->"),
         _ => {},
@@ -270,7 +274,11 @@ pub fn LiveDom.html(d: LiveDom, root: u64, outer: bool) -> str {
         let tag: view str = d.nodes[at].tag
         let void = tag is "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame" | "hr" |
             "img" | "input" | "keygen" | "link" | "meta" | "param" | "source" | "track" | "wbr"
-        if shown && d.nodes[at].kind == .Element && !void { out.push("</$tag>") }
+        if shown && d.nodes[at].kind == .Element && !void {
+            out.push("</")
+            out.push(tag)
+            out.push(">")
+        }
         if at == root { break }
         entering = d.nodes[at].next != NIL
         at = if entering { d.nodes[at].next } else { d.nodes[at].parent }

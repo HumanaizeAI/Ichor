@@ -1,0 +1,123 @@
+namespace ichor
+
+priv const LB_FLUSH: str = "<style>body{margin:0}</style>"
+
+priv fn lb_find(source: str, boxes: Vec<LayoutBox>, id_attr: str) -> Option<LayoutBox> fails { html.ParseError } {
+    let tree = html.parse(source)?
+    let nodes: [html.Node] = tree.nodes()
+    for b in boxes {
+        if b.node < nodes.len && tree.attr(b.node, "id") == .Some(id_attr) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn lb_close(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.02 }
+
+test "layout_boxes maps parser indices for full documents and fragments" {
+    let full = "<html><head><style>body{margin:0}</style></head><body><div id=a style='margin:10px 20px;padding:5px;border:2px solid;width:100px;height:30px'></div><div id=b style='height:40px'><p id=c style='margin:0;height:7px'></p></div></body></html>"
+    let tree = html.parse(full)?
+    let .Ok(boxes) = layout_boxes(full, 400, 300) else { assert false; return }
+    // Verify strict ascending document order and exact parser indices.
+    for i in 1..boxes.len() { assert boxes[i].node > boxes[i - 1].node }
+    let .Some(a) = lb_find(full, boxes, "a")? else { assert false; return }
+    let .Some(b) = lb_find(full, boxes, "b")? else { assert false; return }
+    let .Some(c) = lb_find(full, boxes, "c")? else { assert false; return }
+    assert tree.nodes()[a.node].tag == "div" && tree.nodes()[c.node].tag == "p"
+    assert lb_close(a.x, 20.0) && lb_close(a.y, 10.0) && lb_close(a.width, 114.0) && lb_close(a.height, 44.0)
+    assert lb_close(b.x, 0.0) && lb_close(b.y, 64.0) && lb_close(b.width, 400.0) && lb_close(b.height, 40.0)
+    assert lb_close(c.x, 0.0) && lb_close(c.y, 64.0) && lb_close(c.width, 400.0) && lb_close(c.height, 7.0)
+
+    // Fragment without <html> or <body>: synthetic wrappers must not appear, and node ids match html.parse(frag).
+    let frag = "$LB_FLUSH<div id=x style='width:50px;height:25px'></div><p id=y style='margin:0;height:12px'></p>"
+    let ftree = html.parse(frag)?
+    let .Ok(fboxes) = layout_boxes(frag, 200, 200) else { assert false; return }
+    assert fboxes.len() == 2
+    assert ftree.attr(fboxes[0].node, "id") == .Some("x") && ftree.attr(fboxes[1].node, "id") == .Some("y")
+    assert lb_close(fboxes[0].width, 50.0) && lb_close(fboxes[0].height, 25.0)
+    assert lb_close(fboxes[1].y, 25.0) && lb_close(fboxes[1].height, 12.0)
+
+    // Document with <html><head> but no <body>: synthetic <body> is omitted, <html> and <div id=z> map accurately.
+    let no_body = "<html><head><style>body{margin:0}</style></head><div id=z style='width:80px;height:15px'></div></html>"
+    let ntree = html.parse(no_body)?
+    let .Ok(nboxes) = layout_boxes(no_body, 200, 200) else { assert false; return }
+    let .Some(z) = lb_find(no_body, nboxes, "z")? else { assert false; return }
+    assert ntree.nodes()[z.node].tag == "div" && lb_close(z.width, 80.0) && lb_close(z.height, 15.0)
+    for item in nboxes { assert ntree.nodes()[item.node].tag != "body" }
+}
+
+test "layout_boxes handles positioned, floated, flex, grid and table boxes" {
+    let pos = "$LB_FLUSH<div id=r style='position:relative;left:30px;top:20px;width:200px;height:100px;overflow:hidden'><b id=a style='position:absolute;right:10px;bottom:5px;width:40px;height:20px'></b></div><div id=f style='position:fixed;right:0;bottom:0;width:50px;height:60px'></div><div id=g style='float:right;width:80px;height:10px'></div>"
+    let .Ok(pboxes) = layout_boxes(pos, 400, 300) else { assert false; return }
+    let .Some(r) = lb_find(pos, pboxes, "r")? else { assert false; return }
+    let .Some(a) = lb_find(pos, pboxes, "a")? else { assert false; return }
+    let .Some(f) = lb_find(pos, pboxes, "f")? else { assert false; return }
+    let .Some(g) = lb_find(pos, pboxes, "g")? else { assert false; return }
+    assert lb_close(r.x, 30.0) && lb_close(r.y, 20.0) && lb_close(r.width, 200.0) && lb_close(r.height, 100.0)
+    assert lb_close(a.x, 180.0) && lb_close(a.y, 95.0) && lb_close(a.width, 40.0) && lb_close(a.height, 20.0)
+    assert lb_close(f.x, 350.0) && lb_close(f.y, 240.0) && lb_close(f.width, 50.0) && lb_close(f.height, 60.0)
+    assert lb_close(g.x, 320.0) && lb_close(g.y, 100.0) && lb_close(g.width, 80.0) && lb_close(g.height, 10.0)
+
+    let complex = "$LB_FLUSH<div style='display:flex;height:50px;justify-content:center;align-items:center'><button id=btn style='width:60px;height:20px;border:0;padding:0'>x</button></div><div style='display:grid;grid-template-columns:100px 100px;gap:10px'><p id=g1 style='margin:0;height:5px'></p><p id=g2 style='margin:0;height:9px'></p></div><table style='border-spacing:0'><tbody id=tb><tr id=r1><td style='padding:0;width:50px;height:20px'></td></tr><tr id=r2><td style='padding:0;height:30px'></td></tr></tbody></table>"
+    let .Ok(cboxes) = layout_boxes(complex, 400, 300) else { assert false; return }
+    let .Some(btn) = lb_find(complex, cboxes, "btn")? else { assert false; return }
+    let .Some(g1) = lb_find(complex, cboxes, "g1")? else { assert false; return }
+    let .Some(g2) = lb_find(complex, cboxes, "g2")? else { assert false; return }
+    let .Some(tb) = lb_find(complex, cboxes, "tb")? else { assert false; return }
+    assert lb_close(btn.x, 170.0) && lb_close(btn.y, 15.0) && lb_close(btn.width, 60.0) && lb_close(btn.height, 20.0)
+    assert lb_close(g1.x, 0.0) && lb_close(g1.y, 50.0) && lb_close(g1.width, 100.0)
+    assert lb_close(g2.x, 110.0) && lb_close(g2.y, 50.0) && lb_close(g2.height, 9.0)
+    assert lb_close(tb.y, 59.0) && lb_close(tb.height, 50.0)
+}
+
+test "layout_boxes covers inline padding, wrapping and omits undisplayed elements" {
+    let inline = "$LB_FLUSH<div style='font:16px/20px sans-serif'><span id=ib style='display:inline-block;width:30px;height:20px'></span><a id=a style='padding:0 6px;border:1px solid'>go</a><a id=b>go</a><a id=empty></a></div><div style='width:60px;font:16px/20px monospace'><a id=wrap>aaaa bbbb cccc</a></div>"
+    let .Ok(iboxes) = layout_boxes(inline, 600, 300) else { assert false; return }
+    let .Some(a) = lb_find(inline, iboxes, "a")? else { assert false; return }
+    let .Some(b) = lb_find(inline, iboxes, "b")? else { assert false; return }
+    let .Some(wrap) = lb_find(inline, iboxes, "wrap")? else { assert false; return }
+    assert lb_close(a.x, 30.0) && lb_close(a.width - b.width, 14.0) && lb_close(a.height - b.height, 2.0)
+    assert lb_find(inline, iboxes, "empty")? is .None
+    assert wrap.height > 50.0 && wrap.width < 60.0
+
+    let vis = "$LB_FLUSH<title id=t>t</title><p id=d style='display:none'><b id=in>x</b></p><p id=h hidden>x</p><template><p id=tp>x</p></template><script id=sc>1</script><p id=v style='visibility:hidden;margin:0;height:12px'>x</p>"
+    let .Ok(vboxes) = layout_boxes(vis, 100, 100) else { assert false; return }
+    for name in ["t", "d", "in", "h", "tp", "sc"] { assert lb_find(vis, vboxes, name)? is .None }
+    let .Some(v) = lb_find(vis, vboxes, "v")? else { assert false; return }
+    assert lb_close(v.x, 0.0) && lb_close(v.y, 0.0) && lb_close(v.width, 100.0) && lb_close(v.height, 12.0)
+}
+
+test "layout_boxes validates viewport bounds and handles empty or deep pages" {
+    assert layout_boxes("", 100, 100) is .Ok(_)
+    let .Ok(empty) = layout_boxes("", 100, 100) else { assert false; return }
+    assert empty.is_empty()
+    assert layout_boxes("<p>x</p>", 0, 100).is_err()
+    assert layout_boxes("<p>x</p>", 100, 0).is_err()
+    assert layout_boxes("<p>x</p>", 16_385, 1).is_err()
+    assert layout_boxes("<p>x</p>", 8000, 8000).is_err()
+    assert layout_boxes("<div>".repeat(200), 100, 100).is_err()
+    // Depth 127 parses directly, hits DepthLimit if wrapped with <html><body>, and falls back to orig.
+    let deep = "${"<div>".repeat(126)}<p id=deep style='margin:0;height:11px'></p>"
+    let .Ok(dboxes) = layout_boxes(deep, 200, 200) else { assert false; return }
+    let .Some(dp) = lb_find(deep, dboxes, "deep")? else { assert false; return }
+    assert lb_close(dp.height, 11.0)
+}
+
+test "layout_boxes handles negative letter-spacing, controls, and edge-case markup" {
+    let neg = "$LB_FLUSH<div style='margin-left:300px'><a id=a style='letter-spacing:-50px'>abc</a></div>"
+    let .Ok(nboxes) = layout_boxes(neg, 600, 100) else { assert false; return }
+    let .Some(a) = lb_find(neg, nboxes, "a")? else { assert false; return }
+    assert a.x < 300.0 && a.width > 0.0
+
+    let ctrl = "$LB_FLUSH<div style='font:16px/20px sans-serif'><label id=lbl><input id=inp style='width:50px'> x</label><img id=im style='width:40px;height:10px'></div>"
+    let .Ok(cboxes) = layout_boxes(ctrl, 600, 200) else { assert false; return }
+    let .Some(lbl) = lb_find(ctrl, cboxes, "lbl")? else { assert false; return }
+    let .Some(inp) = lb_find(ctrl, cboxes, "inp")? else { assert false; return }
+    let .Some(im) = lb_find(ctrl, cboxes, "im")? else { assert false; return }
+    assert lbl.width > inp.width && lb_close(im.width, 40.0) && lb_close(im.height, 10.0)
+
+    // `</head>` inside a script in an <html> doc without <body> must still map elements accurately.
+    let tricky = "<html><script>var s='</head>';</script><div id=ok style='width:70px;height:14px'></div></html>"
+    let .Ok(tboxes) = layout_boxes(tricky, 200, 200) else { assert false; return }
+    let .Some(ok) = lb_find(tricky, tboxes, "ok")? else { assert false; return }
+    assert lb_close(ok.width, 70.0) && lb_close(ok.height, 14.0)
+}

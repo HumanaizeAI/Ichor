@@ -2,12 +2,12 @@ namespace ichor
 
 priv const WORKER_MAX_LINE: u64 = 1024 * 1024
 priv const WORKER_TIMEOUT: u64 = 30
-priv const WORKER_COMMANDS: str = "navigate, title, dump_html, dump_text, dump_markdown, dump_links, query, close or shutdown"
+priv const WORKER_COMMANDS: str = "navigate, title, dump_html, dump_text, dump_markdown, dump_links, query, evaluate, close or shutdown"
 
 /// A worker starts on a blank page, and `close` returns to it.
 priv struct Worker {
-    allow_private: bool
-    page: McpPage = McpPage { url: "about:blank", title: "", source: "" }
+    policy: BrowserPolicy
+    page: BrowserDoc
     done: bool = false
 }
 
@@ -25,7 +25,7 @@ priv fn worker_text(command: std.json.Value, key: str) -> Result<str, str> {
     .Ok(text)
 }
 
-/// A static page runs no scripts and loads no subresources, so every known level is met on arrival.
+/// Reject invalid waits before starting a request.
 priv fn worker_wait_until(command: std.json.Value) -> Result<(), str> {
     let .Some(value) = command.get_view("waitUntil") else { return .Ok(()) }
     match value.as_str() ?? "" {
@@ -34,34 +34,52 @@ priv fn worker_wait_until(command: std.json.Value) -> Result<(), str> {
     }
 }
 
-/// The whole title. MCP cuts its own at 4096 characters.
-priv fn worker_title(source: str) -> Result<str, str> {
-    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
-    .Ok(std.text.join(std.text.split_whitespace(tree.title() ?? ""), " "))
+priv fn worker_blank() -> Result<BrowserDoc, str> {
+    browser_doc(Page { url: "about:blank", content_type: "text/html", body: [] }, "")
 }
 
-/// A failed navigation keeps the current page.
+/// A failed navigation keeps the current page. HTTP errors still have a document.
 priv fn worker_navigate(mut w: Worker, command: std.json.Value) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let url = worker_text(command, "url")?
     worker_wait_until(command)?
     if url == "about:blank" {
-        w.page = McpPage { url, title: "", source: "" }
+        browser_forget(std.mem.replace(mut w.page, worker_blank()?))
         return .Ok("{\"title\":\"\",\"url\":\"about:blank\",\"status\":null}")
     }
-    let fetched = fetch_url(url, w.allow_private, "ichor/0.1.0", WORKER_TIMEOUT)?
-    let status = fetched.status
-    let page = mcp_page(move fetched)?
-    page.title = worker_title(page.source)?
-    let done = "{\"title\":${std.json.encode(page.title)},\"url\":${std.json.encode(page.url)},\"status\":$status}"
-    w.page = move page
+    let fetched = fetch_page(url, w.policy.allow_private, "ichor/0.1.0", WORKER_TIMEOUT, false)?
+    let doc = browser_doc(fetched, "")?
+    let page = browser_start(move doc, fetched, w.policy)?
+    let done = "{\"title\":${std.json.encode(page.title)},\"url\":${std.json.encode(page.url)},\"status\":${page.status}}"
+    browser_forget(std.mem.replace(mut w.page, move page))
     .Ok(done)
 }
 
-priv fn worker_dump(page: McpPage, mode: str) -> Result<str, str> {
-    if page.source.is_empty() { return .Ok("\"\"") }
-    let text = mcp_render(page, mode)?
+/// Worker dumps correspond to documentElement.outerHTML and body.textContent.
+priv fn worker_dump(page: BrowserDoc, mode: str) -> Result<str, str> {
+    if page.url == "about:blank" { return .Ok("\"\"") }
+    let text = match mode {
+        "html" => page.html.strip_prefix("<!DOCTYPE html>\n") catch { NotFound => page.html.clone() },
+        "text" => {
+            let tree = parse_html(page.html) catch { e => return .Err("HTML parse failed: $e") }
+            text_content(tree, body_or_frameset(tree))
+        },
+        _ => render(page.html, page.url, mode) catch { e => return .Err("HTML parse failed: $e") },
+    }
     .Ok(std.json.encode(text))
+}
+
+priv fn worker_evaluate(mut w: Worker, command: std.json.Value) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let expression = worker_text(command, "expression")?
+    let op = "{\"op\":\"eval\",\"expression\":${std.json.encode(expression)}}"
+    let .Some(result) = browser_run(mut w.page, op, w.policy.allow_private) else {
+        return .Err("this page does not run JavaScript, evaluate requires --trusted-origin")
+    }
+    match result {
+        .Ok(run) => .Ok(if run.value.is_empty() { "null" } else { run.value.clone() }),
+        .Err(_) => .Err("JavaScript evaluation failed"),
+    }
 }
 
 priv fn worker_element(tree: html.Tree, id: u64) -> str {
@@ -71,14 +89,12 @@ priv fn worker_element(tree: html.Tree, id: u64) -> str {
     "{\"tag\":${std.json.encode(tree.nodes()[id].tag)},\"text\":${std.json.encode(text)},\"attributes\":{${std.text.join(attributes, ",")}}}"
 }
 
-priv fn worker_query(page: McpPage, command: std.json.Value) -> Result<str, str> {
+priv fn worker_query(page: BrowserDoc, command: std.json.Value) -> Result<str, str> {
     let selector = worker_text(command, "selector")?
     let limit = mcp_uint(command, "limit", 100)?
-    // The parser leaves out implied html, head and body elements. The dump has them, so both agree.
-    let whole = mcp_render(page, "html")?
-    let tree = html.parse(whole) catch { e => return .Err("HTML parse failed: $e") }
+    let tree: view html.Tree = page.tree
     let found = select_nodes(tree, selector)?
-    if page.source.is_empty() { return .Ok("[]") }
+    if page.url == "about:blank" { return .Ok("[]") }
     let rows: Vec<str> = []
     let size: u64 = 0
     for i in 0..std.num.min(limit, found.len()) {
@@ -105,14 +121,14 @@ priv fn worker_command(mut w: Worker, text: str) -> Result<str, str>
         "dump_links" => worker_dump(w.page, "links"),
         "query" => worker_query(w.page, command),
         "close" => {
-            w.page = McpPage { url: "about:blank", title: "", source: "" }
+            browser_forget(std.mem.replace(mut w.page, worker_blank()?))
             .Ok("\"closed\"")
         },
         "shutdown" => {
             w.done = true
             .Ok("\"bye\"")
         },
-        "evaluate" => .Err("evaluate is unsupported: this worker does not run JavaScript"),
+        "evaluate" => worker_evaluate(mut w, command),
         _ => .Err("unsupported command, expected $WORKER_COMMANDS"),
     }
 }
@@ -129,11 +145,12 @@ priv fn worker_line(mut w: Worker, line: [u8]) -> Option<str>
 
 /// Answers one JSON command per stdin line until `shutdown`, end of input or the client goes away.
 /// Returns 1 when stdio fails or a command is too long to recover from.
-pub fn worker_main(allow_private: bool) -> u8
+pub fn worker_main(policy: BrowserPolicy) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let w = Worker { allow_private }
+    let .Ok(page) = worker_blank() else { return 1 }
+    let w = Worker { policy: policy.clone(), page: move page }
     let input = std.io.StdinLineReader.new(std.io.Options.bounded(WORKER_MAX_LINE))
-    try {
+    let code: u8 = try {
         while !w.done && input.next_line_bytes()? is .Some(line) {
             if worker_line(mut w, line) is .Some(reply) { std.sys.Stdio.write_out_no_sigpipe("$reply\n")? }
         }
@@ -154,4 +171,6 @@ pub fn worker_main(allow_private: bool) -> u8
             1
         },
     }
+    browser_forget(move w.page)
+    code
 }

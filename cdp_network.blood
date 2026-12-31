@@ -1,0 +1,293 @@
+namespace ichor
+
+// Cookies per browser context, and what a client may change about a page's requests.
+
+
+/// The cookies of a context and how often they had changed.
+priv fn browser_jar(store: view std.sync.Mutex<BrowserState>, context: str) -> Result<(Cookies, u64), str> needs { std.sys.Random } {
+    let known = store.with(|mut s: BrowserState| -> Option<(Cookies, u64)> {
+        let .Some(i) = s.jars.find_index(|x| x.context == context) else { return .None }
+        .Some((s.jars[i].cookies.clone(), s.jars[i].changes))
+    })
+    if known is .Some(found) { return .Ok(found.clone()) }
+    match cookies_new() {
+        .Ok(fresh) => .Ok((fresh.clone(), 0)),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// The Set-Cookie text that stores a cookie again.
+priv fn browser_cookie_text(cookie: http.StoredCookie, now: i64) -> str {
+    let text = "${cookie.name}=${cookie.value}; Path=${cookie.path}"
+    if cookie.secure { text.push("; Secure") }
+    if cookie.http_only { text.push("; HttpOnly") }
+    match cookie.same_site {
+        .Some(.Strict) => text.push("; SameSite=Strict"),
+        .Some(.Lax) => text.push("; SameSite=Lax"),
+        .Some(.None) => text.push("; SameSite=None"),
+        .None => {},
+    }
+    if cookie.expires_at is .Some(at) { text.push("; Max-Age=${at - now}") }
+    text
+}
+
+priv fn browser_cookies(c: Cookies, host: str, now: i64) -> Vec<http.StoredCookie> {
+    if host_index(c, host) is .Some(i) { host_cookies(c.hosts[i], now) } else { [] }
+}
+
+/// Copies onto `into` what changed between `before` and `after`.
+priv fn browser_merge(mut into: Cookies, before: Cookies, after: Cookies, now: i64) {
+    for h in before.hosts {
+        let left = browser_cookies(after, h.host, now)
+        for cookie in browser_cookies(before, h.host, now) { if !left.any(|x| x.name == cookie.name && x.path == cookie.path) { delete_cookies(mut into, cookie.name, h.host, .Some(cookie.path.clone()), now) } }
+    }
+    for h in after.hosts {
+        let old = browser_cookies(before, h.host, now)
+        let .Some(url) = cookie_host(h.host) else { continue }
+        for cookie in browser_cookies(after, h.host, now) { if !old.contains(cookie) { let _ = store_cookie(mut into, url, browser_cookie_text(cookie, now), now) } }
+    }
+}
+
+test "cookies that change during a load survive its end" {
+    let url = std.url.parse("https://a.test/")?
+    let before = Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) }
+    for text in ["old=1", "gone=1", "kept=1"] { let _ = store_cookie(mut before, url, text, 10) }
+    let after = before.clone()
+    for text in ["old=2; Path=/; Secure; Max-Age=50", "gone=; Max-Age=0", "fresh=3"] { let _ = store_cookie(mut after, url, text, 10) }
+    let now = before.clone()
+    for text in ["kept=9", "other=5"] { let _ = store_cookie(mut now, url, text, 10) }
+    browser_merge(mut now, before, after, 10)
+    let found = host_cookies(now.hosts[0], 10).map(|c| "${c.name}=${c.value}")
+    found.sort()
+    assert found == ["fresh=3", "kept=9", "old=2", "other=5"]
+    assert host_cookies(now.hosts[0], 61).len() == 3
+}
+
+/// Stores what a finished load did to the cookies, without undoing changes made meanwhile.
+priv fn browser_keep(store: view std.sync.Mutex<BrowserState>, context: str, before: Cookies, move after: Cookies, changes: u64, now: i64) {
+    store.with(|mut s: BrowserState| -> () {
+        let .Some(i) = s.jars.find_index(|x| x.context == context) else {
+            // A context that was disposed of meanwhile stays gone.
+            if s.default_context == context || s.contexts.any(|x| x.id == context) { s.jars.push(BrowserJar { context: context.clone(), cookies: after.clone(), changes: 1 }) }
+            return
+        }
+        if s.jars[i].changes == changes { s.jars[i].cookies = after.clone() } else { browser_merge(mut s.jars[i].cookies, before, after, now) }
+        s.jars[i].changes += 1
+    })
+}
+
+priv fn cdp_cookie(host: str, cookie: http.StoredCookie) -> str {
+    let expires = if cookie.expires_at is .Some(at) { "$at" } else { "-1" }
+    let site = match cookie.same_site { .Some(.Strict) => ",\"sameSite\":\"Strict\"", .Some(.Lax) => ",\"sameSite\":\"Lax\"", .Some(.None) => ",\"sameSite\":\"None\"", .None => "" }
+    "{\"name\":${cdp_json(cookie.name)},\"value\":${cdp_json(cookie.value)},\"domain\":${cdp_json(host)},\"path\":${cdp_json(cookie.path)},\"expires\":$expires,\"size\":${cookie.name.len() + cookie.value.len()},\"httpOnly\":${cookie.http_only},\"secure\":${cookie.secure},\"session\":${cookie.expires_at is .None}$site,\"priority\":\"Medium\",\"sourceScheme\":\"${if cookie.secure { "Secure" } else { "NonSecure" }}\"}"
+}
+
+/// A cookie that a client describes by `domain` or by `url`.
+priv fn cdp_cookie_given(given: std.json.Value, page: str, now: i64) -> Result<UserCookie, str> {
+    if !given.is_object() { return .Err("each cookie must be an object") }
+    let domain = cdp_text(given, "domain")
+    let path = cdp_text(given, "path")
+    let from = cdp_text(given, "url")
+    if domain.is_empty() {
+        if from.is_empty() { from = page.clone() }
+        let url = std.url.parse(from) catch { std.Malformed { .. } => return .Err("a cookie needs a valid url or domain") }
+        if url.scheme != "http" && url.scheme != "https" { return .Err("a cookie needs an http or https url, or a domain") }
+        domain = url.host.clone()
+        if path.is_empty() {
+            let end: u64 = 0
+            for i in 0..url.path.len() { if url.path.byte(i) == '/' { end = i } }
+            path = if end == 0 { "/" } else { url.path[0..end].clone() }
+        }
+    }
+    for key in ["partitionKey", "sourcePort"] { if given.get_view(key) is .Some(v) { if !v.is_null() { return .Err("$key is not supported") } } }
+    let parts: Vec<str> = ["\"domain\":${cdp_json(domain)}", "\"path\":${cdp_json(if path.is_empty() { "/" } else { path })}"]
+    for key in ["name", "value", "secure", "httpOnly", "sameSite", "expires"] { if given.get_view(key) is .Some(v) { parts.push("\"$key\":${v.encode()}") } }
+    let whole = std.json.Value.parse("{${std.text.join(parts, ",")}}") catch { std.json.Bad { .. } => return .Err("invalid cookie") }
+    user_cookie(whole, now)
+}
+
+/// The cookie commands of the Network and Storage domains. `page` is the URL they refer to when they name none.
+priv fn cdp_cookies(store: view std.sync.Mutex<BrowserState>, context: str, page: str, what: str, params: std.json.Value) -> Result<str, CdpError> needs { std.sys.Random, std.sys.Clock } {
+    let now = wall_seconds()
+    let (c, changes) = match browser_jar(store, context) { .Ok(found) => found.clone(), .Err(reason) => return cdp_fail(reason) }
+    let before = c.clone()
+    let rows: Vec<str> = []
+    match what {
+        "all" => {
+            for h in c.hosts { for cookie in host_cookies(h, now) { rows.push(cdp_cookie(h.host, cookie)) } }
+            return .Ok("{\"cookies\":${cdp_row(rows)}}")
+        },
+        "urls" => {
+            let texts: Vec<str> = if params.get_view("urls") is .Some(_) { cdp_strings(params, "urls") ?? return cdp_invalid("urls must be an array of strings") } else { [page.clone()] }
+            for text in texts {
+                let url = std.url.parse(text) catch { std.Malformed { .. } => continue }
+                let .Some(i) = host_index(c, url.host) else { continue }
+                for cookie in c.hosts[i].jar.matching_cookies(url.host, url.path, url.scheme == "https", now) {
+                    let row = cdp_cookie(url.host, cookie)
+                    if !rows.contains(row) { rows.push(row) }
+                }
+            }
+            return .Ok("{\"cookies\":${cdp_row(rows)}}")
+        },
+        "clear" => { c.hosts = [] },
+        "set" => {
+            let .Some(list) = params.get_view("cookies") else { return cdp_invalid("cookies must be an array") }
+            if !list.is_array() { return cdp_invalid("cookies must be an array") }
+            // The copy is dropped on a mistake, so nothing is stored then.
+            for i in 0..list.len() {
+                let .Some(one) = list.at_view(i) else { break }
+                match cdp_cookie_given(one, page, now) {
+                    .Ok(cookie) => { let _ = store_cookie(mut c, cookie.url, cookie.header, now) },
+                    .Err(reason) => return cdp_invalid(reason),
+                }
+            }
+        },
+        _ => {
+            let name = cdp_text(params, "name")
+            let path = cdp_text(params, "path")
+            let host = cdp_text(params, "domain")
+            if name.is_empty() { return cdp_invalid("name must be a non-empty string") }
+            if host.is_empty() {
+                let url = std.url.parse(cdp_text(params, "url")) catch { std.Malformed { .. } => return cdp_invalid("At least one of the url and domain needs to be specified") }
+                host = url.host.clone()
+            }
+            let .Some(url) = cookie_host(host) else { return cdp_invalid("domain must be a host name or address") }
+            delete_cookies(mut c, name, url.host, if path.is_empty() { .None } else { .Some(path) }, now)
+        },
+    }
+    browser_keep(store, context, before, move c, changes, now)
+    .Ok("{}")
+}
+
+priv fn cdp_storage(store: view std.sync.Mutex<BrowserState>, tab: str, method: str, params: std.json.Value) -> Result<str, CdpError> needs { std.sys.Random, std.sys.Clock } {
+    let context = cdp_text(params, "browserContextId")
+    let page = cdp_look(store, tab)
+    if context.is_empty() { context = if page is .Some(v) { v.context.clone() } else { store.with(|mut s: BrowserState| -> str { s.default_context.clone() }) } }
+    if !store.with(|mut s: BrowserState| -> bool { s.default_context == context || s.contexts.any(|x| x.id == context) }) { return cdp_fail("Failed to find browser context for id") }
+    let what = match method {
+        "Storage.getCookies" => "all",
+        "Storage.setCookies" => "set",
+        "Storage.clearCookies" => "clear",
+        "Storage.deleteCookies" => "delete",
+        _ => return .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
+    }
+    cdp_cookies(store, context, if page is .Some(v) { v.url.clone() } else { "" }, what, params)
+}
+
+/// Sets the User-Agent of this page's requests. An empty text goes back to the usual one.
+priv fn cdp_agent(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let .Some(value) = params.get_view("userAgent") else { return cdp_invalid("userAgent must be a string") }
+    let .Some(agent) = value.as_str() else { return cdp_invalid("userAgent must be a string") }
+    if !cdp_text(params, "acceptLanguage").is_empty() { return cdp_invalid("acceptLanguage is not supported") }
+    for i in 0..agent.len() { if agent.byte(i) < 32 || agent.byte(i) > 126 { return cdp_invalid("userAgent must be printable ASCII") } }
+    c.sessions[at].agent = agent.trim().clone()
+    cdp_apply(store, mut c, at, v)
+}
+
+/// Whether a URL fits a pattern in which `*` stands for any text, `?` for one character and `\\` escapes either.
+priv fn cdp_wild(pattern: str, url: str) -> bool {
+    let p: [u8] = pattern
+    let u: [u8] = url
+    let (i, j): (u64, u64) = (0, 0)
+    let star: Option<(u64, u64)> = .None
+    while true {
+        if i < p.len && p[i] == '*' {
+            star = .Some((i + 1, j))
+            i += 1
+            continue
+        }
+        if j == u.len && i == p.len { return true }
+        let quoted = i + 1 < p.len && p[i] == '\\'
+        if j < u.len && i < p.len && ((!quoted && (p[i] == '?' || p[i] == u[j])) || (quoted && p[i + 1] == u[j])) {
+            i += if quoted { 2 } else { 1 }
+            j += 1
+            continue
+        }
+        let .Some((after, from)) = star else { return false }
+        if from >= u.len { return false }
+        star = .Some((after, from + 1))
+        i = after
+        j = from + 1
+    }
+    false
+}
+
+test "URL patterns" {
+    for (pattern, url, want) in [
+        ("*", "http://a/", true), ("", "", true), ("", "a", false), ("http://a/*", "http://a/b/c", true), ("http://a/", "http://a/b", false),
+        ("*.png", "http://a/x.png", true), ("*.png", "http://a/x.png?1", false), ("*a?c*", "xabcx", true), ("a\\?b", "a?b", true), ("a\\?b", "axb", false),
+        ("*ab*ab", "abxabxab", true), ("**", "", true), ("?", "", false),
+    ] { assert cdp_wild(pattern, url) == want }
+}
+
+priv fn cdp_strings(params: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(list) = params.get_view(key) else { return .None }
+    if !list.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { return .None }
+        let .Some(text) = one.as_str() else { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+priv fn cdp_network(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, method: str, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match method {
+        "Network.enable" | "Network.disable" => {
+            c.sessions[at].network = method == "Network.enable"
+            .Ok("{}")
+        },
+        "Network.getAllCookies" => cdp_cookies(store, v.context, v.url, "all", params),
+        // A blank page has no address of its own, so it stands for the whole browser context.
+        "Network.getCookies" => cdp_cookies(store, v.context, v.url, if v.url == "about:blank" && params.get_view("urls") is .None { "all" } else { "urls" }, params),
+        "Network.setCookies" => cdp_cookies(store, v.context, v.url, "set", params),
+        "Network.clearBrowserCookies" => cdp_cookies(store, v.context, v.url, "clear", params),
+        "Network.deleteCookies" => cdp_cookies(store, v.context, v.url, "delete", params),
+        "Network.setCookie" => {
+            let one = std.json.Value.parse("{\"cookies\":[${params.encode()}]}") catch { std.json.Bad { .. } => return cdp_invalid("invalid cookie") }
+            let _ = cdp_cookies(store, v.context, v.url, "set", one)?
+            .Ok("{\"success\":true}")
+        },
+        "Network.setUserAgentOverride" => cdp_agent(store, mut c, at, v, params),
+        "Network.setExtraHTTPHeaders" => {
+            let pairs: Vec<(str, str)> = []
+            let .Some(given) = params.get_view("headers") else { return cdp_invalid("headers must be an object") }
+            match given {
+                .Object { keys, values } => {
+                    for i in 0..given.len() {
+                        let .Some(text) = values[i].as_str() else { return cdp_invalid("each header must be a string") }
+                        pairs.push((keys[i].clone(), text))
+                    }
+                },
+                _ => return cdp_invalid("headers must be an object"),
+            }
+            if check_headers(pairs) is .Err(reason) { return cdp_invalid(reason) }
+            c.sessions[at].headers = pairs
+            cdp_apply(store, mut c, at, v)
+        },
+        "Network.setBlockedURLs" => {
+            let .Some(urls) = cdp_strings(params, "urls") else { return cdp_invalid("urls must be an array of strings") }
+            // Chrome matches a pattern anywhere in the URL.
+            c.sessions[at].blocked = urls.map(|text| "*$text*")
+            cdp_apply(store, mut c, at, v)
+        },
+        "Network.setRequestInterception" => {
+            let .Some(list) = params.get_view("patterns") else { return cdp_invalid("patterns must be an array") }
+            if !list.is_array() { return cdp_invalid("patterns must be an array") }
+            if list.len() > 0 { return cdp_fail("use Fetch.enable to intercept requests") }
+            .Ok("{}")
+        },
+        "Network.getResponseBody" => {
+            if cdp_text(params, "requestId") != v.loader || v.status == 0 { return cdp_fail("No resource with given identifier found") }
+            let answer: Option<str> = browser_read(store, v.id, |mut doc| {
+                let plain: Option<str> = if (try std.text.from_utf8_slice(doc.body)) is .Ok(text) { .Some(text.clone()) } else { .None }
+                match plain { .Some(text) => "{\"body\":${cdp_json(text)},\"base64Encoded\":false}", .None => "{\"body\":\"${std.enc.base64_str(doc.body, .Standard)}\",\"base64Encoded\":true}" }
+            })
+            match answer { .Some(text) => .Ok(text), .None => cdp_fail(BROWSER_NO_PAGE) }
+        },
+        _ => .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
+    }
+}

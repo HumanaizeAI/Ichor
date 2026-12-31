@@ -1,0 +1,64 @@
+namespace ichor
+
+/// Appends the headers under test to the URL, so that a route matches only the request it expects.
+priv layer HeadersInUrl: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let h = req.headers.clone()
+        let seen = http.ClientRequest.get("${req.url}#${h.get("Authorization") ?? ""}|${h.get("X-One") ?? ""}|${h.get("User-Agent") ?? ""}|${h.get("Cookie") ?? ""}")
+        http.Client.open(seen)?
+    }
+    ..
+}
+
+test "extra headers reach only the first origin, even when a redirect returns to it" {
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("https://a.test/in#key|1|test|", 302, [("Location", "/two"), ("Set-Cookie", "s=1; Path=/")], "")?,
+            reply("https://a.test/two#key|1|test|s=1", 302, [("Location", "https://b.test/hop")], "")?,
+            reply("https://b.test/hop#||test|", 302, [("Location", "https://a.test/back")], "")?,
+            reply("https://a.test/back#||test|s=1", 200, [], "ok")?,
+            reply("https://a.test/port#key|1|test|s=1", 302, [("Location", "https://a.test:8443/end")], "")?,
+            reply("https://a.test:8443/end#||test|s=1", 200, [], "ok")?,
+            reply("https://a.test/plain#key|1|test|s=1", 302, [("Location", "http://a.test/end")], "")?,
+            reply("http://a.test/end#||test|s=1", 200, [], "ok")?,
+            reply("https://a.test/agent#||mine|s=1", 200, [], "ok")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), HeadersInUrl } {
+        let c = test_cookies()
+        let s = Session { user_agent: "test", began: 0, timeout: 1, headers: [("authorization", "key"), ("X-One", "1")] }
+        assert outcome(follow("https://a.test/in", s, mut c, false)) == "https://a.test/back"
+        assert outcome(follow("https://a.test/port", s, mut c, false)) == "https://a.test:8443/end"
+        assert outcome(follow("https://a.test/plain", s, mut c, false)) == "http://a.test/end"
+        let agent = Session { user_agent: "test", began: 0, timeout: 1, headers: [("user-agent", "mine")] }
+        assert outcome(follow("https://a.test/agent", agent, mut c, false)) == "https://a.test/agent"
+    }
+}
+
+test "extra headers cannot change framing, bypass the cookie jar or inject lines" {
+    assert check_headers([]) is .Ok(_)
+    assert check_headers([("Authorization", "Bearer x"), ("X-Empty", ""), ("Accept-Language", "de\ten")]) is .Ok(_)
+    for name in ["Host", "CONNECTION", "Keep-Alive", "TE", "Trailer", "Transfer-Encoding", "Upgrade", "Expect", "Content-Length",
+        "content-type", "Accept-Encoding", "Cookie", "Proxy-Authorization", "Sec-Fetch-Site", ":authority"] {
+        assert check_headers([("X-Ok", "1"), (name.clone(), "secret")]) == .Err("this header cannot be set by the client")
+    }
+    for name in ["", " Host", "Host ", "X Y", "X:Y", "X\r\nHost", "é"] {
+        assert check_headers([(name.clone(), "secret")]) == .Err("invalid extra header")
+    }
+    for value in ["a\r\nHost: b", "a\nb", "a\rb", "a\0b", "a\u{7f}"] {
+        assert check_headers([("X-Secret", value.clone())]) == .Err("invalid extra header")
+    }
+    assert check_headers([("X-One", "1"), ("x-one", "2")]) == .Err("duplicate extra header")
+    let many: Vec<(str, str)> = []
+    for i in 0..MAX_EXTRA_HEADERS + 1 { many.push(("X-$i", "")) }
+    assert check_headers(many) == .Err("too many extra headers")
+    assert check_headers([("X-Big", Vec.filled<u8>(MAX_EXTRA_HEADER_BYTES, 97).into_str_lossy())]) == .Err("extra headers exceed 16 KiB")
+}
+
+test "a fetch with extra headers checks them first and keeps the network policy" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, tls.Disabled } {
+        let c = test_cookies()
+        assert outcome(fetch_with_cookies("http://127.0.0.1/", false, "test", 1, mut c, [("Host", "secret")])) == "error: this header cannot be set by the client"
+        assert outcome(fetch_with_cookies("http://127.0.0.1/", false, "test", 1, mut c, [("X-One", "1")])).contains("private network blocked")
+    }
+}

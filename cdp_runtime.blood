@@ -1,0 +1,389 @@
+namespace ichor
+
+// The Runtime domain. A trusted page keeps its remote objects in live/cdp.js. On a static page the only
+// objects are handles to DOM nodes, which live in the session.
+
+/// A handle to one node of a static page.
+priv struct CdpObject {
+    id: str
+    group: str
+    node: u64
+}
+
+priv const CDP_MAX_OBJECTS: u64 = 10_000
+
+/// Runs a command in a trusted page's scripts, or returns `.None` for any other page.
+priv fn cdp_live(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str) -> Option<Result<BrowserRun, str>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    cdp_live_keeping(store, mut c, at, tab, command, false)
+}
+
+/// Like `cdp_live`. With `keep`, node ids stay valid when the command left every element in its place.
+priv fn cdp_live_keeping(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str, keep: bool) -> Option<Result<BrowserRun, str>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let allow = c.policy.allow_private
+    // The page lays itself out for the viewport of the session that asks.
+    let full = "${command[0..command.len() - 1]},\"width\":${c.sessions[at].width},\"height\":${c.sessions[at].height}}"
+    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
+        let base = doc.base
+        let shape = if keep { cdp_shape(doc.tree) } else { [] }
+        let done = browser_run(mut doc, full, allow)
+        if keep && doc.base == 0 && cdp_shape(doc.tree) == shape {
+            doc.base = base
+            if done is .Some(.Ok(run)) {
+                return .Some(.Ok(BrowserRun { value: run.value.clone(), changed: false, navigate: run.navigate.clone(), waiting: run.waiting, timer: run.timer }))
+            }
+        }
+        done
+    })
+    let .Some(result) = ran ?? .None else { return .None }
+    for i in 0..c.sessions.len() {
+        if c.sessions[i].target != tab { continue }
+        if cdp_drain(store, mut c, i, tab) && cdp_look(store, tab) is .Some(v) { cdp_finished(mut c, i, v) }
+    }
+    match result {
+        .Err(reason) => .Some(.Err(reason.clone())),
+        .Ok(run) => {
+            if run.changed {
+                for i in 0..c.sessions.len() {
+                    if c.sessions[i].target == tab { c.after.push(cdp_event(c.sessions[i].id, "DOM.documentUpdated", "{}")) }
+                }
+            }
+            if !run.navigate.is_empty() {
+                // Scripts may not make this server contact another origin.
+                if !browser_trusts(c.policy, run.navigate) { return .Some(.Err("the page tried to open another origin, which is blocked")) }
+                if cdp_navigate(store, mut c, tab, run.navigate, .Push) is .Err(reason) { return .Some(.Err(reason.clone())) }
+            }
+            .Some(.Ok(run.clone()))
+        },
+    }
+}
+
+/// Queues what a trusted page did that session `at` listens for. Returns whether the page has loaded.
+priv fn cdp_drain(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let s = c.sessions[at].clone()
+    if !s.runtime && !s.loading && s.bindings.is_empty() && s.pauses is .None { return true }
+    let .Some(v) = cdp_look(store, tab) else { return true }
+    let context: u64 = 0
+    for id in s.contexts { if context == 0 && !s.isolated.contains(id) { context = id } }
+    let command = "{\"op\":\"events\",\"session\":\"${s.id}\",\"prefix\":\"${v.loader}.\",\"frame\":\"$tab\",\"context\":$context,\"console\":${s.runtime}}"
+    let allow = c.policy.allow_private
+    let last = s.told
+    let same = s.told_page == v.loader && !s.loading
+    let news = last
+    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
+        news = doc.news
+        if same && news == last { .None } else { browser_run(mut doc, command, allow) }
+    })
+    let .Some(.Ok(run)) = ran ?? .None else { return true }
+    c.sessions[at].told_page = v.loader.clone()
+    c.sessions[at].told = news
+    let told = std.json.Value.parse(run.value) catch { std.json.Bad { .. } => return true }
+    if told.get_view("rows") is .Some(rows) {
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { break }
+            let method = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+            let params = if row.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+            if !method.is_empty() && !params.is_empty() { c.after.push(cdp_event(s.id, method, params)) }
+        }
+    }
+    cdp_flag(told, "loaded")
+}
+
+/// Everything that the clients' sessions on `tab` set for its page, for `setup` in live/cdp.js.
+priv fn cdp_wishes(sessions: Vec<CdpSession>, tab: str) -> str {
+    let (scripts, bindings, headers, blocked, pauses, features): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [])
+    let (agent, media) = ("", "")
+    for s in sessions {
+        if s.target != tab { continue }
+        for script in s.worlds { if !script.source.is_empty() { scripts.push(cdp_json(script.source)) } }
+        if !s.bindings.is_empty() { bindings.push("{\"session\":\"${s.id}\",\"names\":[${std.text.join(s.bindings.map(|x| cdp_json(x)), ",")}]}") }
+        for pattern in s.blocked { blocked.push(cdp_json(pattern)) }
+        if s.pauses is .Some(patterns) {
+            pauses.push("{\"session\":\"${s.id}\",\"patterns\":[${std.text.join(patterns.map(|p| "[${cdp_json(p.url)},${cdp_json(p.kind)}]"), ",")}]}")
+        }
+        if !s.agent.is_empty() { agent = s.agent.clone() }
+        if !s.headers.is_empty() { headers = s.headers.map(|h| "{\"name\":${cdp_json(h.0)},\"value\":${cdp_json(h.1)}}") }
+        if !s.media.is_empty() { media = s.media.clone() }
+        if !s.media_features.is_empty() { features = s.media_features.map(|f| "{\"name\":${cdp_json(f.0)},\"value\":${cdp_json(f.1)}}") }
+    }
+    "{\"scripts\":[${std.text.join(scripts, ",")}],\"bindings\":[${std.text.join(bindings, ",")}],\"blocked\":[${std.text.join(blocked, ",")}],\"pauses\":[${std.text.join(pauses, ",")}],\"agent\":${cdp_json(agent)},\"headers\":[${std.text.join(headers, ",")}],\"media\":{\"type\":${cdp_json(media)},\"features\":[${std.text.join(features, ",")}]}}"
+}
+
+/// How documents of `tab` load, with everything its sessions set.
+priv fn cdp_policy(c: CdpClient, tab: str) -> BrowserPolicy {
+    let policy = c.policy.clone()
+    let (width, height) = (BROWSER_WIDTH, BROWSER_HEIGHT)
+    for s in c.sessions {
+        if s.target != tab { continue }
+        if !s.agent.is_empty() { policy.agent = s.agent.clone() }
+        if !s.headers.is_empty() { policy.headers = s.headers.clone() }
+        if s.width != BROWSER_WIDTH || s.height != BROWSER_HEIGHT {
+            width = s.width
+            height = s.height
+        }
+    }
+    if !policy.trusted.is_empty() { policy.opening = ",\"width\":$width,\"height\":$height,\"cdp\":${cdp_wishes(c.sessions, tab)}" }
+    policy
+}
+
+/// Tells an open trusted page about a changed setting. Other pages get it when they open.
+priv fn cdp_apply(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if !v.live { return .Ok("{}") }
+    cdp_ask(store, mut c, at, v.id, "{\"op\":\"setup\",\"cdp\":${cdp_wishes(c.sessions, v.id)}}", false)
+}
+
+priv fn cdp_media(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let media = cdp_text(params, "media")
+    if !(media is "" | "screen" | "print") { return cdp_invalid("media must be screen, print or empty") }
+    let features: Vec<(str, str)> = []
+    if params.get_view("features") is .Some(list) {
+        if !list.is_array() { return cdp_invalid("features must be an array") }
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { break }
+            features.push((cdp_text(one, "name"), cdp_text(one, "value")))
+        }
+    }
+    c.sessions[at].media = media
+    c.sessions[at].media_features = features
+    cdp_apply(store, mut c, at, v)
+}
+
+/// How long Runtime.evaluate waits for a promise. The client's other commands wait with it.
+priv const CDP_PROMISE_MS: u64 = 10_000
+/// The longest pause between looks at a pending promise. A page timer that is due sooner shortens it.
+priv const CDP_POLL_MS: u64 = 50
+
+/// Runs a command that may answer with a promise, and waits for it when `wait` is set. `command` lacks its closing brace.
+priv fn cdp_settled(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str, wait: bool) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let gone: Result<str, CdpError> = cdp_fail("the page changed before the promise settled")
+    // The key is new each time, so an answer can never belong to an earlier promise or to another page.
+    let key = if wait { ",\"key\":\"${browser_id()}\"" } else { "" }
+    let .Some(first) = cdp_live(store, mut c, at, tab, "$command$key}") else { return gone }
+    let ran: Result<BrowserRun, str> = first
+    let deadline = std.sys.Clock.now() + CDP_PROMISE_MS * 1_000_000
+    while ran is .Ok(run) && run.waiting {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            let _ = cdp_live(store, mut c, at, tab, "{\"op\":\"forget\"$key}")
+            return cdp_fail("the promise did not settle within $CDP_PROMISE_MS ms")
+        }
+        // The page is free meanwhile, so another client can do what the promise waits for.
+        let left = (deadline - now) / 1_000_000 + 1
+        std.sys.Clock.sleep(std.time.millis(std.num.min(left, std.num.clamp(run.timer ?? CDP_POLL_MS, 1, CDP_POLL_MS)).to_i64()))
+        let .Some(next) = cdp_live(store, mut c, at, tab, "{\"op\":\"await\"$key}") else { return gone }
+        ran = next
+    }
+    match ran {
+        // The engine stopped the script, or the page went away. A script's own exception is part of the value.
+        .Err(reason) => {
+            let error = "{\"type\":\"object\",\"subtype\":\"error\",\"description\":${cdp_json(reason)}}"
+            .Ok("{\"result\":$error,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\",\"lineNumber\":0,\"columnNumber\":0,\"exception\":$error}}")
+        },
+        .Ok(run) => cdp_told(run.value),
+    }
+}
+
+/// The result that live/cdp.js wrote. It reports a client's mistake as `{"failed": message}`.
+priv fn cdp_told(raw: str) -> Result<str, CdpError> {
+    if !raw.starts_with("{\"failed\":") { return .Ok(if raw == "null" || raw.is_empty() { "{}" } else { raw.clone() }) }
+    let value = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return cdp_fail("the script engine returned an invalid value") }
+    cdp_fail(cdp_text(value, "failed"))
+}
+
+test "a script engine failure is an error and any other value is the result" {
+    assert cdp_told("{\"result\":{\"type\":\"undefined\"}}") is .Ok(text) && text == "{\"result\":{\"type\":\"undefined\"}}"
+    for raw in ["null", ""] { assert cdp_told(raw) is .Ok(text) && text == "{}" }
+    assert cdp_told("{\"failed\":\"no \\\"x\\\"\"}") is .Err(e) && e.message == "no \"x\""
+}
+
+/// Runs one command of live/cdp.js that never waits.
+priv fn cdp_ask(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str, keep: bool) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let .Some(ran) = cdp_live_keeping(store, mut c, at, tab, command, keep) else { return cdp_fail(CDP_NO_SCRIPT) }
+    match ran {
+        .Ok(run) => cdp_told(run.value),
+        .Err(reason) => cdp_fail(reason),
+    }
+}
+
+/// Object ids start with the page load they belong to, so an id never outlives its document.
+priv fn cdp_keep(s: CdpSession, v: CdpView, group: str) -> str {
+    "\"prefix\":\"${v.loader}.\",\"group\":${cdp_json(if group.is_empty() { "" } else { "${s.id}/$group" })}"
+}
+
+/// Keeps a node of a static page under a new object id.
+priv fn cdp_hold(mut c: CdpClient, at: u64, loader: str, group: str, node: u64) -> Result<str, CdpError> {
+    if c.sessions[at].objects.len() >= CDP_MAX_OBJECTS { return cdp_fail("too many remote objects, release some") }
+    c.serial += 1
+    let id = "$loader.${c.serial}"
+    c.sessions[at].objects.push(CdpObject { id: id.clone(), group: group.clone(), node })
+    .Ok(id)
+}
+
+/// Why a context that a command names cannot be used, or "".
+priv fn cdp_context_fault(s: CdpSession, v: CdpView, params: std.json.Value, key: str) -> str {
+    let named: Option<u64> = .None
+    if params.get_view(key) is .Some(value) { named = .Some(value.as_u64() ?? 0) }
+    if params.get_view("uniqueContextId") is .Some(value) {
+        let text = value.as_str() ?? ""
+        let start = "${v.loader}."
+        if named is .Some(_) { return "give only one of $key and uniqueContextId" }
+        named = .Some(if text.starts_with(start) { std.num.parse_u64(text[start.len()..text.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } } else { 0 })
+    }
+    let .Some(id) = named else { return "" }
+    if !s.contexts.contains(id) { return "Cannot find context with specified id" }
+    if v.live && s.isolated.contains(id) { return "isolated worlds cannot run scripts" }
+    ""
+}
+
+/// The options that both ways to run code share, checked and written for live/cdp.js.
+priv fn cdp_options(s: CdpSession, v: CdpView, params: std.json.Value) -> Result<str, str> {
+    if cdp_flag(params, "throwOnSideEffect") { return .Err("throwOnSideEffect is not supported") }
+    if params.get_view("serializationOptions") is .Some(_) { return .Err("serializationOptions are not supported") }
+    .Ok("${cdp_keep(s, v, cdp_text(params, "objectGroup"))},\"byValue\":${cdp_flag(params, "returnByValue")}")
+}
+
+priv fn cdp_runtime(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, method: str, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match method {
+        "Runtime.enable" => {
+            if !c.sessions[at].runtime {
+                c.sessions[at].runtime = true
+                c.sessions[at].told_page = ""
+                let _ = cdp_context(store, mut c, at, v, .None)
+                // Earlier console calls are replayed.
+                if v.live { let _ = cdp_drain(store, mut c, at, v.id) }
+                // Chrome reports existing contexts before it replies.
+                c.before = std.mem.take(mut c.after)
+            }
+            .Ok("{}")
+        },
+        "Runtime.disable" => {
+            c.sessions[at].runtime = false
+            .Ok("{}")
+        },
+        "Runtime.evaluate" => {
+            let fault = cdp_context_fault(c.sessions[at], v, params, "contextId")
+            if !fault.is_empty() { return cdp_fail(fault) }
+            let source = cdp_text(params, "expression")
+            if !v.live { return cdp_read(store, v.id, source, false) }
+            match cdp_options(c.sessions[at], v, params) {
+                .Err(reason) => cdp_invalid(reason),
+                .Ok(options) => cdp_settled(store, mut c, at, v.id, "{\"op\":\"object\",\"expression\":${cdp_json(source)},$options", cdp_flag(params, "awaitPromise")),
+            }
+        },
+        "Runtime.callFunctionOn" => {
+            let fault = cdp_context_fault(c.sessions[at], v, params, "executionContextId")
+            if !fault.is_empty() { return cdp_fail(fault) }
+            let source = cdp_text(params, "functionDeclaration")
+            let this = cdp_text(params, "objectId")
+            if !v.live {
+                if !this.is_empty() && !c.sessions[at].objects.any(|o| o.id == this) { return cdp_fail(CDP_NO_OBJECT) }
+                return cdp_read(store, v.id, source, true)
+            }
+            let args = "[]"
+            if params.get_view("arguments") is .Some(list) {
+                if !list.is_array() { return cdp_invalid("arguments must be an array") }
+                for i in 0..list.len() { if list.at_view(i) is .Some(one) { if !one.is_object() { return cdp_invalid("each argument must be an object") } } }
+                args = list.encode()
+            }
+            let itself = if this.is_empty() { "" } else { ",\"self\":${cdp_json(this)}" }
+            match cdp_options(c.sessions[at], v, params) {
+                .Err(reason) => cdp_invalid(reason),
+                .Ok(options) => cdp_settled(store, mut c, at, v.id, "{\"op\":\"call\",\"declaration\":${cdp_json(source)}$itself,\"args\":$args,$options", cdp_flag(params, "awaitPromise")),
+            }
+        },
+        "Runtime.getProperties" => {
+            let id = cdp_text(params, "objectId")
+            let own = cdp_flag(params, "ownProperties")
+            if cdp_flag(params, "nonIndexedPropertiesOnly") { return cdp_invalid("nonIndexedPropertiesOnly is not supported") }
+            if v.live {
+                let accessors = cdp_flag(params, "accessorPropertiesOnly")
+                return cdp_ask(store, mut c, at, v.id, "{\"op\":\"properties\",\"id\":${cdp_json(id)},\"own\":$own,\"accessors\":$accessors,${cdp_keep(c.sessions[at], v, "")}}", false)
+            }
+            let .Some(found) = c.sessions[at].objects.find_index(|o| o.id == id) else { return cdp_fail(CDP_NO_OBJECT) }
+            // The properties of a DOM node are all inherited.
+            if own { return .Ok("{\"result\":[],\"internalProperties\":[]}") }
+            let node = c.sessions[at].objects[found].node
+            let rows: Option<Option<str>> = browser_read(store, v.id, |mut doc| cdp_node_properties(doc, node))
+            match rows ?? .None {
+                .Some(text) => .Ok("{\"result\":[$text],\"internalProperties\":[]}"),
+                .None => cdp_fail(CDP_NO_NODE),
+            }
+        },
+        "Runtime.addBinding" | "Runtime.removeBinding" => {
+            let name = cdp_text(params, "name")
+            if name.is_empty() { return cdp_invalid("name must be a non-empty string") }
+            if c.policy.trusted.is_empty() { return cdp_fail(CDP_NO_SCRIPT) }
+            let fault = cdp_context_fault(c.sessions[at], v, params, "executionContextId")
+            if !fault.is_empty() { return cdp_fail(fault) }
+            if !(cdp_text(params, "executionContextName") is "") { return cdp_fail("isolated worlds cannot run scripts") }
+            // As in Chrome, a removed function stays on the page and is no longer reported.
+            c.sessions[at].bindings.retain(|x| x != name)
+            if method == "Runtime.addBinding" { c.sessions[at].bindings.push(name.clone()) }
+            cdp_apply(store, mut c, at, v)
+        },
+        "Runtime.releaseObject" => {
+            let id = cdp_text(params, "objectId")
+            if id.is_empty() { return cdp_invalid("objectId must be a non-empty string") }
+            if v.live { return cdp_ask(store, mut c, at, v.id, "{\"op\":\"release\",\"id\":${cdp_json(id)}}", false) }
+            c.sessions[at].objects.retain(|o| o.id != id)
+            .Ok("{}")
+        },
+        "Runtime.releaseObjectGroup" => {
+            let group = cdp_text(params, "objectGroup")
+            if group.is_empty() { return cdp_invalid("objectGroup must be a non-empty string") }
+            if v.live { return cdp_ask(store, mut c, at, v.id, "{\"op\":\"releaseGroup\",${cdp_keep(c.sessions[at], v, group)}}", false) }
+            c.sessions[at].objects.retain(|o| o.group != group)
+            .Ok("{}")
+        },
+        "Runtime.getExceptionDetails" => {
+            let id = cdp_text(params, "errorObjectId")
+            if v.live { return cdp_ask(store, mut c, at, v.id, "{\"op\":\"exception\",\"id\":${cdp_json(id)},${cdp_keep(c.sessions[at], v, "")}}", false) }
+            cdp_fail(if c.sessions[at].objects.any(|o| o.id == id) { "errorObjectId is not a JS error object" } else { CDP_NO_OBJECT })
+        },
+        _ => .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
+    }
+}
+
+priv const CDP_NO_OBJECT: str = "Could not find object with given id"
+
+/// Answers a plain property read on a static page.
+priv fn cdp_read(store: view std.sync.Mutex<BrowserState>, tab: str, source: str, function: bool) -> Result<str, CdpError> needs { std.sys.Clock } {
+    let answer: Option<Option<str>> = browser_read(store, tab, |mut doc| cdp_property(doc, source, function))
+    match answer ?? .None {
+        .Some(text) => .Ok("{\"result\":{\"type\":\"string\",\"value\":${cdp_json(text)}}}"),
+        .None => cdp_fail(CDP_NO_SCRIPT),
+    }
+}
+
+/// The properties of a static node that are plain values, as property descriptors.
+priv fn cdp_node_properties(doc: BrowserDoc, node: u64) -> Option<str> {
+    let .Some(id) = cdp_index(doc, node) else { return .None }
+    let count = doc.tree.nodes().len()
+    let n: view html.Node = doc.tree.nodes()[if id < count { id } else { id - count }]
+    let text = id >= count || n.kind is .Text
+    let rows: Vec<(str, str)> = [
+        ("nodeType", if text { "3" } else if id == 0 { "9" } else { "1" }),
+        ("nodeName", cdp_json(if text { "#text" } else if id == 0 { "#document" } else { std.text.ascii_upper_str(n.tag) })),
+        ("nodeValue", if text { cdp_json(n.text) } else { "null" }),
+    ]
+    if !text && id != 0 {
+        rows.push(("localName", cdp_json(n.tag)))
+        rows.push(("id", cdp_json((doc.tree.attr(id, "id") ?? "").to_owned())))
+        rows.push(("className", cdp_json((doc.tree.attr(id, "class") ?? "").to_owned())))
+        rows.push(("outerHTML", cdp_json(browser_outer(doc, id))))
+    }
+    if id != 0 { rows.push(("textContent", cdp_json(if text { n.text.clone() } else { doc.tree.text_content(id) }))) }
+    let out: Vec<str> = []
+    for (name, value) in rows {
+        let kind = if value == "null" { "\"object\",\"subtype\":\"null\"" } else if value.starts_with("\"") { "\"string\"" } else { "\"number\",\"description\":\"$value\"" }
+        out.push("{\"name\":\"$name\",\"value\":{\"type\":$kind,\"value\":$value},\"writable\":false,\"configurable\":true,\"enumerable\":true,\"isOwn\":false}")
+    }
+    .Some(std.text.join(out, ","))
+}

@@ -1,0 +1,467 @@
+{
+  "pin": "2d7bc304fbb7ebefc44f770938192e3cede87dbd",
+  "runs": 5,
+  "node": "v22.23.3",
+  "cpu": "Apple M2 Max",
+  "platform": "darwin",
+  "playwright": "1.56.1",
+  "sha256": {
+    "Ichor": "0096271977b30982fde85bc4a47a4d4104830446aa776b72d5b1e6c3d738a11b",
+    "Obscura": "ac4e36617fdf7fb8c1377191d30b8dd650a883debc3acc965a6b3785ec008097",
+    "Lightpanda": "d8af7104d05d936bc60196b468a25fae9bc030f089bc12e2b5f25102c6ad4fec",
+    "Chrome": "e0c92936cb30387f11e6e008f8b488c32fdc806ca8b322ad3860b0c6eec2c468"
+  },
+  "rows": [
+    {
+      "task": "static",
+      "engine": "Ichor",
+      "samples": [
+        13.973,
+        14.561,
+        14.997,
+        13.808,
+        14.84
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 14.561,
+      "p95_ms": 14.997
+    },
+    {
+      "task": "static",
+      "engine": "Obscura",
+      "samples": [
+        11.953,
+        11.473,
+        12.427,
+        11.07,
+        11.85
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 11.85,
+      "p95_ms": 12.427
+    },
+    {
+      "task": "static",
+      "engine": "Lightpanda",
+      "samples": [
+        13.211,
+        12.891,
+        13.984,
+        13.786,
+        13.335
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 13.335,
+      "p95_ms": 13.984
+    },
+    {
+      "task": "static",
+      "engine": "Chrome",
+      "samples": [
+        467.803,
+        452.513,
+        469.011,
+        469.489,
+        459.44
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 467.803,
+      "p95_ms": 469.489
+    },
+    {
+      "task": "static",
+      "engine": "Playwright",
+      "samples": [
+        166.109,
+        165.036,
+        166.403,
+        155.079,
+        194.95
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 166.109,
+      "p95_ms": 194.95
+    },
+    {
+      "task": "dom-build",
+      "engine": "Ichor",
+      "samples": [
+        38.346,
+        38.808,
+        38.643,
+        39.143,
+        39.24
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 38.808,
+      "p95_ms": 39.24
+    },
+    {
+      "task": "dom-build",
+      "engine": "Obscura",
+      "samples": [
+        22.268,
+        20.829,
+        20.839,
+        20.725,
+        21.613
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 20.839,
+      "p95_ms": 22.268
+    },
+    {
+      "task": "dom-build",
+      "engine": "Lightpanda",
+      "samples": [
+        71.226,
+        70.193,
+        69.418,
+        69.284,
+        67.633
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 69.418,
+      "p95_ms": 71.226
+    },
+    {
+      "task": "dom-build",
+      "engine": "Chrome",
+      "samples": [
+        477.761,
+        453.759,
+        471.806,
+        471.026,
+        465.631
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 471.026,
+      "p95_ms": 477.761
+    },
+    {
+      "task": "dom-build",
+      "engine": "Playwright",
+      "samples": [
+        190.881,
+        187.846,
+        190.484,
+        187.812,
+        185.806
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 187.846,
+      "p95_ms": 190.881
+    },
+    {
+      "task": "react",
+      "engine": "Ichor",
+      "samples": [
+        23.393,
+        25.406,
+        23.431,
+        23.506,
+        25.157
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 23.506,
+      "p95_ms": 25.406
+    },
+    {
+      "task": "react",
+      "engine": "Obscura",
+      "samples": [
+        21.051,
+        20.479,
+        19.274,
+        21.812,
+        20.773
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 20.773,
+      "p95_ms": 21.812
+    },
+    {
+      "task": "react",
+      "engine": "Lightpanda",
+      "samples": [
+        21.303,
+        20.982,
+        21.763,
+        21.447,
+        21.824
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 21.447,
+      "p95_ms": 21.824
+    },
+    {
+      "task": "react",
+      "engine": "Chrome",
+      "samples": [
+        482.78,
+        476.656,
+        460.289,
+        464.238,
+        446.537
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 464.238,
+      "p95_ms": 482.78
+    },
+    {
+      "task": "react",
+      "engine": "Playwright",
+      "samples": [
+        164.791,
+        160.822,
+        165.456,
+        165.937,
+        165.241
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 165.241,
+      "p95_ms": 165.937
+    },
+    {
+      "task": "preact",
+      "engine": "Ichor",
+      "samples": [
+        16.828,
+        16.831,
+        17.985,
+        17.826,
+        17.62
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 17.62,
+      "p95_ms": 17.985
+    },
+    {
+      "task": "preact",
+      "engine": "Obscura",
+      "samples": [
+        15.816,
+        13.365,
+        15.082,
+        14.054,
+        14.949
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 14.949,
+      "p95_ms": 15.816
+    },
+    {
+      "task": "preact",
+      "engine": "Lightpanda",
+      "samples": [
+        16.753,
+        15.521,
+        15.782,
+        15.646,
+        16.773
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 15.782,
+      "p95_ms": 16.773
+    },
+    {
+      "task": "preact",
+      "engine": "Chrome",
+      "samples": [
+        434.191,
+        452.833,
+        458.921,
+        447.614,
+        467.252
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 452.833,
+      "p95_ms": 467.252
+    },
+    {
+      "task": "preact",
+      "engine": "Playwright",
+      "samples": [
+        163.612,
+        169.917,
+        169.378,
+        158.324,
+        170.661
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 169.378,
+      "p95_ms": 170.661
+    },
+    {
+      "task": "vue",
+      "engine": "Ichor",
+      "samples": [
+        25.947,
+        27.335,
+        26.287,
+        25.938,
+        28.313
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 26.287,
+      "p95_ms": 28.313
+    },
+    {
+      "task": "vue",
+      "engine": "Obscura",
+      "samples": [
+        23.968,
+        22.344,
+        22.071,
+        23.684,
+        22.725
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 22.725,
+      "p95_ms": 23.968
+    },
+    {
+      "task": "vue",
+      "engine": "Lightpanda",
+      "samples": [
+        24.413,
+        24.23,
+        25.868,
+        24.143,
+        23.942
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 24.23,
+      "p95_ms": 25.868
+    },
+    {
+      "task": "vue",
+      "engine": "Chrome",
+      "samples": [
+        457.604,
+        445.798,
+        459.876,
+        455.597,
+        455.824
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 455.824,
+      "p95_ms": 459.876
+    },
+    {
+      "task": "vue",
+      "engine": "Playwright",
+      "samples": [
+        167.275,
+        165.09,
+        163.052,
+        163.945,
+        165.943
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 165.09,
+      "p95_ms": 167.275
+    },
+    {
+      "task": "async-render",
+      "engine": "Ichor",
+      "samples": [
+        16.528,
+        16.33,
+        14.568,
+        15.748,
+        14.734
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 15.748,
+      "p95_ms": 16.528
+    },
+    {
+      "task": "async-render",
+      "engine": "Obscura",
+      "samples": [
+        12.683,
+        12.353,
+        11.662,
+        12.818,
+        11.796
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 12.353,
+      "p95_ms": 12.818
+    },
+    {
+      "task": "async-render",
+      "engine": "Lightpanda",
+      "samples": [
+        15.294,
+        14.993,
+        13.114,
+        15.041,
+        13.765
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 14.993,
+      "p95_ms": 15.294
+    },
+    {
+      "task": "async-render",
+      "engine": "Chrome",
+      "samples": [
+        459.024,
+        435.659,
+        473.597,
+        464.951,
+        451.902
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 459.024,
+      "p95_ms": 473.597
+    },
+    {
+      "task": "async-render",
+      "engine": "Playwright",
+      "samples": [
+        166.988,
+        165.159,
+        166.612,
+        163.707,
+        168.286
+      ],
+      "warmup": "passed",
+      "passed": 5,
+      "median_ms": 166.612,
+      "p95_ms": 168.286
+    }
+  ],
+  "method": "Fresh process through shutdown, one warmup, rotated order. Chrome 3s virtual budget. Playwright Chromium waits for async list. CLI defaults without added sleep. Only complete DOM outputs count."
+}

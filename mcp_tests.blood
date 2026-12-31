@@ -48,7 +48,7 @@ test "mcp http drops a client after 30 idle minutes" {
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
     let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, tls.Disabled } {
-        provide { McpHttpApp(false, false) } {
+        provide { McpHttpApp(BrowserPolicy { allow_private: false, trusted: "" }, false) } {
             let id = http.call(.Post, "/mcp", req, body).header("Mcp-Session-Id") ?? ""
             assert id.len() == 32
             let known = "${req}Mcp-Session-Id: $id\r\n"
@@ -174,24 +174,86 @@ test "mcp keeps answering when a page has more attributes than indexes" {
 }
 
 test "mcp http drops the parsed pages used longest ago and never the current one" {
-    let clients = McpClients { allow_private: false, slim: false }
+    let clients = McpClients { policy: BrowserPolicy { allow_private: false, trusted: "" }, slim: false }
     for used in [5u64, 3, 9, 4] {
-        let session = McpSession { allow_private: false }
-        session.page = .Some(McpPage { url: "http://a.test/", title: "", source: "<p>$used</p>" })
-        session.parsed = .Some(mcp_view(html.parse("<p>$used</p>")?))
+        let session = mcp_test_session()
+        assert mcp_blank(mut session) is .Ok(_)
+        assert mcp_replace(mut session.tabs[0], "<p>$used</p>") is .Ok(_)
         clients.list.push(McpClient { id: "$used", used, session: move session })
     }
-    let one = if clients.list[0].session.parsed is .Some(parsed) { parsed.cost } else { 0 }
+    let one = if clients.list[0].session.tabs[0].parsed is .Some(parsed) { parsed.cost } else { 0 }
     mcp_trim(mut clients, 1, one * 2)
     let kept: Vec<bool> = []
-    for i in 0..4 { kept.push(clients.list[i].session.parsed is .Some(_)) }
+    for i in 0..4 { kept.push(clients.list[i].session.tabs[0].parsed is .Some(_)) }
     assert kept == [false, true, true, false]
     mcp_trim(mut clients, 1, 0)
-    assert clients.list[1].session.parsed is .Some(_) && clients.list[2].session.parsed is .None
+    assert clients.list[1].session.tabs[0].parsed is .Some(_) && clients.list[2].session.tabs[0].parsed is .None
     // A dropped tree is rebuilt from the client's own page.
     provide { std.sim.SimTapeStore, std.sim.SimRandom } {
         let args = std.json.Value.parse("{\"schema\":{\"p\":\"p\"}}")?
-        assert mcp_reuse(mut clients.list[2].session, "browser_extract", args) == .Ok("{\n  \"p\": \"9\"\n}")
+        assert mcp_look(mut clients.list[2].session, "browser_extract", args) == .Ok("{\n  \"p\": \"9\"\n}")
     }
-    assert clients.list[2].session.parsed is .Some(_)
+    assert clients.list[2].session.tabs[0].parsed is .Some(_)
+}
+
+priv fn mcp_test_session() -> McpSession {
+    McpSession { policy: BrowserPolicy { allow_private: false, trusted: "" }, cookies: Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) } }
+}
+
+test "mcp tabs keep their ids, and the first tab replaces a closed active one" {
+    let s = mcp_test_session()
+    let none = std.json.Value.parse("{}")?
+    assert mcp_tab_close(mut s, none) == .Err("No tab to close")
+    for _ in 0..4 { assert mcp_blank(mut s) is .Ok(_) }
+    let second = std.json.Value.parse("{\"tab_id\":\"tab-2\"}")?
+    assert mcp_tab_switch(mut s, std.json.Value.parse("{\"tab_id\":\"tab-3\"}")?) == .Ok("Active tab: tab-3")
+    s.refs.nodes = [(1, 1)]
+    assert mcp_tab_close(mut s, second) == .Ok("Closed tab-2. Active tab now tab-3.")
+    // Closing another tab leaves the active one and its refs alone.
+    assert s.refs.nodes.len() == 1
+    assert mcp_tab_close(mut s, none) == .Ok("Closed tab-3. Active tab now tab-1.")
+    assert s.refs.nodes.is_empty()
+    assert mcp_tab_switch(mut s, second) == .Err("No such tab: tab-2")
+    assert mcp_tab_list(s) == "* tab-1  about:blank  \"\"\n  tab-4  about:blank  \"\""
+    mcp_end(mut s)
+    assert mcp_blank(mut s) is .Ok(_)
+    assert mcp_tab_list(s) == "* tab-5  about:blank  \"\""
+    while s.tabs.len() < MCP_MAX_TABS { assert mcp_blank(mut s) is .Ok(_) }
+    assert mcp_blank(mut s) is .Err(_)
+}
+
+test "mcp http drops the parsed background tabs of the current client before its active one" {
+    let clients = McpClients { policy: BrowserPolicy { allow_private: false, trusted: "" }, slim: false }
+    let session = mcp_test_session()
+    for _ in 0..3 {
+        assert mcp_blank(mut session) is .Ok(_)
+        assert mcp_replace(mut session.tabs[session.active], "<p>x</p>") is .Ok(_)
+    }
+    clients.list.push(McpClient { id: "a", used: 1, session: move session })
+    mcp_trim(mut clients, 0, 0)
+    let kept: Vec<bool> = []
+    for t in 0..3 { kept.push(clients.list[0].session.tabs[t].parsed is .Some(_)) }
+    assert kept == [false, false, true]
+}
+
+priv fn mcp_listed_names(list: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let value = std.json.Value.parse(list) catch { std.json.Bad { .. } => return found }
+    let .Some(tools) = value.get_view("tools") else { return found }
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { continue }
+        if tool.get_view("name") is .Some(name) { found.push(name.as_str() ?? "") }
+    }
+    found
+}
+
+test "mcp lists tools that need scripts only when a page may run them" {
+    let still = mcp_listed_names(mcp_tool_list(false, false))
+    let live = mcp_listed_names(mcp_tool_list(false, true))
+    assert !still.contains("browser_click") && live.contains("browser_click")
+    for name in ["browser_wait_for", "browser_wait_for_text", "browser_network_requests"] { assert still.contains(name) }
+    for name in still { assert live.contains(name) }
+    assert mcp_listed_names(mcp_tool_list(true, true)).len() == MCP_SLIM.len()
+    // Every listed tool has one entry, so no lane can define a tool twice.
+    for i in 0..live.len() { assert !mcp_among(live[i + 1..live.len()], live[i]) }
 }

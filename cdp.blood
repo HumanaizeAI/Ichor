@@ -56,7 +56,12 @@ pub fn serve_main(port: u16, policy: BrowserPolicy, webdriver: bool) -> u8
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let actual = std.sys.Net.local_port(listener)?
-        let config = ServeConfig { port: actual, policy: policy.clone(), webdriver, browser: browser_id() }
+        let shared = policy.clone()
+        // WebDriver sessions share one context, so they must not see each other's cookies.
+        shared.keep_cookies = !webdriver
+        // A page notes its console calls from the start, for the first client that asks.
+        if !webdriver && !shared.trusted.is_empty() { shared.opening = ",\"cdp\":${cdp_wishes([], "")}" }
+        let config = ServeConfig { port: actual, policy: move shared, webdriver, browser: browser_id() }
         let store = std.sync.Mutex.new(BrowserState { default_context: browser_id() })
         if webdriver {
             std.sys.Stdio.eprintln("WebDriver listening on http://127.0.0.1:$actual")
@@ -181,6 +186,10 @@ priv fn cdp_discovery(store: view std.sync.Mutex<BrowserState>, config: ServeCon
             if !read { return cdp_refusal(405, "use GET") }
             let rows = store.with(|mut s: BrowserState| -> Vec<str> { s.tabs.map(|t| cdp_listing(t, host)) })
             ServeReply { status: 200, body: "[${std.text.join(rows, ",")}]" }
+        },
+        "/json/protocol" => {
+            if !read { return cdp_refusal(405, "use GET") }
+            ServeReply { status: 200, body: cdp_protocol() }
         },
         "/json/new" => {
             if method != "PUT" { return cdp_refusal(405, "use PUT") }

@@ -1,8 +1,9 @@
 namespace ichor
 
-// Scripts and downloads of one command share this time.
 priv const LIVE_STEP_MS: u64 = 10_000
+priv const LIVE_STEP_MAX_MS: u64 = 3_600_000
 priv const LIVE_STEP_REQUESTS: u64 = 256
+priv const LIVE_AGENT: str = "ichor/0.1.0"
 
 /// This build runs the scripts of trusted pages.
 pub fn live_available() -> bool { true }
@@ -13,10 +14,18 @@ pub fn live_available() -> bool { true }
 /// Calls for one handle must not overlap, but they may come from different threads.
 pub fn live_step(handle: u64, source: str, url: str, command: str, allow_private: bool) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let end = std.sys.Clock.now() + LIVE_STEP_MS * 1_000_000
-    if handle != 0 { return live_drive(handle, command, allow_private, end) }
-    let page = live_start(source, url)?
-    let done = live_drive(page, command, allow_private, end)
+    live_step_for(handle, source, url, command, allow_private, LIVE_STEP_MS)
+}
+
+/// live_step with its own limit in milliseconds, at most an hour. Scripts and downloads of the
+/// command share it.
+pub fn live_step_for(handle: u64, source: str, url: str, command: str, allow_private: bool, limit_ms: u64) -> Result<LiveUpdate, str>
+    needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let limit = std.num.min(limit_ms, LIVE_STEP_MAX_MS)
+    let end = std.sys.Clock.now() + limit * 1_000_000
+    if handle != 0 { return live_drive(handle, command, allow_private, end, limit) }
+    let page = live_start(source, url, limit)?
+    let done = live_drive(page, command, allow_private, end, limit)
     if done is .Err(_) { live_close(page) }
     done
 }
@@ -28,14 +37,14 @@ pub fn live_close(handle: u64) needs { V8 } {
 }
 
 /// The DOM's handle also names the session in live/session.inc.
-priv fn live_start(source: str, url: str) -> Result<u64, str> needs { V8 } {
+priv fn live_start(source: str, url: str, limit: u64) -> Result<u64, str> needs { V8 } {
     let tree = parse_html(source) catch { e => return .Err("HTML parse failed: $e") }
     let dom = LiveDom.from_page(move tree)
     dom.url = url.clone()
     let page = std.hot.box_new_shared<LiveDom>(move dom)
-    let status = V8.session_open(std.bytes.of_str(LIVE_WEB_JS), std.bytes.of_str(url), page, LIVE_STEP_MS)
+    let status = V8.session_open(std.bytes.of_str(LIVE_WEB_JS), std.bytes.of_str(url), page, limit)
     if status == 0 { return .Ok(page) }
-    let reason = live_error(status, live_text(page), LIVE_STEP_MS)
+    let reason = live_error(status, live_text(page), limit)
     live_close(page)
     .Err(reason)
 }
@@ -46,7 +55,7 @@ priv fn live_text(page: u64) -> str {
 }
 
 /// Runs a command, then answers the page's requests until it makes no more.
-priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64) -> Result<LiveUpdate, str>
+priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit: u64) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? ""
     let waiting: Vec<LiveRequest> = []
@@ -55,13 +64,13 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64) -> Re
     let failed = ""
     let navigate = ""
     loop {
-        let reply = live_call(page, next, end)?
+        let reply = live_call(page, next, end, limit)?
         if !reply.error.is_empty() { failed = reply.error.clone() }
         if !reply.navigate.is_empty() { navigate = reply.navigate.clone() }
         for request in reply.requests { waiting.push(request.clone()) }
         if answered == waiting.len() {
             if !failed.is_empty() { return .Err(failed) }
-            return .Ok(LiveUpdate { handle: page, html: reply.html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer })
+            return .Ok(LiveUpdate { handle: page, html: reply.html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news })
         }
         let request = waiting[answered].clone()
         answered += 1
@@ -70,7 +79,7 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64) -> Re
         } else if std.sys.Clock.now() >= end {
             .Err("out of time")
         } else {
-            live_resource(base, request.url, allow_private)
+            live_resource(base, request.url, allow_private, request.agent, request.headers)
         }
         let result = match move loaded {
             .Ok(text) => "\"ok\":true,\"body\":${std.json.encode(text)}",
@@ -85,7 +94,13 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64) -> Re
     }
 }
 
-priv struct LiveRequest { id: str, url: str }
+/// `agent` and `headers` are what the CDP client set for its page, never what a script asked for.
+priv struct LiveRequest {
+    id: str
+    url: str
+    agent: str
+    headers: Vec<(str, str)> = []
+}
 
 priv struct LiveAnswer {
     value: str
@@ -94,17 +109,18 @@ priv struct LiveAnswer {
     navigate: str = ""
     waiting: bool = false
     timer: Option<u64> = .None
+    news: u64 = 0
     requests: Vec<LiveRequest> = []
 }
 
 /// One call into the page. The reply leaves `html` out while the document is unchanged.
-priv fn live_call(page: u64, command: str, end: u64) -> Result<LiveAnswer, str> needs { V8, std.sys.Clock } {
+priv fn live_call(page: u64, command: str, end: u64, limit: u64) -> Result<LiveAnswer, str> needs { V8, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let left = if now < end { (end - now) / 1_000_000 + 1 } else { 1 }
     let known = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.version.clone()) ?? "null"
     let status = V8.session_call(page, std.bytes.of_str("{\"known\":$known,${command[1..command.len()]}"), left)
     let text = live_text(page)
-    if status != 0 { return .Err(live_error(status, text, LIVE_STEP_MS)) }
+    if status != 0 { return .Err(live_error(status, text, limit)) }
     let (answer, version) = live_answer(text) catch { std.json.Bad => return .Err("the page session sent a bad reply") }
     if answer.html.is_empty() {
         answer.html = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.sent.clone()) ?? ""
@@ -126,12 +142,18 @@ priv fn live_answer(text: str) -> (LiveAnswer, str) fails { std.json.Bad } {
         navigate: root.opt_str("navigate")? ?? "",
         waiting: live_raw(root, "waiting")? == "true",
     }
+    answer.news = std.num.parse_u64(live_raw(root, "news")?) ?? 0
     let timer = live_raw(root, "timer")?
     if timer != "null" { answer.timer = .Some(std.num.parse_u64(timer) ?? 0) }
     if root.opt_field("requests")? is .Some(list) {
         let requests = list
         while requests.next_elem()? is .Some(one) {
-            answer.requests.push(LiveRequest { id: "${one.field("id")?.as_u64()?}", url: one.field("url")?.as_str()? })
+            let request = LiveRequest { id: "${one.field("id")?.as_u64()?}", url: one.field("url")?.as_str()?, agent: one.opt_str("agent")? ?? LIVE_AGENT }
+            if one.opt_field("headers")? is .Some(found) {
+                let pairs = found
+                while pairs.next_elem()? is .Some(pair) { request.headers.push((pair.field("name")?.as_str()?, pair.field("value")?.as_str()?)) }
+            }
+            answer.requests.push(move request)
         }
     }
     (answer, live_raw(root, "version")?)
@@ -142,5 +164,47 @@ priv fn live_raw(root: std.json.Cursor, key: str) -> str fails { std.json.Bad } 
     match root.get_field(key)? {
         .Some(field) => std.text.from_utf8_lossy(field.raw()?),
         .None => "null",
+    }
+}
+
+priv fn live_told(result: Result<LiveUpdate, str>) -> str {
+    match result {
+        .Ok(update) => update.value.clone(),
+        .Err(reason) => "error: $reason",
+    }
+}
+
+priv fn live_opened(result: Result<LiveUpdate, str>) -> u64 {
+    match result {
+        .Ok(update) => update.handle,
+        .Err(_) => 0,
+    }
+}
+
+test "a page session keeps its state until it is closed" {
+    provide { V8, std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+        let url = "http://127.0.0.1:1/"
+        let opened = live_step(0, "<p>a</p><script>var n = 1</script>", url, "{\"op\":\"open\"}", false)
+        let page = live_opened(opened)
+        assert page != 0
+        assert live_told(live_step(page, "", url, "{\"op\":\"eval\",\"expression\":\"n += 1\"}", false)) == "2"
+        assert live_told(live_step(page, "", url, "{\"op\":\"eval\",\"expression\":\"n += 1\"}", false)) == "3"
+        live_close(page)
+        live_close(page)
+        assert live_told(live_step(page, "", url, "{\"op\":\"eval\",\"expression\":\"n\"}", false)).starts_with("error: ")
+    }
+}
+
+test "a step stops at its own limit and the session goes on" {
+    provide { V8, std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+        let url = "http://127.0.0.1:1/"
+        let opened = live_step_for(0, "<p>a</p><script>var n = 1</script>", url, "{\"op\":\"open\"}", false, 5000)
+        let page = live_opened(opened)
+        assert page != 0
+        let start = std.sys.Clock.now()
+        assert live_told(live_step_for(page, "", url, "{\"op\":\"eval\",\"expression\":\"for (;;) n++\"}", false, 200)) == "error: page scripts exceeded the 200 ms limit"
+        assert std.sys.Clock.now() - start < 5_000_000_000
+        assert live_told(live_step_for(page, "", url, "{\"op\":\"eval\",\"expression\":\"n > 1\"}", false, 5000)) == "true"
+        live_close(page)
     }
 }

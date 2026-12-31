@@ -34,11 +34,28 @@ PAGES = {
             '<p>Some <b>bold</b> text</p><a href="/two">Go two</a><input disabled value="v"><script>document.title = "ran"</script></body></html>',
     "/paint": '<body style="margin:0;background:#00ff00"><div style="width:50px;height:40px;background:#ff0000"></div></body>',
     "/two": "<title>Two</title><p id=only>Second",
+    "/boxes": "<style>body{margin:0}</style><title>Boxes</title><div id=a style='margin:10px 20px;padding:5px;border:2px solid;width:100px;height:30px'></div>"
+              "<h2 id=h>Plans</h2><form><label for=who>Name</label><input id=who required value=Ann><input type=hidden id=token value=x></form>"
+              "<p id=gone hidden>secret</p><div id=tall style='height:2000px'></div>",
+    "/scripted": "<title>Scripted</title><p id=n class='a b'>text</p><input id=box><button id=go>Go</button><noscript><b>no</b></noscript><i id=last></i>"
+                 "<script>globalThis.seen = []; const get = (id) => document.getElementById(id);"
+                 "get('box').addEventListener('focus', () => seen.push('focus'));"
+                 "class Shape { constructor() { this.size = 3; } get area() { return this.size ** 2; } } globalThis.shape = new Shape();</script>",
+    "/loads": "<title>Loads</title><script src=/lib.js></script>",
+    "/lib.js": "globalThis.lib = 1;",
 }
 
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.seen.append((self.path, self.headers.get("User-Agent"), self.headers.get("Cookie"), self.headers.get("X-Test")))
+        if self.path == "/cookie":
+            self.send_response(200)
+            self.send_header("Set-Cookie", "server=1; Path=/; HttpOnly")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         if self.path == "/slow":
             self.server.release.wait(10)
         if self.path == "/redirect":
@@ -218,17 +235,17 @@ class ServerCase(unittest.TestCase):
     def setUpClass(cls):
         cls.site = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         cls.site.daemon_threads = True
-        cls.site.release = threading.Event()
+        cls.site.release, cls.site.seen = threading.Event(), []
         threading.Thread(target=cls.site.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.site.server_port}"
         cls.addClassCleanup(cls.site.server_close)
         cls.addClassCleanup(cls.site.shutdown)
-        cls.server = Running(*cls.args)
+        cls.server = Running(*(arg.replace("SITE", cls.base) for arg in cls.args))
         cls.addClassCleanup(cls.server.stop)
 
 
-class CdpServerTests(ServerCase):
-    args = ("serve", "--allow-private-network")
+class CdpCase(ServerCase):
+    """What the CDP test classes share."""
 
     def connect(self, path=None):
         client = Socket(self.server.port, path or "/devtools/browser")
@@ -244,6 +261,21 @@ class CdpServerTests(ServerCase):
         session = client.ok("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         client.events.clear()
         return client, target, session
+
+    def node(self, client, session, selector):
+        root = client.ok("DOM.getDocument", session=session)["root"]["nodeId"]
+        return client.ok("DOM.querySelector", {"nodeId": root, "selector": selector}, session)["nodeId"]
+
+    def fails(self, client, method, params, session, code=None):
+        error = client.call(method, params, session).get("error")
+        self.assertIsNotNone(error, (method, params))
+        if code:
+            self.assertEqual(error["code"], code, (method, params, error))
+        return error["message"]
+
+
+class CdpServerTests(CdpCase):
+    args = ("serve", "--allow-private-network")
 
     def test_discovery(self):
         status, version = self.server.json("GET", "/json/version")
@@ -403,11 +435,252 @@ class CdpServerTests(ServerCase):
         for expression in ("1 + 1", "document.title = 'x'", "fetch('/')"):
             self.assertIn("JavaScript", client.call("Runtime.evaluate", {"expression": expression}, session)["error"]["message"])
         self.assertIn("JavaScript", client.call("Page.addScriptToEvaluateOnNewDocument", {"source": "alert(1)"}, session)["error"]["message"])
-        for method in ("Page.printToPDF", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Fetch.enable", "Nope.nope"):
+        for method in ("Input.dispatchTouchEvent", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Runtime.getHeapUsage", "Nope.nope"):
             self.assertEqual(client.call(method, session=session)["error"]["code"], -32601, method)
         for method in ("Page.navigate", "Browser.close"):  # The first needs a page session.
             self.assertEqual(client.call(method)["error"]["code"], -32601, method)
         self.assertEqual(client.call("Page.enable", session="missing")["error"]["code"], -32001)
+
+    def test_protocol_lists_only_commands_that_exist(self):
+        status, protocol = self.server.json("GET", "/json/protocol")
+        self.assertEqual((status, protocol["version"]), (200, {"major": "1", "minor": "3"}))
+        names = [f"{domain['domain']}.{command['name']}" for domain in protocol["domains"] for command in domain["commands"]]
+        self.assertGreater(len(names), 130)
+        client, _, session = self.page(self.base + "/one")
+        needs_scripts = {"Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText"}
+        for name in names:
+            if name in ("Page.close", "Target.closeTarget", "Target.detachFromTarget"):
+                continue
+            with self.subTest(name=name):
+                reply = client.call(name, session=session)
+                self.assertEqual(reply.get("error", {}).get("code") == -32601, name in needs_scripts, reply)
+                if name == "Fetch.enable":  # Later loads would wait for a decision.
+                    client.ok("Fetch.disable", session=session)
+
+    def test_object_handles(self):
+        client, _, session = self.page(self.base + "/one")
+        node = self.node(client, session, "h1")
+        made = client.ok("DOM.resolveNode", {"nodeId": node, "objectGroup": "g"}, session)["object"]
+        self.assertEqual((made["type"], made["subtype"], made["className"], made["description"]), ("object", "node", "HTMLHeadingElement", "h1#top.a.b"))
+        handle = {"objectId": made["objectId"]}
+        self.assertEqual(client.ok("DOM.requestNode", handle, session)["nodeId"], node)
+        self.assertEqual(client.ok("DOM.describeNode", handle, session)["node"]["backendNodeId"], node)
+        rows = {row["name"]: row["value"].get("value") for row in client.ok("Runtime.getProperties", handle, session)["result"]}
+        self.assertEqual((rows["nodeName"], rows["id"], rows["textContent"], rows["nodeType"]), ("H1", "top", "First", 1))
+        self.assertEqual(client.ok("Runtime.getProperties", {**handle, "ownProperties": True}, session)["result"], [])
+        kept = client.ok("DOM.resolveNode", {"nodeId": node}, session)["object"]["objectId"]
+        client.ok("Runtime.releaseObjectGroup", {"objectGroup": "g"}, session)
+        self.assertIn("object", self.fails(client, "DOM.describeNode", handle, session))
+        client.ok("DOM.describeNode", {"objectId": kept}, session)
+        client.ok("Runtime.releaseObject", {"objectId": kept}, session)
+        self.fails(client, "DOM.describeNode", {"objectId": kept}, session)
+        other = client.ok("DOM.resolveNode", {"nodeId": node}, session)["object"]["objectId"]
+        client.ok("Page.reload", session=session)
+        self.fails(client, "DOM.describeNode", {"objectId": other}, session)
+
+    def test_edits_change_markup_and_keep_node_ids(self):
+        client, _, session = self.page(self.base + "/one")
+        top, link = self.node(client, session, "h1"), self.node(client, session, "a")
+        client.events.clear()
+        client.ok("DOM.setAttributeValue", {"nodeId": top, "name": "title", "value": 'a"<b'}, session)
+        self.assertEqual(client.until("DOM.attributeModified")["params"], {"nodeId": top, "name": "title", "value": 'a"<b'})
+        self.assertEqual(client.ok("DOM.getAttributes", {"nodeId": top}, session)["attributes"][-2:], ["title", 'a"<b'])
+        self.assertEqual(client.ok("DOM.getOuterHTML", {"nodeId": link}, session)["outerHTML"], '<a href="/two">Go two</a>')
+        for name in ("", "a b", "a=b", "x>"):
+            self.fails(client, "DOM.setAttributeValue", {"nodeId": top, "name": name, "value": ""}, session, -32602)
+        client.ok("DOM.focus", {"nodeId": link}, session)
+        focused = [n for n in client.ok("Accessibility.getFullAXTree", session=session)["nodes"] if any(p["name"] == "focused" for p in n["properties"])]
+        self.assertEqual([n["backendDOMNodeId"] for n in focused], [link])
+        self.assertIn("focusable", self.fails(client, "DOM.focus", {"nodeId": top}, session))
+        client.ok("DOM.removeNode", {"nodeId": top}, session)
+        client.until("DOM.documentUpdated")
+        self.assertEqual(self.node(client, session, "h1"), 0)
+        self.fails(client, "DOM.getAttributes", {"nodeId": link}, session)
+        self.assertTrue(self.node(client, session, "a"))
+
+    def test_search(self):
+        client, _, session = self.page(self.base + "/one")
+        for query, names in (("bold", ["#text"]), ("h1", ["H1"]), ("first", ["#text"]), ("top", ["H1"]), ("/two", None), ("body > a", ["A"]), ("absent", [])):
+            with self.subTest(query=query):
+                if names is None:
+                    self.fails(client, "DOM.performSearch", {"query": query}, session, -32602)
+                    continue
+                found = client.ok("DOM.performSearch", {"query": query}, session)
+                self.assertEqual(found["resultCount"], len(names))
+                if names:
+                    ids = client.ok("DOM.getSearchResults", {"searchId": found["searchId"], "fromIndex": 0, "toIndex": len(names)}, session)["nodeIds"]
+                    self.assertEqual([client.ok("DOM.describeNode", {"nodeId": i}, session)["node"]["nodeName"] for i in ids], names)
+                client.ok("DOM.discardSearchResults", {"searchId": found["searchId"]}, session)
+                self.fails(client, "DOM.getSearchResults", {"searchId": found["searchId"], "fromIndex": 0, "toIndex": 1}, session)
+
+    def test_geometry(self):
+        client, target, session = self.page(self.base + "/boxes")
+        client.ok("Emulation.setDeviceMetricsOverride", {"width": 400, "height": 300, "deviceScaleFactor": 1, "mobile": False}, session)
+        node = {"nodeId": self.node(client, session, "#a")}
+        model = client.ok("DOM.getBoxModel", node, session)["model"]
+        self.assertEqual((model["border"], model["width"], model["height"]), ([20, 10, 134, 10, 134, 54, 20, 54], 114, 44))
+        self.assertEqual((model["padding"][:2], model["content"], model["margin"]), ([22, 12], [27, 17, 127, 17, 127, 47, 27, 47], [0, 0, 154, 0, 154, 64, 0, 64]))
+        self.assertEqual(client.ok("DOM.getContentQuads", node, session)["quads"], [model["border"]])
+        client.ok("DOM.scrollIntoViewIfNeeded", node, session)
+        self.assertEqual(client.ok("DOM.getNodeForLocation", {"x": 60, "y": 30}, session), {"backendNodeId": node["nodeId"], "nodeId": node["nodeId"], "frameId": target})
+        self.fails(client, "DOM.getNodeForLocation", {"x": 500, "y": 30}, session)
+        hidden = {"nodeId": self.node(client, session, "#gone")}
+        for method in ("DOM.getBoxModel", "DOM.getContentQuads", "DOM.scrollIntoViewIfNeeded"):
+            self.fails(client, method, hidden, session, -32000)
+        metrics = client.ok("Page.getLayoutMetrics", session=session)
+        self.assertEqual((metrics["cssLayoutViewport"]["clientWidth"], metrics["cssLayoutViewport"]["clientHeight"]), (400, 300))
+        self.assertGreater(metrics["cssContentSize"]["height"], 2000)
+
+    def test_accessibility_snapshot_and_markdown(self):
+        client, target, session = self.page(self.base + "/boxes")
+        nodes = client.ok("Accessibility.getFullAXTree", session=session)["nodes"]
+        self.assertEqual((nodes[0]["role"]["value"], nodes[0]["name"]["value"]), ("RootWebArea", "Boxes"))
+        rows = {(n["role"]["value"], n.get("name", {}).get("value")) for n in nodes}
+        self.assertIn("form", [n["role"]["value"] for n in nodes])
+        self.assertTrue({("heading", "Plans"), ("textbox", "Name"), ("StaticText", "Plans")} <= rows, rows)
+        self.assertNotIn("secret", json.dumps(nodes))
+        by_id = {n["nodeId"]: n for n in nodes}
+        for n in nodes:
+            for child in n["childIds"]:
+                self.assertEqual(by_id[child]["parentId"], n["nodeId"])
+        shot = client.ok("DOMSnapshot.captureSnapshot", {"computedStyles": []}, session)
+        page, strings = shot["documents"][0], shot["strings"]
+        self.assertEqual((strings[page["title"]], strings[page["frameId"]]), ("Boxes", target))
+        names = [strings[i] for i in page["nodes"]["nodeName"]]
+        at = names.index("H2")
+        self.assertEqual(names[page["nodes"]["parentIndex"][at]], "BODY")
+        self.assertIn(at, page["layout"]["nodeIndex"])
+        self.assertEqual(len({len(column) for column in page["nodes"].values()}), 1)
+        self.fails(client, "DOMSnapshot.captureSnapshot", {"computedStyles": ["color"]}, session, -32602)
+        self.assertIn("## Plans", client.ok("LP.getMarkdown", session=session)["markdown"])
+
+    def test_pdf_and_streams(self):
+        client, _, session = self.page(self.base + "/one")
+        whole = base64.b64decode(client.ok("Page.printToPDF", {"landscape": True}, session)["data"], validate=True)
+        self.assertTrue(whole.startswith(b"%PDF-"))
+        stream = client.ok("Page.printToPDF", {"landscape": True, "transferMode": "ReturnAsStream"}, session)["stream"]
+        got, done = b"", False
+        while not done:
+            part = client.ok("IO.read", {"handle": stream, "size": 1000}, session)
+            got, done = got + base64.b64decode(part["data"]), part["eof"]
+        self.assertEqual(got, whole)
+        client.ok("IO.close", {"handle": stream}, session)
+        self.fails(client, "IO.read", {"handle": stream}, session)
+        self.fails(client, "Page.printToPDF", {"scale": 50}, session)
+
+    def test_cookies_belong_to_one_context(self):
+        client = self.connect()
+        tabs = []
+        for _ in range(2):
+            context = client.ok("Target.createBrowserContext", {"disposeOnDetach": True})["browserContextId"]
+            target = client.ok("Target.createTarget", {"url": self.base + "/cookie", "browserContextId": context})["targetId"]
+            tabs.append((context, client.ok("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]))
+        (first, one), (second, two) = tabs
+        cookie, = client.ok("Network.getCookies", session=one)["cookies"]
+        self.assertEqual((cookie["name"], cookie["domain"], cookie["httpOnly"], cookie["session"], cookie["expires"]), ("server", "127.0.0.1", True, True, -1))
+        self.assertTrue(client.ok("Network.setCookie", {"name": "mine", "value": "2", "url": self.base + "/"}, one)["success"])
+        client.ok("Storage.setCookies", {"browserContextId": second, "cookies": [{"name": "theirs", "value": "3", "domain": "127.0.0.1", "path": "/", "expires": time.time() + 60}]})
+        for session, want in ((one, {"server=1", "mine=2"}), (two, {"server=1", "theirs=3"})):
+            client.ok("Page.navigate", {"url": self.base + "/two"}, session)
+            self.assertEqual(set(self.site.seen[-1][2].split("; ")), want)
+        client.ok("Network.deleteCookies", {"name": "server", "url": self.base + "/"}, one)
+        self.assertEqual([c["name"] for c in client.ok("Network.getAllCookies", session=one)["cookies"]], ["mine"])
+        client.ok("Network.clearBrowserCookies", session=one)
+        self.assertEqual(client.ok("Storage.getCookies", {"browserContextId": first})["cookies"], [])
+        self.assertEqual(len(client.ok("Storage.getCookies", {"browserContextId": second})["cookies"]), 2)
+        self.assertEqual(client.ok("Network.getCookies", {"urls": ["http://other.test/"]}, two)["cookies"], [])
+        for bad in ({"name": "a", "value": "b"}, {"name": "a;b", "value": "", "domain": "a.test"}, {"name": "a", "value": "b", "domain": "a.test/x"}):
+            self.fails(client, "Storage.setCookies", {"cookies": [{"name": "ok", "value": "1", "domain": "a.test"}, bad]}, None, -32602)
+        self.assertNotIn("a.test", json.dumps(client.ok("Storage.getCookies")))
+
+    def test_user_agent_blocking_and_response_body(self):
+        client, _, session = self.page()
+        client.ok("Network.setUserAgentOverride", {"userAgent": "Test/9"}, session)
+        loader = client.ok("Page.navigate", {"url": self.base + "/two"}, session)["loaderId"]
+        self.assertEqual(self.site.seen[-1][1], "Test/9")
+        self.assertEqual(client.ok("Network.getResponseBody", {"requestId": loader}, session), {"body": PAGES["/two"], "base64Encoded": False})
+        self.fails(client, "Network.getResponseBody", {"requestId": "other"}, session)
+        self.fails(client, "Emulation.setUserAgentOverride", {"userAgent": "a\r\nX: y"}, session, -32602)
+        client.ok("Network.setExtraHTTPHeaders", {"headers": {"X-Test": "yes"}}, session)
+        client.ok("Page.navigate", {"url": self.base + "/two"}, session)
+        self.assertEqual(self.site.seen[-1][3], "yes")
+        for bad in ({"X-Test": 1}, {"X-Test": "a\r\nY: b"}, {"Cookie": "a=b"}):
+            self.fails(client, "Network.setExtraHTTPHeaders", {"headers": bad}, session, -32602)
+        client.ok("Network.setExtraHTTPHeaders", {"headers": {}}, session)
+        client.ok("Page.navigate", {"url": self.base + "/two"}, session)
+        self.assertIsNone(self.site.seen[-1][3])
+        client.ok("Network.setBlockedURLs", {"urls": ["/on*"]}, session)
+        count = len(self.site.seen)
+        self.assertIn("BLOCKED", client.ok("Page.navigate", {"url": self.base + "/one"}, session)["errorText"])
+        self.assertEqual(len(self.site.seen), count)
+        client.ok("Network.setBlockedURLs", {"urls": []}, session)
+        self.assertNotIn("errorText", client.ok("Page.navigate", {"url": self.base + "/one"}, session))
+
+    def test_interception(self):
+        client, target, session = self.page()
+        client.ok("Fetch.enable", {"patterns": [{"urlPattern": "*/two"}]}, session)
+
+        def start(path):
+            client.number += 1
+            client.raw.sendall(encode(1, json.dumps({"id": client.number, "method": "Page.navigate", "params": {"url": self.base + path}, "sessionId": session}).encode()))
+            return client.number, client.until("Fetch.requestPaused")["params"]
+
+        def reply(number):
+            while (got := client.receive()).get("id") != number:
+                pass
+            return got["result"]
+
+        count = len(self.site.seen)
+        number, paused = start("/two")
+        self.assertEqual((paused["request"]["url"], paused["frameId"], paused["resourceType"]), (self.base + "/two", target, "Document"))
+        self.assertEqual(len(self.site.seen), count)
+        client.ok("Fetch.fulfillRequest", {"requestId": paused["requestId"], "responseCode": 200, "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                                           "body": base64.b64encode(b"<title>Made</title>").decode()}, session)
+        self.assertNotIn("errorText", reply(number))
+        info = client.ok("Target.getTargetInfo", {"targetId": target})["targetInfo"]
+        self.assertEqual((info["title"], info["url"], len(self.site.seen)), ("Made", self.base + "/two", count))
+        number, paused = start("/two")
+        client.ok("Fetch.failRequest", {"requestId": paused["requestId"], "errorReason": "TimedOut"}, session)
+        self.assertEqual(reply(number)["errorText"], "net::ERR_TIMED_OUT")
+        self.fails(client, "Fetch.continueRequest", {"requestId": paused["requestId"]}, session, -32602)
+        number, paused = start("/two")
+        self.fails(client, "Fetch.continueRequest", {"requestId": paused["requestId"], "method": "POST"}, session, -32602)
+        client.ok("Fetch.continueRequest", {"requestId": paused["requestId"], "url": self.base + "/one"}, session)
+        self.assertNotIn("errorText", reply(number))
+        self.assertEqual(client.ok("Target.getTargetInfo", {"targetId": target})["targetInfo"]["title"], "One & 1")
+        first, _ = start("/two")
+        client.number += 1
+        client.raw.sendall(encode(1, json.dumps({"id": client.number, "method": "Page.navigate", "params": {"url": self.base + "/two"}, "sessionId": session}).encode()))
+        second = client.number
+        self.assertIn("ABORTED", reply(first)["errorText"])
+        client.until("Fetch.requestPaused")
+        client.ok("Fetch.disable", session=session)
+        self.assertNotIn("errorText", reply(second))
+        self.assertNotIn("errorText", client.ok("Page.navigate", {"url": self.base + "/two"}, session))
+
+    def test_windows_history_and_screencast(self):
+        client, target, session = self.page(self.base + "/paint")
+        window = client.ok("Browser.getWindowForTarget", {"targetId": target})
+        self.assertEqual((window["bounds"]["width"], window["bounds"]["height"]), (1280, 720))
+        client.ok("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": {"left": 5, "width": 320, "height": 200}})
+        self.assertEqual(client.ok("Browser.getWindowBounds", {"windowId": window["windowId"]})["bounds"], {"left": 5, "top": 0, "width": 320, "height": 200, "windowState": "normal"})
+        for bad in ({"width": 0}, {"width": 99999}, {"windowState": "minimized"}):
+            self.fails(client, "Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": bad}, None, -32602)
+        self.fails(client, "Browser.getWindowBounds", {"windowId": 99}, None)
+        client.events.clear()
+        client.ok("Page.startScreencast", {"format": "png"}, session)
+        frame = client.until("Page.screencastFrame")["params"]
+        self.assertEqual(decode_png(base64.b64decode(frame["data"]))[:2], (320, 200))
+        for path in ("/one", "/two"):  # Both change the page while the first frame is unacknowledged.
+            client.ok("Page.navigate", {"url": self.base + path}, session)
+        client.ok("Page.getFrameTree", session=session)
+        self.assertNotIn("Page.screencastFrame", [e["method"] for e in client.events])
+        client.ok("Page.screencastFrameAck", {"sessionId": frame["sessionId"]}, session)
+        self.assertEqual(client.until("Page.screencastFrame")["params"]["sessionId"], frame["sessionId"] + 1)
+        client.ok("Page.stopScreencast", session=session)
+        client.ok("Page.resetNavigationHistory", session=session)
+        history = client.ok("Page.getNavigationHistory", session=session)
+        self.assertEqual((history["currentIndex"], [e["title"] for e in history["entries"]]), (0, ["Two"]))
 
     def test_targets_contexts_and_auto_attach(self):
         client = self.connect()
@@ -500,6 +773,259 @@ class CdpServerTests(ServerCase):
         self.assertEqual(self.server.request("GET", "/devtools/page/none")[0], 404)
 
 
+class CdpLiveTests(CdpCase):
+    """Remote objects and DOM commands on a page whose scripts run."""
+
+    live = True
+    args = ("serve", "--allow-private-network", "--trusted-origin", "SITE")
+
+    def setUp(self):
+        self.client, self.target, self.session = self.page(self.base + "/scripted")
+
+    def ok(self, method, params=None):
+        return self.client.ok(method, params, self.session)
+
+    def evaluate(self, expression, **params):
+        return self.ok("Runtime.evaluate", {"expression": expression, **params})
+
+    def call(self, function, *args, **params):
+        return self.ok("Runtime.callFunctionOn", {"functionDeclaration": function, "arguments": list(args), **params})
+
+    def test_results_describe_every_kind_of_value(self):
+        for expression, want in (
+                ("undefined", {"type": "undefined"}), ("null", {"type": "object", "subtype": "null", "value": None}), ("'a'", {"type": "string", "value": "a"}),
+                ("1.5", {"type": "number", "value": 1.5, "description": "1.5"}), ("-0", {"type": "number", "unserializableValue": "-0", "description": "-0"}),
+                ("NaN", {"type": "number", "unserializableValue": "NaN", "description": "NaN"}), ("10n", {"type": "bigint", "unserializableValue": "10n", "description": "10n"}),
+                ("[1, 2]", {"type": "object", "subtype": "array", "className": "Array", "description": "Array(2)"}), ("new Map([[1, 2]])", {"type": "object", "subtype": "map", "className": "Map", "description": "Map(1)"}),
+                ("/a/g", {"type": "object", "subtype": "regexp", "className": "RegExp", "description": "/a/g"}), ("shape", {"type": "object", "className": "Shape", "description": "Shape"}),
+                ("document.getElementById('go')", {"type": "object", "subtype": "node", "className": "HTMLButtonElement", "description": "button#go"}),
+                ("Promise.resolve(1)", {"type": "object", "subtype": "promise", "className": "Promise", "description": "Promise"}), ("(a) => a", {"type": "function", "className": "Function", "description": "(a) => a"})):
+            with self.subTest(expression=expression):
+                got = self.evaluate(expression)["result"]
+                self.assertEqual("objectId" in got, want["type"] == "function" or "className" in want)
+                got.pop("objectId", None)
+                self.assertEqual(got, want)
+        self.assertEqual(self.evaluate("[1, {a: 2}]", returnByValue=True)["result"]["value"], [1, {"a": 2}])
+        self.assertEqual(self.evaluate("Promise.resolve(1n)", returnByValue=True, awaitPromise=True)["result"]["unserializableValue"], "1n")
+        rejected = self.evaluate("Promise.reject('why')", awaitPromise=True)["exceptionDetails"]["exception"]
+        self.assertEqual((rejected["type"], rejected["value"], rejected["description"]), ("string", "why", "why"))
+        self.fails(self.client, "Runtime.evaluate", {"expression": "const a = {}; a.a = a; a", "returnByValue": True}, self.session, -32000)
+
+    def test_calls_take_handles_and_values(self):
+        shape = self.evaluate("shape")["result"]["objectId"]
+        self.assertEqual(self.call("function (n) { this.size = n; return this.area; }", {"value": 5}, objectId=shape)["result"]["value"], 25)
+        self.assertIs(self.call("(a, b) => a === shape && Object.is(b, -0)", {"objectId": shape}, {"unserializableValue": "-0"})["result"]["value"], True)
+        self.assertEqual(self.call("async (n) => { await null; return [n]; }", {"value": 4}, awaitPromise=True, returnByValue=True)["result"]["value"], [4])
+        self.assertIs(self.call("function () { return this === globalThis; }")["result"]["value"], True)
+        thrown = self.call("() => { throw new TypeError('bad'); }")["exceptionDetails"]["exception"]
+        self.assertEqual((thrown["subtype"], thrown["className"]), ("error", "TypeError"))
+        self.assertTrue(thrown["description"].startswith("TypeError: bad"))
+        self.assertEqual(self.ok("Runtime.getExceptionDetails", {"errorObjectId": thrown["objectId"]})["exceptionDetails"]["exception"]["className"], "TypeError")
+        self.assertIn("does not evaluate to a function", self.fails(self.client, "Runtime.callFunctionOn", {"functionDeclaration": "1"}, self.session))
+        self.assertIn("exceptionDetails", self.call("not code"))
+        self.fails(self.client, "Runtime.callFunctionOn", {"functionDeclaration": "() => 1", "objectId": "nope"}, self.session, -32000)
+
+    def test_properties(self):
+        shape = self.evaluate("shape")["result"]["objectId"]
+        own = self.ok("Runtime.getProperties", {"objectId": shape, "ownProperties": True})
+        self.assertEqual([(row["name"], row["value"]["value"], row["isOwn"]) for row in own["result"]], [("size", 3, True)])
+        self.assertEqual(own["internalProperties"][0]["name"], "[[Prototype]]")
+        every = {row["name"]: row for row in self.ok("Runtime.getProperties", {"objectId": shape})["result"]}
+        self.assertEqual((every["area"]["get"]["type"], every["area"]["isOwn"], "toString" in every), ("function", False, True))
+        self.assertNotIn("size", [row["name"] for row in self.ok("Runtime.getProperties", {"objectId": shape, "accessorPropertiesOnly": True})["result"]])
+
+    def test_handles_end_with_release_group_and_navigation(self):
+        one, two, three = (self.evaluate("({})", objectGroup=group)["result"]["objectId"] for group in ("a", "a", "b"))
+        alive = lambda handle: "result" in self.client.call("Runtime.getProperties", {"objectId": handle, "ownProperties": True}, self.session)
+        self.ok("Runtime.releaseObject", {"objectId": one})
+        self.assertEqual([alive(h) for h in (one, two, three)], [False, True, True])
+        self.ok("Runtime.releaseObjectGroup", {"objectGroup": "a"})
+        self.assertEqual([alive(h) for h in (two, three)], [False, True])
+        self.ok("Page.reload")
+        self.assertFalse(alive(three))
+
+    def test_nodes_and_handles_match(self):
+        for selector in ("#n", "#last", "body"):  # #last follows markup that parsers read differently.
+            with self.subTest(selector=selector):
+                handle = self.evaluate(f"document.querySelector('{selector}')")["result"]["objectId"]
+                node = self.ok("DOM.requestNode", {"objectId": handle})["nodeId"]
+                self.assertEqual(node, self.node(self.client, self.session, selector))
+                self.assertEqual(self.ok("DOM.describeNode", {"objectId": handle})["node"]["backendNodeId"], node)
+                back = self.ok("DOM.resolveNode", {"backendNodeId": node})["object"]["objectId"]
+                self.assertIs(self.call("(a, b) => a === b", {"objectId": handle}, {"objectId": back})["result"]["value"], True)
+        root = self.evaluate("document")["result"]["objectId"]
+        self.assertEqual(self.ok("DOM.describeNode", {"objectId": root})["node"]["nodeName"], "#document")
+        loose = self.evaluate("document.createElement('p')")["result"]["objectId"]
+        self.assertIn("not in the document", self.fails(self.client, "DOM.describeNode", {"objectId": loose}, self.session))
+        self.fails(self.client, "DOM.describeNode", {"objectId": self.evaluate("shape")["result"]["objectId"]}, self.session)
+        box = self.evaluate("document.getElementById('go')")["result"]["objectId"]
+        quad, = self.ok("DOM.getContentQuads", {"objectId": box})["quads"]
+        rect = self.evaluate("(() => { const r = document.getElementById('go').getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })()", returnByValue=True)["result"]["value"]
+        self.assertEqual(quad[:2] + quad[4:6], rect)
+
+    def test_edits_reach_the_page(self):
+        node, last = self.node(self.client, self.session, "#n"), self.node(self.client, self.session, "#last")
+        self.ok("DOM.setAttributeValue", {"nodeId": node, "name": "data-x", "value": "1"})
+        self.assertEqual(self.evaluate("get('n').dataset?.x ?? get('n').getAttribute('data-x')")["result"]["value"], "1")
+        self.assertIn("data-x", self.ok("DOM.getAttributes", {"nodeId": node})["attributes"])
+        self.assertEqual(self.ok("DOM.getAttributes", {"nodeId": last})["attributes"], ["id", "last"])
+        self.ok("DOM.focus", {"nodeId": self.node(self.client, self.session, "#box")})
+        self.assertEqual(self.evaluate("seen", returnByValue=True)["result"]["value"], ["focus"])
+        self.fails(self.client, "DOM.focus", {"nodeId": node}, self.session, -32000)
+        self.ok("DOM.removeNode", {"nodeId": node})
+        self.assertIsNone(self.evaluate("get('n')")["result"]["value"])
+
+    def test_page_code_cannot_forge_a_client_error(self):
+        done = self.call("() => { throw Object.assign(new Error('mine'), { host: true, failed: 'x' }); }")
+        self.assertTrue(done["exceptionDetails"]["exception"]["description"].startswith("Error: mine"))
+        self.assertEqual(self.evaluate("({ failed: 'x' })", returnByValue=True)["result"]["value"], {"failed": "x"})
+
+    def go(self, path):
+        self.ok("Page.enable")
+        self.client.events.clear()
+        return self.ok("Page.navigate", {"url": self.base + path})
+
+    def value(self, expression):
+        return self.evaluate(expression, returnByValue=True, awaitPromise=True)["result"].get("value")
+
+    def told(self):
+        """Every event so far. Events follow the reply to their command, so one more command collects them."""
+        self.ok("Page.getFrameTree")
+        events = self.client.events[:]
+        self.client.events.clear()
+        return events
+
+    def test_console_calls_are_events(self):
+        self.evaluate("console.log('early', 1)")
+        self.ok("Runtime.enable")
+        self.evaluate("console.warn({ a: 1 }); console.assert(true, 'no'); console.assert(false, 'yes')")
+        events = self.told()
+        calls = [e["params"] for e in events if e["method"] == "Runtime.consoleAPICalled"]
+        self.assertEqual([c["type"] for c in calls], ["log", "warning", "assert"])
+        self.assertEqual([a["value"] for a in calls[0]["args"]], ["early", 1])
+        self.assertEqual(calls[2]["args"][0]["value"], "yes")
+        context = next(e["params"]["context"]["id"] for e in events if e["method"] == "Runtime.executionContextCreated")
+        self.assertEqual({c["executionContextId"] for c in calls}, {context})
+        self.assertEqual(self.ok("Runtime.getProperties", {"objectId": calls[1]["args"][0]["objectId"], "ownProperties": True})["result"][0]["name"], "a")
+        self.evaluate("1")
+        self.assertEqual(self.told(), [])  # Nothing is told twice.
+        self.ok("Runtime.disable")
+        self.evaluate("console.log('unheard')")
+        self.assertEqual(self.told(), [])
+
+    def test_bindings_report_their_calls(self):
+        self.ok("Runtime.enable")
+        self.ok("Runtime.addBinding", {"name": "tell"})
+        for step in ("now", "after a load"):
+            with self.subTest(step=step):
+                self.client.events.clear()
+                self.evaluate(f"tell({json.dumps(step)})")
+                called = self.client.until("Runtime.bindingCalled")["params"]
+                self.assertEqual((called["name"], called["payload"]), ("tell", step))
+                self.go("/scripted")
+        self.assertIn("one string", self.evaluate("tell(1)")["exceptionDetails"]["exception"]["description"])
+        self.ok("Runtime.removeBinding", {"name": "tell"})
+        self.told()
+        self.evaluate("tell('late')")
+        self.assertEqual(self.value("typeof tell"), "function")
+        self.assertNotIn("Runtime.bindingCalled", [e["method"] for e in self.told()])
+
+    def test_new_document_scripts_run_first(self):
+        script = self.ok("Page.addScriptToEvaluateOnNewDocument", {"source": "globalThis.early = document.readyState + typeof globalThis.shape"})["identifier"]
+        self.assertEqual(self.value("typeof early"), "undefined")
+        self.go("/scripted")
+        self.assertEqual(self.value("early"), "loadingundefined")
+        self.ok("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script})
+        self.go("/scripted")
+        self.assertEqual(self.value("typeof early"), "undefined")
+        self.assertIn("isolated", self.fails(self.client, "Page.addScriptToEvaluateOnNewDocument", {"source": "1", "worldName": "w"}, self.session))
+
+    def test_emulated_media(self):
+        self.evaluate("globalThis.dark = matchMedia('(prefers-color-scheme: dark)'); globalThis.told = []; dark.addEventListener('change', (e) => told.push(e.matches))")
+        self.ok("Emulation.setEmulatedMedia", {"media": "print", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
+        self.ok("Emulation.setDeviceMetricsOverride", {"width": 400, "height": 700, "deviceScaleFactor": 1, "mobile": False})
+        for query, want in (("(prefers-color-scheme: dark)", True), ("print", True), ("screen", False), ("not screen", True), ("(max-width: 25em) and (orientation: portrait)", True),
+                            ("(min-width: 401px)", False), ("screen, (width: 400px)", True), ("print and (min-width: 1px)", True), ("(nonsense)", False), ("not (nonsense)", False), ("", True)):
+            with self.subTest(query=query):
+                self.assertIs(self.value(f"matchMedia({json.dumps(query)}).matches"), want)
+        self.ok("Emulation.setEmulatedMedia", {})
+        self.assertEqual(self.value("told"), [True, False])
+
+    def test_script_requests_carry_the_clients_settings(self):
+        self.ok("Network.setExtraHTTPHeaders", {"headers": {"X-Test": "yes"}})
+        self.ok("Network.setUserAgentOverride", {"userAgent": "custom/2"})
+        self.assertEqual(self.value("navigator.userAgent"), "custom/2")
+        self.site.seen.clear()
+        self.go("/loads")
+        self.assertEqual(self.value("fetch('/two').then((r) => r.status)"), 200)
+        self.assertEqual([(path, agent, extra) for path, agent, _, extra in self.site.seen], [(path, "custom/2", "yes") for path in ("/loads", "/lib.js", "/two")])
+        self.assertEqual(self.value("navigator.userAgent + lib"), "custom/21")
+        self.assertIn("cannot be set", self.fails(self.client, "Network.setExtraHTTPHeaders", {"headers": {"Host": "x"}}, self.session, -32602))
+        self.ok("Network.setExtraHTTPHeaders", {"headers": {}})
+        self.ok("Network.setUserAgentOverride", {"userAgent": ""})
+        self.site.seen.clear()
+        self.value("fetch('/two').then(() => 1)")
+        self.assertEqual(self.site.seen, [("/two", "ichor/0.1.0", None, None)])
+
+    def test_blocked_script_requests(self):
+        self.ok("Network.setBlockedURLs", {"urls": ["lib.js"]})
+        self.site.seen.clear()
+        self.go("/loads")
+        self.assertEqual(self.value("[typeof lib, document.readyState]"), ["undefined", "complete"])
+        self.assertIn("Failed to fetch", self.evaluate("fetch('/lib.js')", awaitPromise=True)["exceptionDetails"]["exception"]["description"])
+        self.assertEqual([seen[0] for seen in self.site.seen], ["/loads"])
+
+    def test_script_requests_are_intercepted(self):
+        self.ok("Fetch.enable", {"patterns": [{"urlPattern": "*.js"}]})
+        code = base64.b64encode(b"globalThis.lib = 'made'").decode()
+        for method, params, want in (("Fetch.fulfillRequest", {"responseCode": 200, "body": code}, "made"), ("Fetch.failRequest", {"errorReason": "Failed"}, None),
+                                     ("Fetch.continueRequest", {}, 1), ("Fetch.disable", None, 1)):
+            with self.subTest(method=method):
+                self.site.seen.clear()
+                self.go("/loads")
+                events = self.told()
+                self.assertNotIn("Page.loadEventFired", [e["method"] for e in events])
+                paused, = [e["params"] for e in events if e["method"] == "Fetch.requestPaused"]
+                self.assertEqual((paused["request"]["url"], paused["resourceType"], paused["frameId"]), (self.base + "/lib.js", "Script", self.target))
+                self.assertEqual([seen[0] for seen in self.site.seen], ["/loads"])
+                self.ok(method, None if params is None else {"requestId": paused["requestId"], **params})
+                self.client.until("Page.loadEventFired")
+                self.assertEqual(self.value("globalThis.lib ?? null"), want)
+                self.assertEqual(len(self.site.seen), 2 if want == 1 else 1)
+                if params is not None:
+                    self.fails(self.client, method, {"requestId": paused["requestId"], **params}, self.session)
+
+    def test_a_continued_request_stays_on_its_origin(self):
+        self.ok("Fetch.enable", {"patterns": [{"resourceType": "Fetch"}]})
+        self.evaluate("globalThis.got = ''; fetch('/two').then(() => { got = 'loaded'; }, () => { got = 'refused'; })")
+        paused = self.client.until("Fetch.requestPaused")["params"]
+        self.ok("Fetch.continueRequest", {"requestId": paused["requestId"], "url": "http://127.0.0.1:1/two"})
+        self.assertEqual(self.value("got"), "refused")
+
+    def test_touches(self):
+        self.evaluate("globalThis.told = []; for (const type of ['touchstart', 'touchmove', 'touchend', 'click']) get('go').addEventListener(type, (e) => told.push([type, e.touches?.length ?? -1, e.changedTouches?.length ?? -1]))")
+        rect = self.value("(() => { const r = get('go').getBoundingClientRect(); return [r.x + 2, r.y + 2]; })()")
+        point = {"x": rect[0], "y": rect[1]}
+        self.ok("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
+        self.ok("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        self.assertEqual(self.value("told"), [["touchstart", 1, 1], ["touchend", 0, 1], ["click", -1, -1]])
+        self.evaluate("told.length = 0")
+        self.ok("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
+        self.ok("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": point["x"] + 90, "y": point["y"]}]})
+        self.ok("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        self.assertEqual([row[0] for row in self.value("told")], ["touchstart", "touchmove", "touchend"])  # A drag is no tap.
+        self.fails(self.client, "Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": []}, self.session, -32602)
+
+    def test_ignored_input(self):
+        event = {"type": "keyDown", "key": "a", "text": "a"}
+        self.ok("DOM.focus", {"nodeId": self.node(self.client, self.session, "#box")})
+        self.ok("Input.setIgnoreInputEvents", {"ignore": True})
+        self.ok("Input.dispatchKeyEvent", event)
+        self.ok("Input.setIgnoreInputEvents", {"ignore": False})
+        self.ok("Input.dispatchKeyEvent", event)
+        self.assertEqual(self.evaluate("get('box').value")["result"]["value"], "a")
+
+
 class PrivateNetworkServerTests(ServerCase):
     args = ("serve",)
 
@@ -508,16 +1034,20 @@ class PrivateNetworkServerTests(ServerCase):
         self.assertEqual(status, 500)
         self.assertIn("private network blocked", reply["error"])
 
+    def test_a_taken_port_is_an_error(self):
+        done = subprocess.run([BINARY, "serve", "--port", str(self.server.port)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("cannot listen", done.stderr)
+
+
+class DefaultBuildServerTests(unittest.TestCase):
+    live = False  # scripts/gate.py runs this on the normal build only.
+
     def test_trusted_origin_needs_the_v8_build(self):
         args = ["serve", "--port", "0", "--allow-private-network", "--trusted-origin", "http://127.0.0.1:8080"]
         done = subprocess.run([BINARY, *args], capture_output=True, text=True, timeout=15)
         self.assertEqual((done.returncode, done.stdout), (2, ""))
         self.assertIn("V8 build", done.stderr)
-
-    def test_a_taken_port_is_an_error(self):
-        done = subprocess.run([BINARY, "serve", "--port", str(self.server.port)], capture_output=True, text=True, timeout=15)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("cannot listen", done.stderr)
 
 
 class WebDriverServerTests(ServerCase):

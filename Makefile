@@ -6,15 +6,15 @@ BENCH_JSON ?= .tools/bench.json
 LIVE_BIN := .tools/ichor-live
 # Extra flags for scripts/build-live, such as --static-v8.
 LIVE_FLAGS ?=
-# Run by scripts/gate.py, which fails on any skipped or missing test and records failures.
-SUITES := cli mcp server features worker identity
-LIVE_SUITES := live platform session
 # In the order they run. livebrowser is browser.cjs --live. load is the heaviest, so it goes last.
 BROWSER_BENCHES := browser livebrowser runtime http queries load
 AUTOMATION := $(patsubst %,benchmarks/%.cjs,$(filter-out livebrowser,$(BROWSER_BENCHES)) report)
+# Every script whose self-test runs in the gate. A missing one fails.
+SELF_TESTS := $(AUTOMATION) benchmarks/playwright.cjs benchmarks/obstacle.cjs \
+              benchmarks/profile-cold.cjs benchmarks/profile-dom.cjs benchmarks/profile-frameworks.cjs benchmarks/profile-runtime.cjs
 # Builds, tests and benchmarks run one at a time, even under make -j.
 .NOTPARALLEL:
-.PHONY: setup setup-oracle build static bench-self-test lint check parity bench bench-browser live check-live
+.PHONY: setup setup-oracle build static bench-self-test lint check parity bench bench-browser live check-live lint-live
 
 setup:
 	./scripts/bootstrap
@@ -34,15 +34,17 @@ static:
 	python3 scripts/gate.py
 
 # Offline checks of the automation benchmarks. NODE_PATH is unset because they may use only Node's own modules.
-bench-self-test: $(AUTOMATION)
+bench-self-test: $(SELF_TESTS) benchmarks/losses.py
+	python3 benchmarks/losses.py --self-test
 	@node -e 'process.exit(parseInt(process.versions.node) < 22 ? 1 : 0)' || { echo "benchmark self-tests need Node 22 or later on PATH" >&2; exit 1; }
-	@for file in $(AUTOMATION); do echo "== $$file --self-test"; env -u NODE_PATH node $$file --self-test || exit 1; done
+	@for file in $(SELF_TESTS); do echo "== $$file --self-test"; env -u NODE_PATH node $$file --self-test || exit 1; done
 
-# The whole offline gate, with every regression test run once.
+# The whole offline gate, with every regression test run once. scripts/gate.py lists the suites, fails on any
+# skipped or missing test and records failures.
 lint: bench-self-test static build
-	CLI_BIN="$(BIN)" python3 scripts/gate.py run $(SUITES)
+	CLI_BIN="$(BIN)" python3 scripts/gate.py run
 	CLI_BIN="$(BIN)" python3 tests/html_mismatches.py
-	CLI_BIN="$(BIN)" python3 tests/coverage.py
+	CLI_BIN="$(BIN)" python3 scripts/gate.py parity
 
 check: lint
 
@@ -77,8 +79,11 @@ live:
 	./scripts/build-live $(LIVE_FLAGS)
 	@test -x $(LIVE_BIN) || { echo "scripts/build-live did not produce $(LIVE_BIN)" >&2; exit 1; }
 
+lint-live: check-live
+
 check-live:
 	@command -v node >/dev/null || { echo "check-live needs node on PATH, because tests/platform.py compares with it" >&2; exit 1; }
 	$(MAKE) live
 	./scripts/build-live --test $(LIVE_FLAGS)
-	CLI_BIN=$(LIVE_BIN) python3 scripts/gate.py run $(LIVE_SUITES)
+	CLI_BIN=$(LIVE_BIN) python3 scripts/gate.py run --live
+	CLI_BIN=$(LIVE_BIN) python3 scripts/gate.py parity --live

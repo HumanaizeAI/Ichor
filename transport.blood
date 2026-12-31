@@ -42,10 +42,14 @@ priv struct Session {
     user_agent: str
     began: u64
     timeout: u64
+    /// Return an error page such as a 404 instead of failing.
+    any_status: bool = false
+    /// Headers from the client, already checked. They may hold credentials.
+    headers: Vec<(str, str)> = []
 }
 
-/// The only place a request is sent.
-priv fn send(s: Session, url: str, cookie: Option<str>) -> Result<http.ClientResponse, str> needs { http.Client, std.sys.Clock } {
+/// The only place a request is sent. `extra` adds the headers from the client.
+priv fn send(s: Session, url: str, cookie: Option<str>, extra: bool = false) -> Result<http.ClientResponse, str> needs { http.Client, std.sys.Clock } {
     let spent = (std.sys.Clock.now() - s.began) / 1_000_000
     if spent >= s.timeout * 1000 { return .Err("request timed out") }
     let ms = s.timeout * 1000 - spent
@@ -53,6 +57,11 @@ priv fn send(s: Session, url: str, cookie: Option<str>) -> Result<http.ClientRes
     let request = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(MAX_PAGE_BYTES)
     request = try { (move request).with_header("User-Agent", s.user_agent)? } catch {
         _ => return .Err("invalid User-Agent"),
+    }
+    if extra {
+        for pair in s.headers {
+            request = try { (move request).with_header(pair.0, pair.1)? } catch { _ => return .Err("invalid extra header") }
+        }
     }
     if cookie is .Some(value) {
         request = try { (move request).with_header("Cookie", value)? } catch { _ => return .Err("invalid cookie") }
@@ -99,11 +108,12 @@ priv fn load_robots(s: Session, origin: str) -> Result<Vec<RobotsRule>, str> nee
 }
 
 /// Follows redirects one hop at a time so the network policy, cookie rules and robots.txt apply to every hop.
-/// Cookies are the only credentials sent, and only to the exact host that set them.
-priv fn follow(start: str, s: Session, key: std.crypto.SipKey, obey_robots: bool) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
+/// Cookies go only to the exact host that set them. The client's own headers go only to the first origin, and
+/// end for good at the first redirect that leaves it.
+priv fn follow(start: str, s: Session, mut cookies: Cookies, obey_robots: bool) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
     let url = std.url.parse(start) catch { std.Malformed { .. } => return .Err(INVALID_URL) }
-    let cookies = Cookies { key }
     let robots: Map<str, Vec<RobotsRule>> = Map.new<str, Vec<RobotsRule>>()
+    let extra = true
     for _ in 0..MAX_REDIRECTS + 1 {
         if obey_robots {
             if (url.scheme != "http" && url.scheme != "https") || !url.userinfo.is_empty() { return .Err(INVALID_URL) }
@@ -117,13 +127,15 @@ priv fn follow(start: str, s: Session, key: std.crypto.SipKey, obey_robots: bool
                 if !robots_allow(rules, url) { return .Err("blocked by robots.txt") }
             }
         }
-        let response = send(s, url.href(), cookie_header(cookies, url, wall_seconds()))?
-        for header in response.headers.get_all("Set-Cookie") { store_cookie(mut cookies, url, header, wall_seconds()) }
+        touch_host(mut cookies, url.host)
+        let response = send(s, url.href(), cookie_header(cookies, url, wall_seconds()), extra)?
+        for header in response.headers.get_all("Set-Cookie") { let _ = store_cookie(mut cookies, url, header, wall_seconds()) }
         if next_hop(url, response)? is .Some(next) {
+            if next.origin() != url.origin() { extra = false }
             url = next.clone()
             continue
         }
-        if !response.is_ok() { return .Err("HTTP status ${response.status}") }
+        if !response.is_ok() && !s.any_status { return .Err("HTTP status ${response.status}") }
         if !is_decoded(response) { return .Err("unsupported content encoding") }
         let content_type = response.header("Content-Type") ?? ""
         return .Ok(Page { url: url.href(), status: response.status, content_type, body: response.bytes().to_vec(), cookies: dump_cookies(cookies, wall_seconds()) })
@@ -143,12 +155,40 @@ pub fn fetch_url(url: str, allow_private: bool, user_agent: str, timeout: u64) -
 /// Like `fetch_url`. With `obey_robots`, every hop must also be allowed by its origin's robots.txt.
 pub fn fetch_with_policy(url: str, allow_private: bool, user_agent: str, timeout: u64, obey_robots: bool) -> Result<Page, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if timeout == 0 || timeout > 86_400 { return .Err("timeout must be 1 to 86400 seconds") }
-    let key = std.crypto.SipKey.random() catch { _ => return .Err("random source failed") }
+    let cookies = match move cookies_new() {
+        .Ok(fresh) => fresh,
+        .Err(reason) => return .Err(reason),
+    }
+    let session = Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout }
+    fetch_in_session(url, allow_private, session, obey_robots, mut cookies)
+}
+
+/// Like `fetch_with_policy`, but a final response with an error status is a page too. Check `Page.status`.
+priv fn fetch_page(url: str, allow_private: bool, user_agent: str, timeout: u64, obey_robots: bool) -> Result<Page, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let cookies = match move cookies_new() {
+        .Ok(fresh) => fresh,
+        .Err(reason) => return .Err(reason),
+    }
+    let session = Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout, any_status: true }
+    fetch_in_session(url, allow_private, session, obey_robots, mut cookies)
+}
+
+/// Like `fetch_url`, but sends and updates the cookies of a longer session. A failed fetch may still store some.
+/// `headers` go only to the origin of `url`, see `check_headers` for what is refused.
+priv fn fetch_with_cookies(url: str, allow_private: bool, agent: str, timeout: u64, mut cookies: Cookies, headers: Vec<(str, str)> = []) -> Result<Page, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    check_headers(headers)?
+    let session = Session { user_agent: agent.clone(), began: std.sys.Clock.now(), timeout, headers: headers.clone() }
+    fetch_in_session(url, allow_private, session, false, mut cookies)
+}
+
+priv fn fetch_in_session(url: str, allow_private: bool, s: Session, obey_robots: bool, mut cookies: Cookies) -> Result<Page, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if s.timeout == 0 || s.timeout > 86_400 { return .Err("timeout must be 1 to 86400 seconds") }
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
     provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
-        let session = Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout }
-        follow(url, session, key, obey_robots)
+        follow(url, s, mut cookies, obey_robots)
     }
 }
 
@@ -178,7 +218,8 @@ priv fn stub_reply(url: str, status: u16, name: str, value: str) -> http.StubRou
 }
 
 priv fn follow_test(url: str, user_agent: str, obey_robots: bool) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
-    follow(url, Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout: 1 }, std.crypto.SipKey.from_bytes([1; 16]), obey_robots)
+    let cookies = Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) }
+    follow(url, Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout: 1 }, mut cookies, obey_robots)
 }
 
 test "redirects resolve each hop, keep the final URL and stop at the limit" {

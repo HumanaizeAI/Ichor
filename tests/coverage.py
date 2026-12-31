@@ -14,7 +14,9 @@ by hand once a feature is finished.
 --full     list every ID instead of counts for the long areas
 --oracle   also check the recorded reference and results against a real Obscura binary
 --refresh  rewrite the recorded reference and results from that binary
---self-check  only test the comparison and the verified floor, without any binary. Every run does this first
+--self-check  only test the comparison and the verified floors, without any binary. Every run does this first
+--trusted-live  let Ichor run the scripts of the fixture origin, for the V8 build. Its score is separate and
+           it must also keep the IDs in "verified_live". Obscura always gets the plain commands
 """
 import argparse
 import base64
@@ -38,12 +40,20 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "tests/obscura.json"
 ORACLE = ROOT / ".tools/obscura/obscura"
 LIMIT = 5  # Seconds any child process or server probe may take.
-BUDGET = time.monotonic() + 60  # After this every remaining process is stopped at once.
-UNKNOWN = re.compile(r"unknown (\w+ )?(method|domain|command)|unsupported|not (supported|implemented)"
-                     r"|method.*not found|wasn't found", re.I)
+EVENT_LIMIT = 2  # Seconds to wait for a CDP event. On loopback Obscura sends every recorded one far sooner.
+BUDGET = time.monotonic() + 120  # After this every remaining process is stopped at once.
+TRUSTED = ("fetch", "scrape", "mcp", "serve", "webdriver", "worker")  # Commands that take --trusted-origin.
 
 # Verified IDs, kept here too so that editing tests/obscura.json alone cannot drop one.
 FLOOR = {
+    "case:cdp browser version",
+    "case:cdp detach",
+    "case:cdp dom query",
+    "case:cdp history",
+    "case:cdp history static",
+    "case:cdp screenshot",
+    "case:cdp targets",
+    "case:cdp viewport image",
     "case:fetch blocks private network",
     "case:fetch dump assets",
     "case:fetch dump cookies",
@@ -52,14 +62,73 @@ FLOOR = {
     "case:fetch dump markdown",
     "case:fetch dump original",
     "case:fetch dump text",
+    "case:fetch http error",
     "case:fetch output",
     "case:fetch output short",
     "case:fetch quiet",
     "case:fetch robots",
     "case:fetch screenshot",
+    "case:fetch screenshot short",
     "case:fetch timeout",
     "case:fetch user agent",
     "case:fetch wait until",
+    "case:identity list",
+    "case:identity profiles",
+    "case:mcp browser_back",
+    "case:mcp browser_clear_cookies",
+    "case:mcp browser_close",
+    "case:mcp browser_count",
+    "case:mcp browser_detect_forms",
+    "case:mcp browser_extract",
+    "case:mcp browser_forward",
+    "case:mcp browser_get_attribute",
+    "case:mcp browser_get_cookies",
+    "case:mcp browser_interactive_elements",
+    "case:mcp browser_links",
+    "case:mcp browser_markdown",
+    "case:mcp browser_navigate",
+    "case:mcp browser_pdf",
+    "case:mcp browser_reload",
+    "case:mcp browser_screenshot",
+    "case:mcp browser_search",
+    "case:mcp browser_set_cookie",
+    "case:mcp browser_set_storage_state",
+    "case:mcp browser_snapshot",
+    "case:mcp browser_snapshot form",
+    "case:mcp browser_storage_state",
+    "case:mcp browser_tab_close",
+    "case:mcp browser_tab_list",
+    "case:mcp browser_tab_new",
+    "case:mcp browser_tab_switch bad id",
+    "case:mcp browser_wait_for",
+    "case:mcp browser_wait_for_text",
+    "case:mcp cookie sent back",
+    "case:mcp limits",
+    "case:mcp over http",
+    "case:scrape concurrency",
+    "case:scrape json",
+    "case:scrape timeout",
+    "cdp:Browser.getVersion",
+    "cdp:DOM.describeNode",
+    "cdp:DOM.getAttributes",
+    "cdp:DOM.getDocument",
+    "cdp:DOM.getOuterHTML",
+    "cdp:DOM.querySelector",
+    "cdp:DOM.querySelectorAll",
+    "cdp:Emulation.setDeviceMetricsOverride",
+    "cdp:Page.captureScreenshot",
+    "cdp:Page.getFrameTree",
+    "cdp:Page.getNavigationHistory",
+    "cdp:Page.navigate",
+    "cdp:Page.navigateToHistoryEntry",
+    "cdp:Page.reload",
+    "cdp:Target.attachToTarget",
+    "cdp:Target.closeTarget",
+    "cdp:Target.createBrowserContext",
+    "cdp:Target.createTarget",
+    "cdp:Target.detachFromTarget",
+    "cdp:Target.disposeBrowserContext",
+    "cdp:Target.getTargetInfo",
     "cmd:fetch",
     "cmd:scrape",
     "dump:assets",
@@ -81,12 +150,123 @@ FLOOR = {
     "flag:fetch --timeout",
     "flag:fetch -o",
     "flag:fetch -q",
+    "flag:fetch -s",
+    "flag:mcp --http",
+    "flag:mcp --port",
     "flag:root --version",
     "flag:root -V",
     "flag:scrape --concurrency",
     "flag:scrape --quiet",
     "flag:scrape --timeout",
     "flag:scrape -q",
+    "mcp:browser_back",
+    "mcp:browser_clear_cookies",
+    "mcp:browser_close",
+    "mcp:browser_count",
+    "mcp:browser_detect_forms",
+    "mcp:browser_extract",
+    "mcp:browser_forward",
+    "mcp:browser_get_attribute",
+    "mcp:browser_get_cookies",
+    "mcp:browser_interactive_elements",
+    "mcp:browser_links",
+    "mcp:browser_markdown",
+    "mcp:browser_navigate",
+    "mcp:browser_pdf",
+    "mcp:browser_reload",
+    "mcp:browser_screenshot",
+    "mcp:browser_search",
+    "mcp:browser_set_cookie",
+    "mcp:browser_set_storage_state",
+    "mcp:browser_snapshot",
+    "mcp:browser_storage_state",
+    "mcp:browser_tab_close",
+    "mcp:browser_tab_list",
+    "mcp:browser_tab_new",
+    "mcp:browser_tab_switch",
+    "mcp:browser_wait_for",
+    "mcp:browser_wait_for_text",
+    "webdriver:DELETE /session/{id}",
+    "webdriver:GET /session/{id}/element/active",
+    "webdriver:GET /session/{id}/element/{element}/attribute/{name}",
+    "webdriver:GET /session/{id}/element/{element}/css/{name}",
+    "webdriver:GET /session/{id}/element/{element}/displayed",
+    "webdriver:GET /session/{id}/element/{element}/enabled",
+    "webdriver:GET /session/{id}/element/{element}/name",
+    "webdriver:GET /session/{id}/element/{element}/property/{name}",
+    "webdriver:GET /session/{id}/element/{element}/rect",
+    "webdriver:GET /session/{id}/element/{element}/selected",
+    "webdriver:GET /session/{id}/element/{element}/text",
+    "webdriver:GET /session/{id}/screenshot",
+    "webdriver:GET /session/{id}/timeouts",
+    "webdriver:GET /session/{id}/title",
+    "webdriver:GET /status",
+    "webdriver:POST /session",
+    "webdriver:POST /session/{id}/element",
+    "webdriver:POST /session/{id}/element/{element}/element",
+    "webdriver:POST /session/{id}/element/{element}/elements",
+    "webdriver:POST /session/{id}/elements",
+    "webdriver:POST /session/{id}/timeouts",
+    "webdriver:POST /session/{id}/url",
+}
+# The same for verified_live, which only --trusted-live requires.
+LIVE_FLOOR = {
+    "case:cdp mouse click",
+    "case:cdp navigate and evaluate",
+    "case:cdp typing",
+    "case:fetch eval",
+    "case:fetch eval short",
+    "case:fetch http error",
+    "case:fetch runs scripts",
+    "case:fetch selector",
+    "case:fetch wait",
+    "case:mcp browser_click",
+    "case:mcp browser_console_messages",
+    "case:mcp browser_evaluate",
+    "case:mcp browser_fill",
+    "case:mcp browser_fill_form",
+    "case:mcp browser_press_key",
+    "case:mcp browser_scroll",
+    "case:mcp browser_select_option",
+    "case:mcp browser_type",
+    "case:mcp browser_wait_for_function",
+    "case:scrape concurrency",
+    "case:scrape eval",
+    "case:scrape eval short",
+    "case:scrape json",
+    "case:scrape text",
+    "case:scrape timeout",
+    "cdp:Runtime.enable",
+    "flag:fetch --eval",
+    "flag:fetch --wait",
+    "flag:fetch -e",
+    "flag:scrape --eval",
+    "flag:scrape --format",
+    "flag:scrape -e",
+    "mcp:browser_click",
+    "mcp:browser_console_messages",
+    "mcp:browser_evaluate",
+    "mcp:browser_fill",
+    "mcp:browser_fill_form",
+    "mcp:browser_press_key",
+    "mcp:browser_scroll",
+    "mcp:browser_select_option",
+    "mcp:browser_type",
+    "mcp:browser_wait_for_function",
+    "webdriver:GET /session/{id}/element/active",
+    "webdriver:GET /session/{id}/element/{element}/css/{name}",
+    "webdriver:GET /session/{id}/element/{element}/displayed",
+    "webdriver:GET /session/{id}/element/{element}/enabled",
+    "webdriver:GET /session/{id}/element/{element}/property/{name}",
+    "webdriver:GET /session/{id}/element/{element}/rect",
+    "webdriver:GET /session/{id}/element/{element}/selected",
+    "webdriver:GET /session/{id}/element/{element}/shadow",
+    "webdriver:POST /session/{id}/element/{element}/clear",
+    "webdriver:POST /session/{id}/element/{element}/click",
+    "webdriver:POST /session/{id}/element/{element}/value",
+    "webdriver:POST /session/{id}/execute/sync",
+    "webdriver:POST /session/{id}/shadow/{shadow}/element",
+    "webdriver:POST /session/{id}/shadow/{shadow}/elements",
 }
 COOKIE_CASES = ("mcp browser_set_cookie", "mcp browser_set_storage_state")
 
@@ -109,6 +289,8 @@ onclick="document.title='Clicked'">Go</button></form></body></html>""",
                "<button id=go type=button>Go</button></form><div id=host></div><script>"
                "document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<b>in</b>';"
                "</script></body></html>",
+    "/edit": "<!DOCTYPE html><html><head><title>Edit</title></head><body><div id=box class=a>"
+             "<p id=x>one</p><p id=y>two</p></div><input id=n value=v></body></html>",
     "/s.css": "h1 { color: red }",
     "/robots.txt": "User-agent: *\nDisallow: /blocked\n",
     "/blocked": "<p>blocked</p>",
@@ -121,8 +303,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/slow":
             time.sleep(4)
         body = self.headers.get("User-Agent", "") if path == "/ua" else PAGES.get(path)
+        if path == "/echo":  # What the client sent, for headers and cookies.
+            body = f"x={self.headers.get('X-Cov', '')} cookie={self.headers.get('Cookie', '')}"
         self.send_response(404 if body is None else 200)
-        self.send_header("Content-Type", "text/plain" if path in ("/ua", "/robots.txt") else
+        self.send_header("Content-Type", "text/plain" if path in ("/ua", "/echo", "/robots.txt") else
                          "text/css" if path == "/s.css" else "text/html; charset=utf-8")
         if path == "/page":
             self.send_header("Set-Cookie", "sid=1; Path=/; HttpOnly")
@@ -150,10 +334,10 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def spawn(binary, *args, stderr=subprocess.DEVNULL):
+def spawn(binary, *args, stderr=subprocess.DEVNULL, home=None, env=None):
     # An empty home and environment keep profiles, cookies, proxies and credentials out.
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
-        env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": home}
+    with contextlib.nullcontext(home) if home else tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": home, **(env or {})}
         process = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=stderr, cwd=home, env=env, start_new_session=True)
         try:
@@ -163,9 +347,9 @@ def spawn(binary, *args, stderr=subprocess.DEVNULL):
             process.communicate()
 
 
-def run(binary, *args, stdin=""):
+def run(binary, *args, stdin="", home=None, env=None):
     """Return (exit code, stdout, stderr, bytes written to ./out). The exit code is None after a timeout."""
-    with spawn(binary, *args, stderr=subprocess.PIPE) as (process, home):
+    with spawn(binary, *args, stderr=subprocess.PIPE, home=home, env=env) as (process, home):
         try:
             out, err = process.communicate(stdin.encode(), timeout=max(0.01, min(LIMIT, BUDGET - time.monotonic())))
             code = process.returncode
@@ -207,7 +391,8 @@ def commands(text):
     return sorted(set(words or []))
 
 
-def surface(binary):
+def surface(binary, *access):
+    """What help and tools/list offer. Tools that need scripts may be listed only with trusted access."""
     root = run(binary, "--help")[1]
     pages = {"root": root}
     for command in commands(root):
@@ -217,7 +402,7 @@ def surface(binary):
             for child in commands(text):
                 pages[f"{command} {child}"] = run(binary, command, child, "--help")[1]
     dump = re.search(r"^ +--dump .*\n(?:(?! +(?:-\w, )?--\w).*\n)*", pages.get("fetch", ""), re.M)
-    tools, slim = (mcp(binary, [("tools/list", {})], *extra)[0] or {} for extra in ([], ["--slim"]))
+    tools, slim = (mcp(binary, [("tools/list", {})], *access, *extra)[0] or {} for extra in ([], ["--slim"]))
     return {
         "version": run(binary, "--version")[1].strip(),
         "flat_help": len(pages) > 1 and all(text == root for text in pages.values()),
@@ -242,7 +427,8 @@ def surface_ids(seen, shared):
     return ids
 
 
-# Protocol probes. CDP shows that a method is routed, not that it works. WebDriver checks one simple call.
+# Protocol probes. CDP shows that a method is routed, and the cdp cases show whether it works.
+# WebDriver checks one simple call per route.
 
 @contextlib.contextmanager
 def listening(binary, command, *extra):
@@ -275,68 +461,203 @@ def request(port, method, path, body=None):
         link.close()
 
 
-def exactly(stream, count):
-    data = stream.read(count)
-    if len(data) != count:
-        raise ConnectionError("WebSocket closed")
-    return data
+def read_frame(stream):
+    """Return (opcode, payload) of one whole WebSocket message, joining its fragments."""
+    kind, payload = 0, b""
+    while True:
+        head = stream.read(2)
+        if len(head) < 2:
+            raise ConnectionError("WebSocket closed")
+        size = head[1] & 127
+        if size > 125:
+            size = int.from_bytes(stream.read(2 if size == 126 else 8), "big")
+        mask = stream.read(4) if head[1] & 128 else bytes(4)
+        data = stream.read(size)
+        if len(data) < size:
+            raise ConnectionError("WebSocket closed")
+        # Everything sent here has a zero mask, so only a check is needed.
+        if any(mask):
+            data = bytes(byte ^ mask[i % 4] for i, byte in enumerate(data))
+        kind, payload = head[0] & 15 or kind, payload + data
+        if head[0] & 128:
+            return kind, payload
 
 
-def cdp_replies(port, path, methods):
-    """Call each method with no parameters. Return {method: error text, "" on success}."""
-    replies, deadline = {}, time.monotonic() + LIMIT
-    with socket.create_connection(("127.0.0.1", port), 2) as link, link.makefile("rb") as stream:
-        key = base64.b64encode(os.urandom(16)).decode()
-        link.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                     f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
-        if b" 101 " not in stream.readline():
-            return replies
-        while stream.readline().strip():
-            pass
-        for number, method in enumerate(methods, 1):
-            data = json.dumps({"id": number, "method": method, "params": {}}).encode()
-            # A zero mask is valid and leaves the payload as is.
-            link.sendall(struct.pack("!BB4x", 0x81, 0x80 | len(data)) + data)
-            while time.monotonic() < deadline:
-                first, size = exactly(stream, 2)
-                size &= 127
-                if size > 125:
-                    size = int.from_bytes(exactly(stream, 2 if size == 126 else 8), "big")
-                data = exactly(stream, size)
-                if first & 15 == 8:
-                    return replies
-                message = json.loads(data) if first & 15 == 1 else {}
-                if message.get("id") == number:
-                    replies[method] = message["error"].get("message", "error") if "error" in message else ""
-                    break
-    return replies
+def text_frame(message, masked):
+    data = json.dumps(message).encode()
+    size, extra = (len(data), b"") if len(data) < 126 else (126, struct.pack("!H", len(data)))
+    return bytes([0x81, size | (128 if masked else 0)]) + extra + (bytes(4) if masked else b"") + data
 
 
-def probe_cdp(binary, source):
-    """Return (IDs, note). A server that accepts a made-up method proves nothing, so its methods do not count."""
-    ids = set()
-    with listening(binary, "serve") as port:
-        if not port:
-            return ids, "serve did not start"
-        for name in source["cdp_http"]:
-            if request(port, "GET", name)[0] == 200:
-                ids.add("cdp-http:" + name)
+class Cdp:
+    """One WebSocket client. Closing it ends its sessions."""
+
+    def __init__(self, port):
         version = request(port, "GET", "/json/version")[1] or {}
         path = re.sub(r"^ws://[^/]+", "", str(version.get("webSocketDebuggerUrl") or "/devtools/browser"))
-        fake = "Page.noSuchMethodForCoverage"
-        # These end the session, so they go last.
-        last = ["Page.close", "Target.closeTarget", "Target.disposeBrowserContext"]
-        methods = [m for m in source["cdp"] if m not in last]
-        replies = {}
+        self.last, self.events, self.replies = 0, [], {}
+        self.link = socket.create_connection(("127.0.0.1", port), LIMIT)
+        self.stream = self.link.makefile("rb")
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.link.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+                          f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                          "Sec-WebSocket-Version: 13\r\n\r\n".encode())
+        if b" 101 " not in self.stream.readline():
+            raise ConnectionError("WebSocket refused")
+        while self.stream.readline().strip():
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stream.close()
+        self.link.close()
+
+    def send(self, method, params, session=None):
+        self.last += 1
+        self.link.sendall(text_frame({"id": self.last, "method": method, "params": params,
+                                      **({"sessionId": session} if session else {})}, True))
+        return self.last
+
+    def until(self, ready, limit=LIMIT):
+        """Read messages until ready() returns something. Raises TimeoutError after the limit."""
+        deadline = time.monotonic() + limit
+        while (found := ready()) is None:
+            self.link.settimeout(max(0.01, min(deadline, BUDGET) - time.monotonic()))
+            kind, data = read_frame(self.stream)
+            if kind == 8:
+                raise ConnectionError("WebSocket closed")
+            if kind == 1:
+                message = json.loads(data)
+                if "id" in message:
+                    self.replies[message["id"]] = message
+                else:
+                    self.events.append(message)
+        return found
+
+    def call(self, method, params, session=None):
+        number = self.send(method, params, session)
+        return self.until(lambda: self.replies.pop(number, None))
+
+    def event(self, name):
+        def take():
+            for i, event in enumerate(self.events):
+                if event["method"] == name:
+                    return self.events.pop(i)
+        return self.until(take, EVENT_LIMIT)
+
+    def page(self):
+        """Open a page as Puppeteer does and return its session."""
+        target = self.call("Target.createTarget", {"url": "about:blank"})["result"]["targetId"]
+        reply = self.call("Target.attachToTarget", {"targetId": target, "flatten": True})
+        return target, reply["result"]["sessionId"]
+
+
+def is_routed(method, reply):
+    """A complaint about parameters or page state shows the method exists. Only one about the method does not."""
+    message = str(reply.get("error", {}).get("message", ""))
+    return not re.search(rf"^unknown (\w+ )?(method|domain)|'?{re.escape(method)}'? (wasn't found|is not (supported|"
+                         r"implemented))|^JavaScript is not supported", message, re.I)
+
+
+def cdp_routes(port, source):
+    """Return (IDs, note). Each domain gets a fresh page, so one domain's state cannot affect another."""
+    ids = {"cdp-http:" + name for name in source["cdp_http"] if request(port, "GET", name)[0] == 200}
+    last = ("Page.close", "Target.closeTarget", "Target.disposeBrowserContext")  # These end the page.
+    domains = {}
+    for method in sorted(source["cdp"], key=lambda m: m in last):
+        domains.setdefault(method.partition(".")[0], []).append(method)
+    silent = []
+    for domain, methods in domains.items():
         try:
-            replies = cdp_replies(port, path, [fake, *methods, *(m for m in last if m in source["cdp"])])
-        except (OSError, ValueError) as error:
-            return ids, f"WebSocket probe failed: {type(error).__name__}"
-        if not UNKNOWN.search(replies.pop(fake, "")):
-            return ids, "inconclusive: a made-up method was not rejected as unknown"
-        ids |= {"cdp:" + method for method, error in replies.items() if not UNKNOWN.search(error)}
-        silent = len(methods) + len(last) - len(replies)
-        return ids, f"{silent} methods got no reply" if silent else "ok"
+            with Cdp(port) as client:
+                _, session = client.page()
+                for fake in ("Page.noSuchMethodForCoverage", domain + ".noSuchMethodForCoverage"):
+                    # Obscura accepts anything in the domains it ignores, so only Page must refuse.
+                    if fake.startswith("Page.") and is_routed(fake, client.call(fake, {}, session)):
+                        return ids, "inconclusive: a made-up method was not rejected as unknown"
+                for method in methods:
+                    # Browser-wide commands may live only on the browser endpoint.
+                    if any(is_routed(method, client.call(method, {}, where)) for where in (session, None)):
+                        ids.add("cdp:" + method)
+        except (OSError, ValueError, KeyError) as error:
+            silent.append(f"{domain} ({type(error).__name__})")
+    return ids, f"stopped early in {', '.join(silent)}" if silent else "ok"
+
+
+def probe_cdp(binary, source, trust=()):
+    with listening(binary, "serve", "--allow-private-network", *trust) as port:
+        return cdp_routes(port, source) if port else (set(), "serve did not start")
+
+
+def pick(value, path):
+    """Follow a dotted path. * maps over a list. |len, |sorted and |blob reduce what is found."""
+    path, _, reduce = path.partition("|")
+    keys = path.split(".") if path else []
+    for i, key in enumerate(keys):
+        if key == "*":
+            value = [pick(item, ".".join(keys[i + 1:])) for item in value]
+            break
+        value = value[int(key)] if isinstance(value, list) else value[key]
+    if reduce == "blob":
+        return blob(base64.b64decode(value))
+    return len(value) if reduce == "len" else sorted(value, key=json.dumps) if reduce == "sorted" else value
+
+
+def settle(reply):
+    """Chrome reports a refused navigation as a result with errorText. Clients raise for both forms."""
+    failed = reply.get("result", {}).get("errorText")
+    return {"error": {"message": failed}} if failed else reply
+
+
+def converse(port, steps, base):
+    """Run recorded CDP steps on a new page. Returns what each step picked, and stops when the server does."""
+    results, saved = [], {"base": base}
+
+    def fill(value):
+        if isinstance(value, dict):
+            return {key: fill(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [fill(item) for item in value]
+        if not isinstance(value, str):
+            return value
+        whole = re.fullmatch(r"\{(\w+)\}", value)
+        if whole and whole[1] in saved:
+            return saved[whole[1]]
+        return re.sub(r"\{(\w+)\}", lambda m: str(saved.get(m[1], m[0])), value)
+
+    try:
+        with Cdp(port) as client:
+            saved["target"], session = client.page()
+            client.call("Page.enable", {}, session)
+            for step in steps:
+                if "event" in step:
+                    reply = {"result": client.event(step["event"])["params"]}
+                else:
+                    method, where = step["call"], None if step.get("browser") else fill(step.get("session", session))
+                    moves = method in ("Page.navigate", "Page.reload", "Page.navigateToHistoryEntry")
+                    if moves:
+                        client.events = [e for e in client.events if e["method"] != "Page.loadEventFired"]
+                    if step.get("nowait"):
+                        client.send(method, fill(step.get("params", {})), where)
+                        continue
+                    reply = settle(client.call(method, fill(step.get("params", {})), where))
+                    if moves and "error" not in reply:
+                        client.event("Page.loadEventFired")
+                got = {"ok": "error" not in reply}
+                for name, path in step.get("pick", {}).items():
+                    try:
+                        got[name] = pick(reply.get("result"), path)
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        got[name] = "<missing>"
+                for name, path in step.get("save", {}).items():
+                    with contextlib.suppress(KeyError, IndexError, TypeError, ValueError):
+                        saved[name] = pick(reply.get("result"), path)
+                results.append(got)
+    except (OSError, ValueError, KeyError) as error:
+        results.append({"stopped": type(error).__name__})
+    return results
 
 
 ELEMENT, SHADOW = (kind + "-6066-11e4-a52e-4f735466cecf" for kind in ("element", "shadow"))
@@ -357,7 +678,8 @@ DRIVER_ROUTES = {
     f"POST {NODE}/element": ({"using": CSS, "value": "button"}, lambda v: ELEMENT in v),
     f"POST {NODE}/elements": ({"using": CSS, "value": "input, button"}, lambda v: len(v) == 2 and ELEMENT in v[0]),
     f"POST {ROUTE}/shadow/{{shadow}}/element": ({"using": CSS, "value": "b"}, lambda v: ELEMENT in v),
-    f"POST {ROUTE}/shadow/{{shadow}}/elements": ({"using": CSS, "value": "b"}, lambda v: len(v) == 1 and ELEMENT in v[0]),
+    f"POST {ROUTE}/shadow/{{shadow}}/elements": ({"using": CSS, "value": "b"},
+                                                lambda v: len(v) == 1 and ELEMENT in v[0]),
     f"GET {NODE}/name": (None, lambda v: v.lower() == "input"),
     f"GET {NODE}/text": (None, lambda v: v == "Go"),
     f"GET {NODE}/attribute/{{name}}": (None, lambda v: v == "n"),
@@ -430,8 +752,8 @@ def webdriver_routes(port, base):
     return working, "ok"
 
 
-def probe_webdriver(binary, base):
-    with listening(binary, "webdriver", "--allow-private-network") as port:
+def probe_webdriver(binary, base, trust=()):
+    with listening(binary, "webdriver", "--allow-private-network", *trust) as port:
         if not port:
             return set(), "webdriver did not start"
         working, note = webdriver_routes(port, base)
@@ -518,10 +840,62 @@ def digest(tool, reply):
     return {"error": bool(reply.get("isError")), "content": content}
 
 
+class CdpStub(BaseHTTPRequestHandler):
+    """Like Ichor, it refuses page commands without a page session."""
+    protocol_version = "HTTP/1.1"
+    works = {"Page.reload": {"code": -32602, "message": "ignoreCache is not supported"}, "DOM.enable": None}
+
+    def do_GET(self):
+        if "Upgrade" not in self.headers:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        self.send_response(101)
+        self.end_headers()
+        self.close_connection = True
+        with contextlib.suppress(OSError):
+            while True:
+                kind, data = read_frame(self.rfile)
+                if kind != 1:
+                    continue
+                call = json.loads(data)
+                method, reply = call["method"], {"id": call["id"]}
+                refusal = self.works.get(method) if call.get("sessionId") == "s1" and method in self.works else {
+                    "code": -32601, "message": f"'{method}' is not supported"}
+                if method == "Target.createTarget":
+                    reply["result"] = {"targetId": "t1"}
+                elif method == "Target.attachToTarget":
+                    reply["result"] = {"sessionId": "s1"}
+                elif refusal and self.server.mode != "accepts all":
+                    reply["error"] = refusal
+                else:
+                    reply["result"] = {}
+                self.wfile.write(text_frame(reply, False))
+
+    def log_message(self, *args):
+        pass
+
+
+def check_cdp_probe():
+    """Run the real probe against stubs. Page commands count only through a page session."""
+    problems, source = [], {"cdp_http": ["/json"], "cdp": ["DOM.enable", "DOM.focus", "Page.reload"]}
+    for mode, want in (("page session", ({"cdp:DOM.enable", "cdp:Page.reload"}, "ok")),
+                       ("accepts all", (set(), "inconclusive"))):
+        with Server(("127.0.0.1", 0), CdpStub) as stub:
+            stub.mode = mode
+            threading.Thread(target=stub.serve_forever, args=(0.01,), daemon=True).start()
+            found, note = cdp_routes(stub.server_port, source)
+            stub.shutdown()
+        if found != want[0] or not note.startswith(want[1]):
+            problems.append(f"CDP probe, {mode} stub: counted {sorted(found ^ want[0])} wrongly, note: {note}")
+    return problems
+
+
 def self_check(reference):
     """Return problems in the comparison itself. Runs every time and needs no binary."""
     problems = [f"verified lost {item}" for item in sorted(FLOOR - set(reference["verified"]))]
-    problems += check_webdriver_probe(reference)
+    problems += [f"verified_live lost {item}" for item in sorted(LIVE_FLOOR - set(reference["verified_live"]))]
+    problems += check_webdriver_probe(reference) + check_cdp_probe() + check_trust()
     for name in COOKIE_CASES:
         case = reference["cases"].get(name, {})
         steps, expect = case.get("mcp") or [[None]], case.get("expect") or [None]
@@ -543,24 +917,166 @@ def self_check(reference):
     return problems
 
 
-def observe(binary, case, base):
+def mcp_http(binary, calls, *flags):
+    """The same calls as mcp(), sent as the MCP specification asks of an HTTP client."""
+    opening = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "coverage", "version": "1"}}
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    messages = [{"id": 0, "method": "initialize", "params": opening}, {"method": "notifications/initialized"},
+                *({"id": i, "method": m, "params": p} for i, (m, p) in enumerate(calls, 1))]
+    replies = {}
+    with listening(binary, "mcp", "--http", *flags) as port:
+        for message in messages if port else ():
+            link = http.client.HTTPConnection("127.0.0.1", port, timeout=LIMIT)
+            try:
+                link.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", **message}), headers)
+                answer = link.getresponse()
+                text = answer.read().decode("utf-8", "replace")
+                if session := answer.getheader("Mcp-Session-Id"):
+                    headers["Mcp-Session-Id"] = session
+                if "event-stream" in (answer.getheader("Content-Type") or ""):
+                    text = "".join(re.findall(r"^data: ?(.*)", text, re.M))
+                if "id" in message:
+                    replies[message["id"]] = json.loads(text).get("result")
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):
+                pass  # The missing reply is the result.
+            finally:
+                link.close()
+    return [replies.get(i) for i in range(1, len(calls) + 1)]
+
+
+def worker(binary, commands, trust=()):
+    """Send JSON lines to the worker, which Obscura ships as its own program."""
+    own = binary.with_name("obscura-worker") if binary.name == "obscura" else None
+    lines = "".join(json.dumps(command) + "\n" for command in commands)
+    args = [own] if own else [binary, *trusted(["worker", "--allow-private-network"], trust)]
+    out = run(*args, stdin=lines, env={"OBSCURA_ALLOW_PRIVATE_NETWORK": "1"} if own else {})[1]
+    replies = []
+    for line in out.splitlines():
+        with contextlib.suppress(ValueError):
+            reply = json.loads(line)
+            # Error texts differ by design.
+            replies.append(reply if reply.get("ok") else {"ok": False})
+    return replies
+
+
+def trusted(args, trust):
+    """Add the trusted origin, only to a command that takes it and already asks for private access."""
+    return [*args, *trust] if args[0] in TRUSTED and "--allow-private-network" in args else args
+
+
+def access(trust):
+    return ("--allow-private-network", *trust) if trust else ()
+
+
+def check_trust():
+    """Trusted runs must cover tool discovery, and must not touch the runs that prove access is refused."""
+    trust, problems = ("--trusted-origin", "http://127.0.0.1:1"), []
+    for args, added in ((["fetch", "--allow-private-network", "u"], True), (["fetch", "u"], False),
+                        (["identity", "list", "--allow-private-network"], False)):
+        if (trusted(args, trust) != args) != added:
+            problems.append(f"trusted origin: wrong for {args}")
+    with tempfile.TemporaryDirectory() as folder:
+        fake = pathlib.Path(folder) / "fake"
+        fake.write_text("#!/bin/sh\ncase \"$*\" in mcp*--allow-private-network*--trusted-origin*) cat >/dev/null; echo "
+                        "'{\"id\":1,\"result\":{\"tools\":[{\"name\":\"live\",\"inputSchema\":{}}]}}';; "
+                        "worker*--allow-private-network*--trusted-origin*) cat >/dev/null; "
+                        "echo '{\"ok\":true}';; esac\n")
+        fake.chmod(0o755)
+        if [list(surface(fake, *access(given))["mcp"]) for given in (trust, ())] != [["live"], []]:
+            problems.append("trusted origin: tools/list must use it exactly when it is given")
+        if [worker(fake, [{"cmd": "title"}], given) for given in (trust, ())] != [[{"ok": True}], []]:
+            problems.append("trusted origin: the worker must use it exactly when it is given")
+    return problems
+
+
+def observe(binary, case, base, trust=()):
     fill = lambda value: json.loads(json.dumps(value).replace("{base}", base))
     results = []
-    for args in case.get("runs", []):
-        code, out, err, saved = run(binary, *fill(args), stdin=fill(case.get("stdin", "")))
-        # Message texts and exit codes differ by design, so only success and silence are compared.
-        results.append({"ok": code == 0, "stdout": out if code == 0 else ""})
-        if code == 0:
-            results[-1]["silent"] = not err
-        if saved is not None:
-            results[-1]["file"] = blob(saved)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:  # One case keeps its files between runs.
+        for args in case.get("runs", []):
+            code, out, err, saved = run(binary, *trusted(fill(args), trust), home=home,
+                                        stdin=fill(case.get("stdin", "")))
+            for place in (os.path.realpath(home), home):
+                out = out.replace(place, "{home}")
+            out = re.sub(r"(\{home\}/\.config/)(ichor|obscura)/", r"\1{app}/", out)  # Each keeps its own folder.
+            # Message texts and exit codes differ by design, so only success and silence are compared.
+            results.append({"ok": code == 0, "stdout": out if code == 0 else ""})
+            if code == 0:
+                results[-1]["silent"] = not err
+            if saved is not None:
+                results[-1]["file"] = blob(saved)
+                (pathlib.Path(home) / "out").unlink()
+    if "worker" in case:
+        results += worker(binary, fill(case["worker"]), trust)
     calls = [("tools/call", {"name": name, "arguments": fill(args)}) for name, args in case.get("mcp", [])]
-    replies = mcp(binary, calls, "--allow-private-network") if calls else []
-    return tidy(results + [digest(call["name"], reply) for (_, call), reply in zip(calls, replies)], base)
+    talk = mcp_http if case.get("http") else mcp
+    replies = talk(binary, calls, "--allow-private-network", *trust) if calls else []
+    results += [digest(call["name"], reply) for (_, call), reply in zip(calls, replies)]
+    if "cdp" in case:
+        with listening(binary, "serve", "--allow-private-network", *trust) as port:
+            results += converse(port, case["cdp"], base) if port else [{"stopped": "serve did not start"}]
+    return tidy(results, base)
 
 
-def observe_all(binary, cases, base):
-    return {name: observe(binary, case, base) for name, case in cases.items()}
+def observe_all(binary, cases, base, trust=()):
+    return {name: observe(binary, case, base, trust) for name, case in cases.items()}
+
+
+# Ichor prints one help text for all commands, so a listed flag may still be refused by a command.
+SAMPLES = {"--dump": "html", "--output": "out", "-o": "out", "--screenshot": "out", "-s": "out", "--selector": "body",
+           "--wait": "0",
+           "--user-agent": "a/1", "--wait-until": "load", "--eval": "1", "-e": "1", "--format": "json",
+           "--file": "list", "--identity": "nobody", "--platform": "linux", "--proxy": "{base}",
+           "--host": "127.0.0.1", "--storage-dir": "store", "--font-dir": ".", "--ready-file": "ready",
+           "--timezone": "UTC", "--geolocation": "1,2", "--profile": "0", "--fingerprint-seed": "1"}
+NUMERIC = {"--timeout", "--concurrency", "--workers", "--max-connections",
+           "--worker-max-connections", "--worker-max-rss", "--worker-max-age", "--worker-drain-timeout"}
+
+
+def accepts(binary, command, flag, base, trust):
+    """Whether the command takes the flag. Usage errors exit 2 before any work, and a server just keeps running."""
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    server = command in ("serve", "webdriver") or flag == "--http"
+    args = [*command.split(), flag]
+    if flag in ("--port", "-p"):
+        args.append(str(port))
+    elif flag in SAMPLES or flag in NUMERIC:
+        args.append(SAMPLES.get(flag, "1").replace("{base}", base))
+    if command in TRUSTED and flag != "--allow-private-network":
+        args += ["--allow-private-network", *trust]
+    if command in ("fetch", "scrape") and flag != "--file":
+        args.append(base + "/two")
+    elif command.startswith("identity ") and command != "identity list":
+        args.append("name")
+    if command == "mcp" and flag in ("--port", "-p"):
+        args, server = [*args, "--http"], True
+    elif server and flag not in ("--port", "-p"):
+        args += ["--port", str(port)]
+    with spawn(binary, *args) as (process, _):
+        process.stdin.close()
+        process.stdin = None  # So that the final communicate() does not touch it.
+        deadline = time.monotonic() + 1
+        while process.poll() is None and time.monotonic() < deadline:
+            if server:
+                with contextlib.suppress(OSError):
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    return True
+            time.sleep(0.01)
+        return process.poll() != 2
+
+
+def check_flags(binary, seen, known, shared, base, trust):
+    """Drop flags a command refuses. Returns {shared flag: commands that refuse it}, whose IDs stay counted."""
+    refused = {}
+    for command in sorted(set(seen["flags"]) & set(known["flags"]) - {"root", "identity"}):
+        for flag in sorted(set(seen["flags"][command]) & set(known["flags"][command]) - {"--help", "-h"}):
+            if not accepts(binary, command, flag, base, trust):
+                if flag in shared:
+                    refused.setdefault(flag, []).append(command)
+                else:
+                    seen["flags"][command].remove(flag)
+    return refused
 
 
 # Report.
@@ -601,6 +1117,7 @@ def main():
     parser.add_argument("--oracle", nargs="?", const=ORACLE, type=pathlib.Path, metavar="PATH")
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--self-check", action="store_true")
+    parser.add_argument("--trusted-live", action="store_true")
     options = parser.parse_args()
     reference = json.loads(REFERENCE.read_text("utf-8"))
     broken = self_check(reference)
@@ -618,6 +1135,8 @@ def main():
     server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
+
+    trust = ("--trusted-origin", base) if options.trusted_live else ()
 
     drift = []
     if oracle:
@@ -650,22 +1169,24 @@ def main():
 
     if not flags(run(binary, "--help")[1]):
         parser.error(f"--help printed no options: {binary}")
-    seen = surface(binary)
+    seen = surface(binary, *access(trust))
+    refused = check_flags(binary, seen, known, shared, base, trust) if seen["flat_help"] else {}
     have = surface_ids(seen, shared)
-    cdp, cdp_note = probe_cdp(binary, source)
-    webdriver, webdriver_note = probe_webdriver(binary, base)
+    cdp, cdp_note = probe_cdp(binary, source, trust)
+    webdriver, webdriver_note = probe_webdriver(binary, base, trust)
     have |= cdp | webdriver
-    results = observe_all(binary, cases, base)
+    results = observe_all(binary, cases, base, trust)
     same = {name for name, case in cases.items() if results[name] == case["expect"]}
     covered = {item for name in same for item in cases[name]["covers"]}
+    covered |= webdriver  # Its probe already checks each value.
     have_all = have | {"case:" + name for name in same}
 
-    verified = set(reference["verified"])
+    verified = set(reference["verified"]) | (set(reference["verified_live"]) if trust else set())
     regressions = sorted(verified - have_all)
     missing = grouped(want - have)
     areas = sorted({item.partition(":")[0] for item in want})
     count = lambda ids, area: sum(item.startswith(area + ":") for item in ids)
-    testable = {item for item in want & have if item.partition(":")[0] in ("flag", "dump", "mcp")}
+    testable = {item for item in want & have if item.partition(":")[0] in ("flag", "dump", "mcp", "cdp")}
     # Flat help repeats every flag under every command, so only flags Obscura has nowhere are extra.
     everywhere = {item.rpartition(" ")[2] for item in want if item.startswith("flag:")}
     extra = sorted({"flag:" + item.rpartition(" ")[2] for item in have if item.startswith("flag:")
@@ -673,17 +1194,21 @@ def main():
                    | {item for item in have - want if item.startswith(("cmd:", "mcp:"))})
     report = {
         "ok": not regressions and not drift,
+        "mode": "trusted-live" if trust else "static",
         "binary": str(binary), "version": seen["version"], "reference": known["version"],
         "regressions": regressions,
         "advertised": {area: f"{count(want & have, area)}/{count(want, area)}" for area in areas},
+        "matched": {area: f"{count(want & have & covered, area)}/{count(want, area)}" for area in
+                    ("cdp", "dump", "flag", "mcp")},
         "behavioral": f"{len(same)}/{len(cases)}",
         "missing": missing,
         "different": sorted(set(cases) - same),
-        "advertised_without_matching_case": sorted(testable - covered),
+        "advertised_without_matching_case": grouped(testable - covered),
+        "shared_flags_refused_by": refused,
         "promotable": sorted(({"case:" + name for name in same} | (want & have & covered)) - verified),
         "extra": extra,
         "probes": {"cdp": cdp_note, "webdriver": webdriver_note,
-                   "help": "flat: flags are not tied to a command" if seen["flat_help"] else "per command"},
+                   "help": "flat: each flag was tried on each command" if seen["flat_help"] else "per command"},
         "not_measured": source["not_measured"],
     }
     if time.monotonic() > BUDGET:

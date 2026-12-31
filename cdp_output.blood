@@ -1,0 +1,184 @@
+namespace ichor
+
+// Windows, PDF files, streams and screencasts, and the list of commands for /json/protocol.
+
+priv const CDP_MAX_STREAMS: u64 = 8
+
+priv struct CdpStream {
+    id: str
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+/// The window of a tab. Its id is its place in the client's list, plus 1.
+priv struct CdpWindow {
+    tab: str
+    left: i64 = 0
+    top: i64 = 0
+    width: u64
+    height: u64
+}
+
+/// A running screencast. A frame waits until the client has acknowledged the last one.
+@derive(Copy)
+priv struct CdpCast {
+    every: u64
+    changes: u64 = 0
+    sent: u64 = 0
+    waiting: bool = false
+    due: bool = false
+}
+
+priv fn cdp_window(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, method: str, params: std.json.Value) -> Result<str, CdpError> {
+    match method {
+        // No page can use a permission, so granting or resetting one changes nothing.
+        "Browser.grantPermissions" => if cdp_strings(params, "permissions") is .None { cdp_invalid("permissions must be an array of strings") } else { .Ok("{}") },
+        "Browser.resetPermissions" => .Ok("{}"),
+        "Browser.getWindowForTarget" => {
+            let named = cdp_text(params, "targetId")
+            let (tab, _) = cdp_page_id(if named.is_empty() { c.sessions[at].target.clone() } else { named })
+            if cdp_look(store, tab) is .None { return cdp_fail("No web contents for the given target id") }
+            let i = c.windows.find_index(|w| w.tab == tab) ?? c.windows.len()
+            if i == c.windows.len() { c.windows.push(CdpWindow { tab: tab.clone(), width: BROWSER_WIDTH, height: BROWSER_HEIGHT }) }
+            if c.sessions.find_index(|s| s.target == tab) is .Some(k) {
+                c.windows[i].width = c.sessions[k].width
+                c.windows[i].height = c.sessions[k].height
+            }
+            .Ok("{\"windowId\":${i + 1},\"bounds\":${cdp_bounds(c.windows[i])}}")
+        },
+        "Browser.getWindowBounds" | "Browser.setWindowBounds" => {
+            let id = if params.get_view("windowId") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+            if id == 0 || id > c.windows.len() || cdp_look(store, c.windows[id - 1].tab) is .None { return cdp_fail("Browser window not found") }
+            if method == "Browser.getWindowBounds" { return .Ok("{\"bounds\":${cdp_bounds(c.windows[id - 1])}}") }
+            let .Some(given) = params.get_view("bounds") else { return cdp_invalid("bounds must be an object") }
+            let next = c.windows[id - 1].clone()
+            if !(cdp_text(given, "windowState") is "" | "normal") { return cdp_invalid("only the normal windowState is supported") }
+            for key in ["left", "top", "width", "height"] {
+                let .Some(value) = given.get_view(key) else { continue }
+                let .Some(n) = value.as_i64() else { return cdp_invalid("$key must be an integer") }
+                match key {
+                    "left" => { next.left = n },
+                    "top" => { next.top = n },
+                    _ => {
+                        if n <= 0 { return cdp_invalid("$key must be positive") }
+                        if key == "width" { next.width = n.to_u64() } else { next.height = n.to_u64() }
+                    },
+                }
+            }
+            if !browser_size_ok(next.width, next.height) { return cdp_invalid("window must be at most $RENDER_MAX_SIDE pixels per side and $BROWSER_MAX_PIXELS pixels") }
+            for i in 0..c.sessions.len() {
+                if c.sessions[i].target == next.tab {
+                    c.sessions[i].width = next.width
+                    c.sessions[i].height = next.height
+                }
+            }
+            c.windows[id - 1] = next
+            .Ok("{}")
+        },
+        _ => .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
+    }
+}
+
+priv fn cdp_bounds(w: CdpWindow) -> str { "{\"left\":${w.left},\"top\":${w.top},\"width\":${w.width},\"height\":${w.height},\"windowState\":\"normal\"}" }
+
+priv fn cdp_print(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, params: std.json.Value) -> Result<str, CdpError> needs { std.sys.Clock } {
+    let mode = cdp_text(params, "transferMode")
+    if !(mode is "" | "ReturnAsBase64" | "ReturnAsStream") { return cdp_invalid("transferMode must be ReturnAsBase64 or ReturnAsStream") }
+    if mode == "ReturnAsStream" && c.streams.len() >= CDP_MAX_STREAMS { return cdp_fail("too many open streams, close some") }
+    let source: Option<str> = browser_read(store, tab, |mut doc| doc.html.clone())
+    let .Some(text) = source else { return cdp_fail(BROWSER_NO_PAGE) }
+    match cdp_pdf(text, c.sessions[at].width, c.sessions[at].height, params) {
+        .Err(reason) => cdp_invalid(reason),
+        .Ok(data) => {
+            if mode != "ReturnAsStream" { return .Ok("{\"data\":\"${std.enc.base64_str(data, .Standard)}\"}") }
+            c.serial += 1
+            let id = "${c.serial}"
+            c.streams.push(CdpStream { id: id.clone(), data: data.clone() })
+            .Ok("{\"data\":\"\",\"stream\":\"$id\"}")
+        },
+    }
+}
+
+priv fn cdp_io(mut c: CdpClient, method: str, params: std.json.Value) -> Result<str, CdpError> {
+    let id = cdp_text(params, "handle")
+    if !(method is "IO.read" | "IO.close") { return .Err(CdpError { code: -32601, message: "'$method' is not supported" }) }
+    let .Some(i) = c.streams.find_index(|s| s.id == id) else { return cdp_invalid("Invalid stream handle") }
+    if method == "IO.close" {
+        c.streams.retain(|s| s.id != id)
+        return .Ok("{}")
+    }
+    let total = c.streams[i].data.len()
+    let from: Option<u64> = if params.get_view("offset") is .Some(n) { n.as_u64() } else { .Some(c.streams[i].at) }
+    let size: Option<u64> = if params.get_view("size") is .Some(n) { n.as_u64() } else { .Some(1024 * 1024) }
+    let (.Some(start), .Some(most)) = (from, size) else { return cdp_invalid("offset and size must be non-negative integers") }
+    let first = std.num.min(start, total)
+    let last = first + std.num.min(most, total - first)
+    c.streams[i].at = last
+    .Ok("{\"base64Encoded\":true,\"data\":\"${std.enc.base64_str(c.streams[i].data[first..last], .Standard)}\",\"eof\":${last == total}}")
+}
+
+priv fn cdp_screencast(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, method: str, params: std.json.Value) -> Result<str, CdpError> needs { std.sys.Clock } {
+    match method {
+        "Page.startScreencast" => {
+            if !(cdp_text(params, "format") is "" | "png") { return cdp_invalid("only the png format is supported") }
+            for (key, side) in [("maxWidth", c.sessions[at].width), ("maxHeight", c.sessions[at].height)] {
+                if params.get_view(key) is .Some(n) { if (n.as_u64() ?? 0) < side { return cdp_invalid("$key must be at least the viewport, frames are not scaled") } }
+            }
+            let every = if params.get_view("everyNthFrame") is .Some(n) { n.as_u64() ?? 0 } else { 1 }
+            if every == 0 { return cdp_invalid("everyNthFrame must be a positive integer") }
+            c.sessions[at].cast = .Some(CdpCast { every })
+            cdp_cast(store, mut c, at, tab)
+        },
+        "Page.stopScreencast" => { c.sessions[at].cast = .None },
+        _ => {
+            let .Some(cast) = c.sessions[at].cast else { return .Ok("{}") }
+            let given = if params.get_view("sessionId") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+            if given != cast.sent { return .Ok("{}") }
+            cast.waiting = false
+            c.sessions[at].cast = .Some(cast)
+            if cast.due { cdp_cast(store, mut c, at, tab) }
+        },
+    }
+    .Ok("{}")
+}
+
+/// Tells the screencasts of a page that it changed.
+priv fn cdp_frames(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, tab: str) needs { std.sys.Clock } {
+    for i in 0..c.sessions.len() {
+        if c.sessions[i].target != tab { continue }
+        let .Some(cast) = c.sessions[i].cast else { continue }
+        cast.changes += 1
+        if cast.changes % cast.every == 0 { cast.due = true }
+        c.sessions[i].cast = .Some(cast)
+        if cast.due && !cast.waiting { cdp_cast(store, mut c, i, tab) }
+    }
+}
+
+/// Sends one frame. A page that cannot be drawn sends none.
+priv fn cdp_cast(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str) needs { std.sys.Clock } {
+    let .Some(cast) = c.sessions[at].cast else { return }
+    let (width, height) = (c.sessions[at].width, c.sessions[at].height)
+    cast.due = false
+    if browser_shot(store, tab, width, height) is .Ok(data) {
+        cast.sent += 1
+        cast.waiting = true
+        let time = std.sys.Clock.wall().ns / 1_000_000_000
+        let session = c.sessions[at].id.clone()
+        c.after.push(cdp_event(session, "Page.screencastFrame", "{\"data\":\"$data\",\"sessionId\":${cast.sent},\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":$width,\"deviceHeight\":$height,\"scrollOffsetX\":0,\"scrollOffsetY\":0,\"timestamp\":$time}}"))
+    }
+    c.sessions[at].cast = .Some(cast)
+}
+
+/// Every command that this server answers, by domain. Some work only on pages with scripts.
+priv const CDP_COMMANDS: str = "Accessibility disable enable getFullAXTree|Audits enable|Browser getVersion getWindowBounds getWindowForTarget grantPermissions resetPermissions setDownloadBehavior setWindowBounds|CSS disable enable|DOM describeNode disable discardSearchResults enable focus getAttributes getBoxModel getContentQuads getDocument getFrameOwner getNodeForLocation getOuterHTML getSearchResults performSearch querySelector querySelectorAll removeAttribute removeNode requestChildNodes requestNode resolveNode scrollIntoViewIfNeeded setAttributeValue|DOMSnapshot captureSnapshot disable enable|Debugger disable|Emulation clearDeviceMetricsOverride setDefaultBackgroundColorOverride setDeviceMetricsOverride setEmulatedMedia setFocusEmulationEnabled setLocaleOverride setTouchEmulationEnabled setUserAgentOverride|Fetch continueRequest disable enable failRequest fulfillRequest getResponseBody takeResponseBodyAsStream|HeapProfiler collectGarbage disable enable|IO close read|Input dispatchKeyEvent dispatchMouseEvent insertText setIgnoreInputEvents|Inspector enable|LP getMarkdown|Log disable enable|Network clearBrowserCache clearBrowserCookies deleteCookies disable enable getAllCookies getCookies getResponseBody setBlockedURLs setBypassServiceWorker setCacheDisabled setCookie setCookies setExtraHTTPHeaders setRequestInterception setUserAgentOverride|Overlay disable enable|Page addScriptToEvaluateOnNewDocument bringToFront captureScreenshot close createIsolatedWorld disable enable getFrameTree getLayoutMetrics getNavigationHistory handleJavaScriptDialog navigate navigateToHistoryEntry printToPDF reload removeScriptToEvaluateOnNewDocument resetNavigationHistory screencastFrameAck setBypassCSP setDownloadBehavior setInterceptFileChooserDialog setLifecycleEventsEnabled startScreencast stopLoading stopScreencast|Performance disable enable|Profiler disable enable|Runtime callFunctionOn disable discardConsoleEntries enable evaluate getExceptionDetails getProperties releaseObject releaseObjectGroup runIfWaitingForDebugger|Security enable|ServiceWorker disable enable|Storage clearCookies deleteCookies getCookies setCookies|Target activateTarget attachToBrowserTarget attachToTarget closeTarget createBrowserContext createTarget detachFromTarget disposeBrowserContext getBrowserContexts getTargetInfo getTargets setAutoAttach setDiscoverTargets"
+
+priv fn cdp_protocol() -> str {
+    let domains: Vec<str> = []
+    for line in CDP_COMMANDS.split("|") {
+        let words = std.text.split_whitespace(line)
+        let rows: Vec<str> = []
+        for i in 1..words.len() { rows.push("{\"name\":\"${words[i]}\"}") }
+        domains.push("{\"domain\":\"${words[0]}\",\"commands\":[${std.text.join(rows, ",")}]}")
+    }
+    "{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[${std.text.join(domains, ",")}]}"
+}

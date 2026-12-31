@@ -1,6 +1,12 @@
 namespace ichor
 
-// W3C WebDriver over HTTP for static pages. Each session owns one page, and its window handle is the tab id.
+// W3C WebDriver over HTTP. Each session owns one page, and its window handle is the tab id. Pages from the
+// trusted origin answer from their live document. Any other page is static, so it can be read but not used.
+
+/// A session that no client uses for this long is closed, because it holds a page and perhaps a script engine.
+priv const DRIVER_IDLE_NS: u64 = 600_000_000_000
+/// The longest pause between looks at a page that a command waits for.
+priv const DRIVER_POLL_MS: u64 = 50
 
 priv struct DriverSession {
     id: str
@@ -8,21 +14,31 @@ priv struct DriverSession {
     load_ms: u64 = 300_000
     script_ms: Option<u64> = .Some(30_000)
     wait_ms: u64 = 0
+    /// When a client last used the session, in std.sys.Clock.now() time.
+    used: u64 = 0
+}
+
+priv fn driver_idle(session: DriverSession, now: u64) -> bool { now > session.used && now - session.used > DRIVER_IDLE_NS }
+
+test "a session is idle only after ten minutes without a command" {
+    let session = DriverSession { id: "a", tab: "b", used: 5 }
+    assert !driver_idle(session, 0) && !driver_idle(session, 5 + DRIVER_IDLE_NS) && driver_idle(session, 6 + DRIVER_IDLE_NS)
 }
 
 priv fn driver_ok(value: str) -> ServeReply { ServeReply { status: 200, body: "{\"value\":$value}" } }
 
 priv fn driver_error(error: str, message: str) -> ServeReply {
     let status: u16 = match error {
-        "invalid argument" | "invalid selector" => 400,
-        "invalid session id" | "no such window" | "no such element" | "stale element reference" | "unknown command" => 404,
+        "invalid argument" | "invalid selector" | "element not interactable" | "element click intercepted" | "invalid element state" => 400,
+        "invalid session id" | "no such window" | "no such element" | "stale element reference" | "no such shadow root" |
+            "detached shadow root" | "unknown command" => 404,
         "unknown method" => 405,
         _ => 500,
     }
     ServeReply { status, body: "{\"value\":{\"error\":\"$error\",\"message\":${cdp_json(message)},\"stacktrace\":\"\"}}" }
 }
 
-/// W3C commands that need scripts, layout, input or cookies.
+/// W3C commands that exist but that this server does not offer, or not on every page.
 priv fn driver_unsupported(name: str) -> bool {
     name is "execute" | "cookie" | "actions" | "print" | "alert" | "frame" | "window" | "element" | "elements" | "shadow"
 }
@@ -37,11 +53,13 @@ priv fn driver_verbs(parts: [str]) -> str {
             "back" | "forward" | "refresh" | "element" | "elements" => "POST",
             _ => "",
         },
-        4 => if parts[2] == "window" && parts[3] == "handles" { "GET" } else { "" },
-        5 => if parts[2] != "element" { "" } else {
-            match parts[4] { "text" | "name" => "GET", "element" | "elements" => "POST", _ => "" }
+        4 => match "${parts[2]}/${parts[3]}" { "window/handles" | "element/active" => "GET", "execute/sync" => "POST", _ => "" },
+        5 => match (parts[2].clone(), parts[4].clone()) {
+            ("element", "text" | "name" | "rect" | "enabled" | "selected" | "displayed" | "shadow") => "GET",
+            ("element", "element" | "elements" | "click" | "clear" | "value") | ("shadow", "element" | "elements") => "POST",
+            _ => "",
         },
-        6 => if parts[2] == "element" && parts[4] == "attribute" { "GET" } else { "" },
+        6 => if parts[2] == "element" && parts[4] is "attribute" | "property" | "css" { "GET" } else { "" },
         _ => "",
     }
 }
@@ -70,15 +88,24 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
         if method != "POST" { return driver_error("unknown method", "use POST") }
         return driver_new(store, params)
     }
-    let found = store.with(|mut s: BrowserState| -> Option<DriverSession> { s.drivers.find(|d| d.id == parts[1]) })
+    let now = std.sys.Clock.now()
+    let found = store.with(|mut s: BrowserState| -> Option<DriverSession> {
+        let .Some(i) = s.drivers.find_index(|d| d.id == parts[1]) else { return .None }
+        s.drivers[i].used = now
+        .Some(s.drivers[i].clone())
+    })
     let .Some(session) = found else { return driver_error("invalid session id", "no such session") }
     let verbs = driver_verbs(parts)
     if verbs.is_empty() {
-        if parts.len() > 2 && driver_unsupported(parts[2]) { return driver_error("unsupported operation", "static pages do not support this command") }
+        if parts.len() > 2 && driver_unsupported(parts[2]) { return driver_error("unsupported operation", "this command is not supported") }
         return driver_error("unknown command", "no such command")
     }
     if !std.text.split_whitespace(verbs).contains(method) { return driver_error("unknown method", "use $verbs") }
     if parts.len() == 2 { return driver_end(store, session, "null") }
+    // A page may have changed since the last command, for example through its timers.
+    if parts[2] is "title" | "source" | "screenshot" && driver_is_live(store, session) {
+        if driver_step(store, config, session, "{\"op\":\"tick\"}", DRIVER_STEP_MS) is .Err(reply) { return reply.clone() }
+    }
     match parts[2] {
         "timeouts" => if method == "GET" { driver_timeouts(session) } else { driver_set_timeouts(store, session, params) },
         "url" => {
@@ -113,7 +140,11 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
             if cdp_text(params, "handle") != session.tab { return driver_error("no such window", "no such window") }
             driver_ok("null")
         },
-        _ => driver_read(store, session, |doc| driver_element(doc, parts, params)),
+        _ => if driver_is_live(store, session) {
+            match driver_live(store, config, session, parts, params) { .Ok(reply) | .Err(reply) => reply.clone() }
+        } else {
+            driver_read(store, session, |doc| driver_element(doc, parts, params))
+        },
     }
 }
 
@@ -160,7 +191,10 @@ priv fn driver_new(store: view std.sync.Mutex<BrowserState>, params: std.json.Va
         }
     }
     let .Some(picked) = chosen else { return driver_error("session not created", "no matching capabilities, browserName is \"ichor\"") }
-    let session = DriverSession { id: browser_id(), tab: "" }
+    let now = std.sys.Clock.now()
+    let idle = store.with(|mut s: BrowserState| -> Vec<DriverSession> { s.drivers.filter(|d| driver_idle(d, now)) })
+    for old in idle { let _ = driver_end(store, old, "null") }
+    let session = DriverSession { id: browser_id(), tab: "", used: now }
     for source in [always, picked] {
         if source.get_view("timeouts") is .Some(value) {
             if driver_parse_timeouts(session, value) is .Ok(next) { session = next.clone() }
@@ -201,7 +235,7 @@ priv fn driver_timeouts_json(s: DriverSession) -> str {
 
 priv fn driver_timeouts(s: DriverSession) -> ServeReply { driver_ok(driver_timeouts_json(s)) }
 
-/// The implicit wait is stored but never waited on, because a static page cannot change.
+/// Only live pages are waited for, because a static page cannot change.
 priv fn driver_parse_timeouts(s: DriverSession, value: std.json.Value) -> Result<DriverSession, str> {
     if !value.is_object() { return .Err("timeouts must be an object") }
     let next = s.clone()
@@ -232,6 +266,7 @@ priv fn driver_set_timeouts(store: view std.sync.Mutex<BrowserState>, session: D
 }
 
 priv const DRIVER_ELEMENT: str = "element-6066-11e4-a52e-4f735466cecf"
+priv const DRIVER_STATIC: str = "this command needs a page from the --trusted-origin"
 
 priv fn driver_find(doc: BrowserDoc, scope: u64, using: str, value: str) -> Result<Vec<u64>, ServeReply> {
     let selector = match using {
@@ -262,8 +297,19 @@ priv fn driver_text(doc: BrowserDoc, id: u64) -> str {
     out.trim()
 }
 
-/// Finds elements, or reads one. An element id starts with its document's, so old ids are reported stale.
+/// Finds elements, or reads one, on a page without scripts. An element id starts with its document's, so old ids are reported stale.
 priv fn driver_element(doc: BrowserDoc, parts: [str], params: std.json.Value) -> ServeReply {
+    if parts[2] is "execute" | "shadow" || (parts.len() > 4 && parts[4] is "click" | "clear" | "value" | "shadow") {
+        return driver_error("unsupported operation", DRIVER_STATIC)
+    }
+    if parts.len() == 4 {
+        let found = doc.tree.find_first(0, "body")
+        if browser_query(doc.tree, 0, "[autofocus]") is .Ok(wanted) {
+            for id in wanted { if driver_enabled(doc.tree, id) { found = .Some(id); break } }
+        }
+        let .Some(id) = found else { return driver_error("no such element", "the page has no body") }
+        return driver_ok("{\"$DRIVER_ELEMENT\":\"${doc.loader}.$id\"}")
+    }
     let scope: u64 = 0
     if parts.len() > 3 {
         let pair = parts[3].split_once(".") catch { NotFound => return driver_error("no such element", "no such element") }
@@ -273,8 +319,11 @@ priv fn driver_element(doc: BrowserDoc, parts: [str], params: std.json.Value) ->
     }
     let action: view str = if parts.len() == 3 { parts[2] } else { parts[4] }
     match action {
-        "text" => driver_ok(cdp_json(driver_text(doc, scope))),
         "name" => driver_ok(cdp_json(doc.tree.nodes()[scope].tag)),
+        "text" | "displayed" | "css" | "rect" => driver_drawn(doc.html, .None, scope, action.to_owned(), if parts.len() > 5 { parts[5] } else { "" }),
+        "enabled" => driver_ok("${driver_enabled(doc.tree, scope)}"),
+        "selected" => driver_ok("${driver_selected(doc.tree, scope)}"),
+        "property" => driver_property(doc, scope, parts[5]),
         "attribute" => {
             let name = std.text.ascii_lower_str(parts[5])
             let .Some(value) = doc.tree.attr(scope, name) else { return driver_ok("null") }
@@ -294,7 +343,990 @@ priv fn driver_element(doc: BrowserDoc, parts: [str], params: std.json.Value) ->
     }
 }
 
+/// The nearest element around `id` with this tag, or 0.
+priv fn driver_around(tree: html.Tree, id: u64, tag: str) -> u64 {
+    // The parser puts every node after its parent.
+    let found: u64 = 0
+    for at in 1..id {
+        if tree.nodes()[at].tag != tag { continue }
+        let holds = false
+        tree.walk(at) { inner => if inner == id { holds = true } }
+        if holds { found = at }
+    }
+    found
+}
+
+priv fn driver_enabled(tree: html.Tree, id: u64) -> bool {
+    let tag: view str = tree.nodes()[id].tag
+    if !(tag is "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset") { return true }
+    if tree.has_attr(id, "disabled") { return false }
+    if tag is "option" | "optgroup" {
+        let group = driver_around(tree, id, "optgroup")
+        let list = driver_around(tree, id, "select")
+        return !(group != 0 && tree.has_attr(group, "disabled")) && (list == 0 || driver_enabled(tree, list))
+    }
+    let set = driver_around(tree, id, "fieldset")
+    while set != 0 {
+        // Controls in the first legend of a disabled fieldset stay enabled.
+        if tree.has_attr(set, "disabled") {
+            let legend: u64 = 0
+            for child in tree.children(set) { if legend == 0 && tree.nodes()[child].tag == "legend" { legend = child } }
+            let spared = false
+            if legend != 0 { tree.walk(legend) { inner => if inner == id { spared = true } } }
+            if !spared { return false }
+        }
+        set = driver_around(tree, set, "fieldset")
+    }
+    true
+}
+
+priv fn driver_selected(tree: html.Tree, id: u64) -> bool {
+    let tag: view str = tree.nodes()[id].tag
+    if tag == "input" {
+        return std.text.ascii_lower_str((tree.attr(id, "type") ?? "").to_owned()) is "checkbox" | "radio" && tree.has_attr(id, "checked")
+    }
+    if tag != "option" { return false }
+    let list = driver_around(tree, id, "select")
+    if list == 0 || tree.has_attr(list, "multiple") { return tree.has_attr(id, "selected") }
+    // A list with one choice shows the last option marked as selected, or else the first one that is enabled.
+    let (marked, first): (u64, u64) = (0, 0)
+    tree.walk(list) { at => if tree.nodes()[at].tag == "option" {
+        if tree.has_attr(at, "selected") { marked = at }
+        if first == 0 && !tree.has_attr(at, "disabled") { first = at }
+    } }
+    id == (if marked != 0 { marked } else { first })
+}
+
+/// The DOM properties that a page without scripts can still answer.
+priv fn driver_property(doc: BrowserDoc, id: u64, name: str) -> ServeReply {
+    let tree: view html.Tree = doc.tree
+    let tag: str = tree.nodes()[id].tag.clone()
+    let control = tag is "button" | "input" | "select" | "textarea" | "option"
+    match name {
+        "tagName" | "nodeName" => driver_ok(cdp_json(std.text.ascii_upper_str(tag))),
+        "localName" => driver_ok(cdp_json(tag)),
+        "id" | "title" | "lang" | "dir" => driver_ok(cdp_json((tree.attr(id, name) ?? "").to_owned())),
+        "className" => driver_ok(cdp_json((tree.attr(id, "class") ?? "").to_owned())),
+        "hidden" => driver_ok("${tree.has_attr(id, "hidden")}"),
+        "outerHTML" => driver_ok(cdp_json(browser_outer(doc, id))),
+        "textContent" => driver_ok(cdp_json(driver_content(tree, id))),
+        "checked" if tag == "input" => driver_ok("${tree.has_attr(id, "checked")}"),
+        "selected" if tag == "option" => driver_ok("${driver_selected(tree, id)}"),
+        "disabled" | "required" if control => driver_ok("${tree.has_attr(id, name)}"),
+        "readOnly" if tag is "input" | "textarea" => driver_ok("${tree.has_attr(id, "readonly")}"),
+        "multiple" if tag is "input" | "select" => driver_ok("${tree.has_attr(id, "multiple")}"),
+        "name" if control => driver_ok(cdp_json((tree.attr(id, "name") ?? "").to_owned())),
+        "placeholder" if tag is "input" | "textarea" => driver_ok(cdp_json((tree.attr(id, "placeholder") ?? "").to_owned())),
+        "type" if tag is "input" | "button" => {
+            let given = std.text.ascii_lower_str((tree.attr(id, "type") ?? "").to_owned())
+            driver_ok(cdp_json(if !given.is_empty() { given } else if tag == "input" { "text" } else { "submit" }))
+        },
+        "alt" if tag == "img" => driver_ok(cdp_json((tree.attr(id, "alt") ?? "").to_owned())),
+        "href" | "src" if (name == "href" && tag is "a" | "area" | "link") || (name == "src" && tag is "img" | "script" | "iframe") => {
+            let .Some(raw) = tree.attr(id, name) else { return driver_ok("\"\"") }
+            let url = std.url.resolve(doc.url, raw.to_owned()) catch { std.Malformed { .. } => return driver_ok(cdp_json(raw.to_owned())) }
+            driver_ok(cdp_json(url.href()))
+        },
+        "value" if control => driver_ok(cdp_json(driver_value(tree, id))),
+        _ => driver_error("unsupported operation", DRIVER_STATIC),
+    }
+}
+
+/// The text of every node below `id`, as it is in the document.
+priv fn driver_content(tree: html.Tree, id: u64) -> str {
+    let out = ""
+    tree.walk(id) { at => out.push(tree.nodes()[at].text) }
+    out
+}
+
+priv fn driver_value(tree: html.Tree, id: u64) -> str {
+    let tag: str = tree.nodes()[id].tag.clone()
+    if tag == "textarea" { return driver_content(tree, id) }
+    if tag == "select" {
+        let chosen = ""
+        let any = false
+        tree.walk(id) { at => if !any && tree.nodes()[at].tag == "option" && driver_selected(tree, at) { chosen = driver_value(tree, at); any = true } }
+        return chosen
+    }
+    if tree.attr(id, "value") is .Some(value) { return value.to_owned() }
+    if tag == "option" { return std.text.join(std.text.split_whitespace(driver_content(tree, id)), " ") }
+    let kind = std.text.ascii_lower_str((tree.attr(id, "type") ?? "").to_owned())
+    if tag == "input" && kind is "checkbox" | "radio" { "on" } else { "" }
+}
+
 priv fn driver_boolean(name: str) -> bool {
     name is "async" | "autofocus" | "checked" | "controls" | "default" | "defer" | "disabled" | "hidden" |
         "loop" | "multiple" | "muted" | "novalidate" | "open" | "readonly" | "required" | "reversed" | "selected"
+}
+
+// What an element looks like. Text, styles and boxes come from the layout that screenshots paint.
+
+/// Answers `text`, `displayed`, `css` or `rect` for one element of `source`. `mark` is an attribute that names the element, or `id` does.
+priv fn driver_drawn(source: str, mark: Option<str>, id: u64, action: str, name: str) -> ServeReply {
+    let drawn = page_layout(source, BROWSER_WIDTH, BROWSER_HEIGHT)
+    let .Ok(page) = drawn else {
+        return driver_error("unknown error", match drawn { .Err(reason) => reason.clone(), .Ok(_) => "" })
+    }
+    let l: view Layout = page.l
+    let at = id
+    if mark is .Some(wanted) {
+        for i in 1..l.d.tree.nodes().len() { if l.d.tree.has_attr(i, wanted) { at = i } }
+    }
+    if at == 0 || at >= l.styles.len() { return driver_error("unknown error", "the element was lost during layout") }
+    match action {
+        "text" => {
+            let out = ""
+            driver_write(mut out, l, at)
+            driver_ok(cdp_json(out.trim()))
+        },
+        "displayed" => driver_ok("${driver_displayed(l, at)}"),
+        _ => {
+            let boxes = match layout_boxes(source, BROWSER_WIDTH, BROWSER_HEIGHT) { .Ok(list) => list.clone(), .Err(reason) => return driver_error("unknown error", reason) }
+            if action == "css" { return driver_ok(cdp_json(driver_css(l, boxes, at, std.text.ascii_lower_str(name)))) }
+            let b = driver_box(boxes, at) ?? LayoutBox { node: at, x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+            driver_ok("{\"x\":${driver_number(b.x)},\"y\":${driver_number(b.y)},\"width\":${driver_number(b.width)},\"height\":${driver_number(b.height)}}")
+        },
+    }
+}
+
+priv fn driver_box(boxes: [LayoutBox], id: u64) -> Option<LayoutBox> {
+    for b in boxes { if b.node == id { return .Some(b) } }
+    .None
+}
+
+/// Whether CSS shows the element. Its size and what covers it do not matter. An option counts as its list does.
+priv fn driver_displayed(l: Layout, id: u64) -> bool {
+    let at = id
+    while l.d.tree.nodes()[at].tag is "option" | "optgroup" && l.d.parent[at] != 0 { at = l.d.parent[at] }
+    !(l.styles[at].level is .None) && !l.styles[at].hidden
+}
+
+/// The text a reader sees: hidden parts are left out and each block starts a line.
+priv fn driver_write(mut out: str, l: Layout, id: u64) {
+    let s = l.styles[id]
+    let node: view html.Node = l.d.tree.nodes()[id]
+    if s.level is .None { return }
+    if !l.d.is_element(id) {
+        if s.hidden || !(node.kind is .Text) { return }
+        let text = shown(node.text, s)
+        if s.pre { out.push(text); return }
+        let words = std.text.join(std.text.split_whitespace(text), " ")
+        if words.is_empty() || std.text.is_ascii_space(text.byte(0)) { driver_space(mut out) }
+        out.push(words)
+        if !words.is_empty() && std.text.is_ascii_space(text.byte(text.len() - 1)) { out.push(" ") }
+        return
+    }
+    if node.tag == "br" {
+        while out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+        out.push("\n")
+        return
+    }
+    let cell = s.inside is .Cell
+    let block = !cell && (s.level is .Block || node.tag == "option")
+    if block { browser_newline(mut out) }
+    if cell { driver_space(mut out) }
+    for child in l.d.tree.children(id) { driver_write(mut out, l, child) }
+    if block { browser_newline(mut out) }
+}
+
+priv fn driver_space(mut out: str) {
+    if !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+}
+
+/// A JSON and CSS number with at most three decimals.
+priv fn driver_number(v: f64) -> str {
+    if !(std.f64.abs(v) < 1_000_000_000_000.0) { return "0" }
+    let milli = std.f64.floor(std.f64.abs(v) * 1000.0 + 0.5).to_u64()
+    let sign = if v < 0.0 && milli > 0 { "-" } else { "" }
+    if milli % 1000 == 0 { return "$sign${milli / 1000}" }
+    let rest = "${1000 + milli % 1000}"
+    while rest.ends_with("0") { rest = rest[0..rest.len() - 1].clone() }
+    "$sign${milli / 1000}.${rest[1..rest.len()]}"
+}
+
+priv fn driver_px(v: f64) -> str { "${driver_number(v)}px" }
+
+priv fn driver_len(v: Len, none: str) -> str {
+    if v.auto { return none.clone() }
+    if v.pct == 0.0 { return driver_px(v.px) }
+    if v.px == 0.0 { return "${driver_number(v.pct * 100.0)}%" }
+    "calc(${driver_number(v.pct * 100.0)}% ${if v.px < 0.0 { "-" } else { "+" }} ${driver_px(std.f64.abs(v.px))})"
+}
+
+priv fn driver_color(c: svg.Rgba8) -> str {
+    if c.a == 255 { return "rgb(${c.r}, ${c.g}, ${c.b})" }
+    "rgba(${c.r}, ${c.g}, ${c.b}, ${driver_number(c.a.to_f64() / 255.0)})"
+}
+
+test "numbers, lengths and colors are written as CSS" {
+    assert driver_number(0.0) == "0" && driver_number(-0.0001) == "0" && driver_number(13.333) == "13.333" && driver_number(-2.05) == "-2.05" && driver_number(100.0) == "100"
+    assert driver_number(0.0 / 0.0) == "0"
+    assert driver_len(LEN_AUTO, "none") == "none" && driver_len(Len { pct: 0.5 }, "auto") == "50%" && driver_len(Len { pct: 1.0, px: -8.0 }, "auto") == "calc(100% - 8px)"
+    assert driver_color(svg.rgba(255, 0, 1, 255)) == "rgb(255, 0, 1)" && driver_color(svg.rgba_transparent()) == "rgba(0, 0, 0, 0)"
+}
+
+/// The value the cascade picks for one property of one element, as written, or `.None` when nothing sets it.
+priv fn driver_declared(l: Layout, id: u64, names: Vec<str>) -> Option<str> {
+    let tree: view html.Tree = l.d.tree
+    let sheet = Sheet { rules: [], blocks: [], vars: Map.new<str, str>(), texts: [""], view: l.view }
+    for at in 0..tree.nodes().len() {
+        if tree.nodes()[at].tag != "style" { continue }
+        if tree.attr(at, "media") is .Some(media) && !css_media(css_lower(media.to_owned()), l.view) { continue }
+        sheet.add(css_uncomment(tree.nodes()[at].text.replace("<!--", "").replace("-->", "")), 0)
+    }
+    let found: Option<str> = .None
+    let best = (0u64, 0u64)
+    for i in 0..sheet.rules.len() {
+        let rule: view Rule = sheet.rules[i]
+        if !l.d.matches(id, rule.parts.view_of(), rule.parts.len() - 1, mut sheet.steps) { continue }
+        for decl in sheet.blocks[rule.block] {
+            if !names.contains(decl.name) { continue }
+            let rank = (if decl.important { 2u64 } else { 0 }, std.num.min(rule.weight, 1_000_000_000) * CSS_MAX_SELECTORS + i)
+            if found is .None || rank.0 > best.0 || (rank.0 == best.0 && rank.1 >= best.1) { found = .Some(decl.value.clone()); best = rank }
+        }
+    }
+    if tree.attr(id, "style") is .Some(inline) {
+        for decl in css_decls(css_uncomment(inline.to_owned())) {
+            let level: u64 = if decl.important { 3 } else { 1 }
+            if names.contains(decl.name) && level >= best.0 { found = .Some(decl.value.clone()); best = (level, 0) }
+        }
+    }
+    found
+}
+
+/// Properties that the renderer does not draw: whether children inherit them, and their initial value.
+priv fn driver_initial(name: str) -> (bool, str) {
+    match name {
+        "cursor" => (true, "auto"),
+        "pointer-events" => (true, "auto"),
+        "font-family" => (true, "sans-serif"),
+        "font-weight" => (true, "400"),
+        "white-space" | "word-break" | "overflow-wrap" => (true, "normal"),
+        "text-align" => (true, "start"),
+        "text-transform" => (true, "none"),
+        "direction" => (true, "ltr"),
+        "text-indent" | "word-spacing" => (true, "0px"),
+        "visibility" => (true, "visible"),
+        "list-style-type" => (true, "disc"),
+        "list-style-position" => (true, "outside"),
+        "z-index" | "table-layout" | "user-select" | "touch-action" | "will-change" | "flex-basis" | "align-self" | "scroll-behavior" => (false, "auto"),
+        "overflow-x" | "overflow-y" => (false, "visible"),
+        "text-overflow" => (false, "clip"),
+        "vertical-align" => (false, "baseline"),
+        "object-fit" => (false, "fill"),
+        "transform" | "filter" | "box-shadow" | "background-image" | "resize" | "content" | "grid-template-columns" | "grid-template-rows" => (false, "none"),
+        "text-shadow" => (true, "none"),
+        "justify-content" | "align-items" | "align-content" | "row-gap" | "column-gap" => (false, "normal"),
+        "flex-direction" => (false, "row"),
+        "flex-wrap" => (false, "nowrap"),
+        "order" => (false, "0"),
+        _ => (name.starts_with("--"), ""),
+    }
+}
+
+/// The keyword or text of a property that needs no arithmetic.
+priv fn driver_keyword(l: Layout, id: u64, name: str) -> str {
+    let (inherits, initial) = driver_initial(name)
+    let names: Vec<str> = match name { "overflow-x" | "overflow-y" => [name.clone(), "overflow"], "list-style-type" => [name.clone(), "list-style"], "row-gap" | "column-gap" => [name.clone(), "gap"], _ => [name.clone()] }
+    let at = id
+    while at != 0 {
+        if driver_declared(l, at, names) is .Some(value) {
+            if value == "initial" || (value == "unset" && !inherits) { return initial.clone() }
+            if !(value is "inherit" | "unset") { return value }
+        } else if !inherits { return initial.clone() }
+        at = l.d.parent[at]
+    }
+    initial.clone()
+}
+
+/// A computed CSS value, or "" for a property that this renderer does not know.
+priv fn driver_css(l: Layout, boxes: [LayoutBox], id: u64, name: str) -> str {
+    let s = l.styles[id]
+    let up = l.d.parent[id]
+    let own = driver_box(boxes, id)
+    // Percentages refer to the content box around the element.
+    let block = up
+    while block != 0 && !(l.styles[block].level is .Block) { block = l.d.parent[block] }
+    let (left, room): (f64, f64) = if driver_box(boxes, block) is .Some(b) {
+        let around = l.styles[block]
+        (b.x + around.border[3] + around.pad(3, b.width), b.width - around.edges_x(b.width))
+    } else { (0.0, l.view.width) }
+    if name is "margin" | "padding" {
+        let sides = ["top", "right", "bottom", "left"].map(|side| driver_css(l, boxes, id, "$name-$side"))
+        if sides[1] != sides[3] { return std.text.join(sides, " ") }
+        if sides[0] != sides[2] { return "${sides[0]} ${sides[1]} ${sides[2]}" }
+        return if sides[0] == sides[1] { sides[0].clone() } else { "${sides[0]} ${sides[1]}" }
+    }
+    let words = css_split(name, "-")
+    let side: Option<u64> = if words.len() > 1 { css_side(words[1]) } else if words.len() == 1 { css_side(name) } else { .None }
+    if side is .Some(i) {
+        if words.len() == 1 { return if s.position is .Static { "auto" } else { driver_len(s.inset[i], "auto") } }
+        match (words[0].clone(), if words.len() > 2 { words[2].clone() } else { "" }) {
+            ("padding", "") => return driver_px(s.pad(i, room)),
+            ("margin", "") => {
+                if !s.margin[i].auto { return driver_px(s.margin[i].of(room)) }
+                // Automatic side margins take up the free space.
+                let .Some(b) = own else { return "0px" }
+                return match i { 1 => driver_px(left + room - b.x - b.width), 3 => driver_px(b.x - left), _ => "0px" }
+            },
+            ("border", "width") => return driver_px(s.border[i]),
+            ("border", "color") => return driver_color(s.edge[i]),
+            ("border", "style") => {
+                let given = driver_declared(l, id, [name.clone(), "border-style", "border-${words[1]}", "border"]) ?? ""
+                for word in css_words(given) { if word is "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" | "hidden" { return word.clone() } }
+                return if s.border[i] > 0.0 { "solid" } else { "none" }
+            },
+            _ => {},
+        }
+    }
+    match name {
+        "display" => driver_display(l, id),
+        "color" => driver_color(s.color),
+        "background-color" => {
+            // The layout moves the page background from these two elements to the canvas.
+            let moved: Option<str> = if l.d.tree.nodes()[id].tag is "html" | "body" { driver_declared(l, id, ["background-color", "background"]) } else { .None }
+            driver_color(if moved is .Some(value) { css_background(value, s.color) ?? s.background } else { s.background })
+        },
+        "opacity" => {
+            // Styles hold the product of all opacities around an element.
+            let around = l.styles[up].alpha
+            driver_number(if around > 0.0 { s.alpha / around } else { 1.0 })
+        },
+        "visibility" => if !s.hidden { "visible" } else if driver_keyword(l, id, name) == "collapse" { "collapse" } else { "hidden" },
+        "font-size" => driver_px(s.size),
+        "font-style" => if s.italic { "italic" } else { "normal" },
+        "font-weight" => {
+            let given = driver_keyword(l, id, name)
+            if s.bold == ((css_number(given) ?? 400.0) >= 600.0) && css_number(given) is .Some(_) { given } else if s.bold { "700" } else { "400" }
+        },
+        "line-height" => if s.line == 0.0 { "normal" } else if s.line < 0.0 { driver_px(-s.line) } else { driver_px(s.line * s.size) },
+        "letter-spacing" => if s.spacing == 0.0 { "normal" } else { driver_px(s.spacing) },
+        "text-align" => {
+            let given = driver_keyword(l, id, name)
+            if given == "start" && s.align is .Center { "center" } else { given }
+        },
+        "text-decoration" | "text-decoration-line" => {
+            let line = if s.underline && !l.styles[up].underline { "underline" } else { "" }
+            let strike = if s.strike && !l.styles[up].strike { "line-through" } else { "" }
+            if line.is_empty() && strike.is_empty() { "none" } else { "$line $strike".trim() }
+        },
+        "position" => match s.position { .Static => "static", .Relative => if driver_keyword(l, id, name) == "sticky" { "sticky" } else { "relative" }, .Absolute => "absolute", .Fixed => "fixed" },
+        "float" | "clear" => match (if name == "float" { s.float } else { s.clear }) { .None => "none", .Left => "left", .Right => "right", .Both => "both" },
+        "box-sizing" => if s.border_box { "border-box" } else { "content-box" },
+        "width" | "height" => {
+            let wide = name == "width"
+            let .Some(b) = own else { return driver_len(if wide { s.width } else { s.height }, "auto") }
+            // Neither applies to inline text.
+            if s.level is .Inline { return "auto" }
+            let edges = if s.border_box { 0.0 } else if wide { s.edges_x(room) } else { s.edges_y(room) }
+            driver_px(std.f64.max((if wide { b.width } else { b.height }) - edges, 0.0))
+        },
+        "min-width" => driver_len(s.min_width, "auto"),
+        "min-height" => driver_len(s.min_height, "auto"),
+        "max-width" => driver_len(s.max_width, "none"),
+        "max-height" => driver_len(s.max_height, "none"),
+        "flex-grow" => driver_number(s.grow),
+        "flex-shrink" => driver_number(s.shrink),
+        "row-gap" | "column-gap" => {
+            let gap = if name == "row-gap" { s.row_gap } else { s.column_gap }
+            if gap.px == 0.0 && gap.pct == 0.0 { driver_keyword(l, id, name) } else { driver_len(gap, "normal") }
+        },
+        "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => driver_len(s.radius, "0px"),
+        "border" => "${driver_css(l, boxes, id, "border-top-width")} ${driver_css(l, boxes, id, "border-top-style")} ${driver_color(s.edge[0])}",
+        "border-width" => driver_px(s.border[0]),
+        "border-style" => driver_css(l, boxes, id, "border-top-style"),
+        "border-color" => driver_color(s.edge[0]),
+        "overflow" => driver_keyword(l, id, "overflow-x"),
+        _ => driver_keyword(l, id, name),
+    }
+}
+
+priv fn driver_display(l: Layout, id: u64) -> str {
+    let s = l.styles[id]
+    let given = driver_declared(l, id, ["display"]) ?? ""
+    if s.level is .None { return "none" }
+    if given is "contents" | "flow-root" | "table-caption" | "table-header-group" | "table-footer-group" { return given }
+    let tag: view str = l.d.tree.nodes()[id].tag
+    let level = s.level
+    // The layout treats an inline element around a block as a block, which does not change its computed value.
+    if level is .Block && s.float is .None && !(s.position is .Absolute | .Fixed) && !(l.styles[l.d.parent[id]].inside is .Flex | .Grid) {
+        let usual = style_inherit(l.styles[l.d.parent[id]])
+        style_default(mut usual, l.d, id)
+        if given == "inline" || (given.is_empty() && usual.level is .Inline) { level = .Inline }
+    }
+    match (level, s.inside) {
+        (.Inline, _) => "inline",
+        (.Atom, .Flex) => "inline-flex",
+        (.Atom, .Grid) => "inline-grid",
+        (.Atom, .Table) => "inline-table",
+        (.Atom, _) => if given.is_empty() && !(tag is "button" | "input" | "select" | "textarea" | "meter" | "progress") { "inline" } else { "inline-block" },
+        (_, .Flex) => "flex",
+        (_, .Grid) => "grid",
+        (_, .Table) => "table",
+        (_, .Group) => if tag == "thead" { "table-header-group" } else if tag == "tfoot" { "table-footer-group" } else { "table-row-group" },
+        (_, .Row) => "table-row",
+        (_, .Cell) => "table-cell",
+        _ => if s.item { "list-item" } else { "block" },
+    }
+}
+
+/// Text, visibility or one CSS value of the element `#x` in `source`.
+priv fn driver_drawn_test(source: str, action: str, name: str) -> str { driver_drawn(source, .Some("x"), 0, action, name).body }
+
+test "text leaves out what is hidden and follows blocks" {
+    let page = "<body><div x>  One <b>two</b><p>three</p><p style='display:none'>four</p><i style='visibility:hidden'>five</i><span style='text-transform:uppercase'>six</span><br>seven</div></body>"
+    assert driver_drawn_test(page, "text", "") == "{\"value\":\"One two\\nthree\\nSIX\\nseven\"}"
+    assert driver_drawn_test("<body><p x hidden>a</p></body>", "text", "") == "{\"value\":\"\"}"
+}
+
+test "an element is displayed when its styles show it" {
+    for (page, want) in [
+        ("<p x>a</p>", true), ("<p x></p>", true), ("<p x hidden>a</p>", false), ("<div style='display:none'><p x>a</p></div>", false), ("<div style='visibility:hidden'><p x>a</p></div>", false),
+        ("<div style='visibility:hidden'><p x style='visibility:visible'>a</p></div>", true), ("<input x type=hidden>", false), ("<select><option x>a</select>", true), ("<select hidden><option x>a</select>", false),
+    ] {
+        assert driver_drawn_test("<body>$page</body>", "displayed", "") == "{\"value\":$want}"
+    }
+}
+
+test "computed styles follow the cascade" {
+    let head = "<style>p{color:red;cursor:pointer;font-weight:600}#a{color:blue}p.b{color:lime!important}</style><body style='background:#010203'>"
+    for (page, name, want) in [
+        ("<p x>", "color", "rgb(255, 0, 0)"), ("<p x id=a>", "color", "rgb(0, 0, 255)"), ("<p x id=a class=b style='color:red'>", "color", "rgb(0, 255, 0)"),
+        ("<p><b x>", "cursor", "pointer"), ("<p x>", "font-weight", "600"), ("<b x>", "font-weight", "700"), ("<b x>", "cursor", "auto"),
+        ("<b x>", "display", "inline"), ("<b x><div>a</div></b>", "display", "inline"), ("<li x>", "display", "list-item"), ("<p x style='display:flex'>", "display", "flex"), ("<p x hidden>", "display", "none"),
+        ("<p x style='margin:1px 2px'>", "margin", "1px 2px"), ("<p x style='border:2px dashed red'>", "border-left-style", "dashed"), ("<p x style='z-index:3'>", "z-index", "3"),
+        ("<div style='opacity:.5'><p x style='opacity:.5'>", "opacity", "0.5"), ("<p x style='overflow:hidden'>", "overflow-y", "hidden"), ("<p x>", "no-such-property", ""),
+    ] {
+        assert driver_drawn_test("$head$page</body>", "css", name) == "{\"value\":\"$want\"}"
+    }
+    assert driver_drawn_test("<body x style='background:#010203'></body>", "css", "background-color") == "{\"value\":\"rgb(1, 2, 3)\"}"
+}
+
+// Live pages. Commands run as scripts in the page, which also keeps the elements that a client knows.
+
+/// Scripts and downloads of one command other than execute/sync share this time.
+priv const DRIVER_STEP_MS: u64 = 10_000
+
+/// Takes the document's loader id, an operation and its arguments. The answer is `{v: value}` or `{e: error, m: message}`.
+priv const DRIVER_JS: str = r#"((key, op, ...args) => {
+  const slot = Symbol.for('ichor.driver.' + key);
+  if (!globalThis[slot]) Object.defineProperty(globalThis, slot, { value: { nodes: [], ids: new Map() } });
+  const { nodes, ids } = globalThis[slot];
+  const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf', SHADOW = 'shadow-6066-11e4-a52e-4f735466cecf';
+  class Refusal { constructor(error, message) { this.error = error; this.message = message; } }
+  const refuse = (error, message) => { throw new Refusal(error, message); };
+  const answer = e => e instanceof Refusal ? { e: e.error, m: e.message } : { e: op === 'run' ? 'javascript error' : 'unknown error', m: `${e}` };
+  const isRoot = n => n instanceof DocumentFragment && !!n.host;
+  const attached = n => {
+    for (;;) {
+      const root = n.getRootNode();
+      if (root === document) return true;
+      if (!root.host) return false;
+      n = root.host;
+    }
+  };
+  const refer = n => {
+    if (!ids.has(n)) ids.set(n, nodes.push(n));
+    return { [isRoot(n) ? SHADOW : ELEMENT]: `${key}.${ids.get(n)}` };
+  };
+  const take = (id, shadow = false) => {
+    const [loader, at] = `${id}`.split('.'), what = shadow ? 'shadow root' : 'element';
+    const gone = shadow ? 'detached shadow root' : 'stale element reference';
+    if (at === undefined) refuse('no such ' + what, 'no such ' + what);
+    if (loader !== key) refuse(gone, 'the page has changed');
+    const n = nodes[at - 1];
+    if (!n || isRoot(n) !== shadow) refuse('no such ' + what, 'no such ' + what);
+    if (!attached(n)) refuse(gone, `the ${what} is no longer in the page`);
+    return n;
+  };
+  const pack = (v, seen = []) => {
+    if (v === undefined || v === null) return null;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v === 'string' || typeof v === 'boolean') return v;
+    if (typeof v !== 'object' && typeof v !== 'function') refuse('javascript error', `a ${typeof v} cannot be returned`);
+    if (v instanceof Element || isRoot(v)) {
+      if (!attached(v)) refuse(isRoot(v) ? 'detached shadow root' : 'stale element reference', 'the result is not in the page');
+      return refer(v);
+    }
+    if (v === globalThis || v instanceof Node) refuse('javascript error', 'only elements and shadow roots can be returned');
+    if (seen.includes(v)) refuse('javascript error', 'the result contains itself');
+    const inner = [...seen, v];
+    if (Array.isArray(v)) return Array.from(v, x => pack(x, inner));
+    if (typeof v.toJSON === 'function') return pack(v.toJSON(), inner);
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, pack(x, inner)]));
+  };
+  const unpack = v => {
+    if (v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(unpack);
+    if (ELEMENT in v) return take(v[ELEMENT]);
+    if (SHADOW in v) return take(v[SHADOW], true);
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, unpack(x)]));
+  };
+  const usable = e => {
+    const tag = e.localName;
+    if (!/^(button|input|select|textarea|option|optgroup|fieldset)$/.test(tag)) return true;
+    if (e.hasAttribute('disabled')) return false;
+    if (tag === 'option' || tag === 'optgroup') {
+      const list = e.closest('select');
+      return !e.closest('optgroup[disabled]') && (!list || usable(list));
+    }
+    for (let set = e.parentElement?.closest('fieldset'); set; set = set.parentElement?.closest('fieldset')) {
+      // Controls in the first legend of a disabled fieldset stay enabled.
+      if (set.hasAttribute('disabled') && ![...set.children].find(c => c.localName === 'legend')?.contains(e)) return false;
+    }
+    return true;
+  };
+  const kindOf = e => e.localName === 'input' ? e.type.toLowerCase() : '';
+  const editable = e => { const host = e.closest('[contenteditable]'); return !!host && host.getAttribute('contenteditable').toLowerCase() !== 'false'; };
+  const tell = (e, type, inputType) => e.dispatchEvent(new InputEvent(type, { bubbles: true, inputType }));
+  const focusOf = () => {
+    let e = document.activeElement;
+    while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
+    return e;
+  };
+  // A click by script, for elements that the mouse cannot reach because nothing scrolls or because their box is unknown.
+  const press = e => {
+    if (!usable(e)) return;
+    const init = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, detail: 1 };
+    e.dispatchEvent(new PointerEvent('pointerdown', init));
+    if (e.dispatchEvent(new MouseEvent('mousedown', init))) e.focus();
+    e.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
+    e.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
+    e.click();
+  };
+  const ops = {
+    find(scope, shadow, using, value) {
+      const from = scope === null ? document : take(scope, shadow), link = /link text$/.test(using);
+      let found;
+      try { found = [...from.querySelectorAll(link ? 'a' : value)]; } catch (e) { refuse('invalid selector', `${e}`); }
+      if (link) {
+        const label = e => e.textContent.trim().replace(/\s+/g, ' ');
+        found = found.filter(e => using === 'link text' ? label(e) === value : label(e).includes(value));
+      }
+      return found.map(refer);
+    },
+    active() { const e = focusOf(); return e ? refer(e) : refuse('no such element', 'nothing has the focus'); },
+    shadow(id) { const root = take(id).shadowRoot; return root ? refer(root) : refuse('no such shadow root', 'the element has no open shadow root'); },
+    name(id) { return take(id).localName; },
+    attribute(id, name, flag) { const value = take(id).getAttribute(name); return value !== null && flag ? 'true' : value; },
+    property(id, name) { return pack(take(id)[name]); },
+    enabled(id) { return usable(take(id)); },
+    selected(id) {
+      const e = take(id);
+      if (e.localName === 'input') return /^(checkbox|radio)$/.test(kindOf(e)) && e.checked;
+      if (e.localName !== 'option') return false;
+      const list = e.closest('select');
+      return !list || list.multiple ? e.selected : list.options[list.selectedIndex] === e;
+    },
+    rect(id) {
+      const e = take(id);
+      if (e.getRootNode() !== document) return null; // Drawn from a copy instead.
+      const { x, y, width, height } = e.getBoundingClientRect();
+      return { x, y, width, height };
+    },
+    // The page's HTML with an extra attribute on one element. Open shadow trees around it are written in place of
+    // their hosts' children, so styles from outside reach them and slots stay empty.
+    copy(id) {
+      const chain = [];
+      for (let e = take(id); e; e = e.getRootNode().host) chain.unshift(e);
+      const page = document.documentElement.cloneNode(true);
+      let from = document.documentElement, into = page;
+      for (const [i, e] of chain.entries()) {
+        const at = e === from ? -1 : [...from.querySelectorAll('*')].indexOf(e);
+        const twin = at < 0 ? into : into.querySelectorAll('*')[at];
+        const next = chain[i + 1]?.getRootNode();
+        if (next) {
+          twin.replaceChildren(...[...next.childNodes].map(n => n.cloneNode(true)));
+          from = next;
+          into = twin;
+        } else twin.setAttribute('ichor-driver-' + key.toLowerCase(), '');
+      }
+      return '<!DOCTYPE html>' + page.outerHTML;
+    },
+    // Returns where to click, or null when the click is already done.
+    point(id) {
+      const e = take(id);
+      if (kindOf(e) === 'file') refuse('invalid argument', 'a file input cannot be clicked');
+      if (e.localName === 'option') {
+        const list = e.closest('select');
+        if (!list || !usable(e)) return null;
+        list.focus();
+        const index = list.options.indexOf(e);
+        const change = list.multiple || list.selectedIndex !== index;
+        if (list.multiple) e.selected = !e.selected; else list.selectedIndex = index;
+        if (change) { tell(list, 'input', ''); list.dispatchEvent(new Event('change', { bubbles: true })); }
+        list.click();
+        return null;
+      }
+      if (e.getRootNode() !== document) { press(e); return null; }
+      const r = e.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) refuse('element not interactable', 'the element has no size');
+      const left = Math.max(r.left, 0), top = Math.max(r.top, 0), right = Math.min(r.right, innerWidth), bottom = Math.min(r.bottom, innerHeight);
+      if (left >= right || top >= bottom) { press(e); return null; }
+      const hits = (x, y) => { const over = document.elementFromPoint(x, y); return { over, own: !!over && e.contains(over) }; };
+      const x = (left + right) / 2, y = (top + bottom) / 2, middle = hits(x, y);
+      if (middle.own) return { x, y };
+      // The middle of an inline element that wraps can lie between its lines.
+      if (middle.over?.contains(e)) {
+        for (let i = 1; i < 32; i++) for (const part of [0.1, 0.5, 0.9]) {
+          const a = left + (right - left) * part, b = top + (bottom - top) * i / 32;
+          if (hits(a, b).own) return { x: a, y: b };
+        }
+      }
+      refuse('element click intercepted', `<${middle.over?.localName}> would receive the click`);
+    },
+    clear(id) {
+      const e = take(id), kind = kindOf(e);
+      if (/^(file|range|color)$/.test(kind)) refuse('unsupported operation', `${kind} inputs cannot be cleared`);
+      const field = e.localName === 'textarea' || e.localName === 'input' && !/^(checkbox|radio|button|submit|reset|image|hidden)$/.test(kind);
+      if (!field && !editable(e)) refuse('invalid element state', 'the element cannot be edited');
+      if (field && (!usable(e) || e.hasAttribute('readonly'))) refuse('invalid element state', 'the element is disabled or read-only');
+      if (field ? e.value === '' : e.childNodes.length === 0) return null;
+      e.focus();
+      if (field) e.value = ''; else e.replaceChildren();
+      tell(e, 'input', 'deleteContentBackward');
+      e.blur(); // This also sends the change event.
+      return null;
+    },
+    // Moves the focus and the caret for typing. Returns whether the element took the whole text itself.
+    type(id, text) {
+      const e = take(id), kind = kindOf(e);
+      if (kind === 'file' || e.localName === 'select') refuse('unsupported operation', `typing into a ${kind || 'select'} is not supported`);
+      if (/^(range|color)$/.test(kind)) {
+        if (!usable(e)) refuse('element not interactable', 'the element is disabled');
+        e.focus();
+        e.value = text;
+        tell(e, 'input', '');
+        e.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }
+      if (focusOf() !== e) e.focus();
+      if (focusOf() !== e && e !== document.documentElement) refuse('element not interactable', 'the element cannot take the focus');
+      if (e.setSelectionRange) e.setSelectionRange(e.value.length, e.value.length);
+      return false;
+    },
+    selectAll() { focusOf()?.select?.(); return null; },
+    run(script, list) { return new Function(script).apply(window, list.map(unpack)); },
+  };
+  try {
+    const value = ops[op](...args);
+    return op === 'run' ? Promise.resolve(value).then(v => ({ v: pack(v) })).catch(answer) : { v: value };
+  } catch (e) { return answer(e); }
+})"#
+
+priv fn driver_is_live(store: view std.sync.Mutex<BrowserState>, session: DriverSession) -> bool needs { std.sys.Clock } {
+    let live: Option<bool> = browser_read(store, session.tab, |mut doc| doc.live != 0)
+    live ?? false
+}
+
+/// Runs one session command and follows a navigation that it starts. `limit` is in milliseconds.
+priv fn driver_step(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, command: str, limit: u64) -> Result<BrowserRun, ServeReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let allow = config.policy.allow_private
+    let ran: Option<Result<BrowserRun, str>> = browser_read(store, session.tab, |mut doc| {
+        if doc.live == 0 { return .Err("the page has changed") }
+        match live_step_for(doc.live, "", doc.url, command, allow, limit) {
+            .Ok(update) => match browser_refresh(mut doc, update.html) {
+                .Ok(_) => .Ok(BrowserRun { value: update.value.clone(), changed: doc.base == 0, navigate: update.navigate.clone(), waiting: update.waiting, timer: update.timer }),
+                .Err(reason) => .Err(reason.clone()),
+            },
+            .Err(reason) => {
+                // A script can change the page before it is stopped, so ask for the document again.
+                if live_step(doc.live, "", doc.url, "{\"op\":\"tick\"}", allow) is .Ok(update) { let _ = browser_refresh(mut doc, update.html) }
+                .Err(reason.clone())
+            },
+        }
+    })
+    let .Some(result) = ran else { return .Err(driver_error("no such window", BROWSER_NO_PAGE)) }
+    match result {
+        .Err(reason) => .Err(driver_error(if reason.contains("exceeded the ") { "script timeout" } else { "unknown error" }, reason)),
+        .Ok(run) => {
+            if !run.navigate.is_empty() {
+                // Pages may not make this server contact another origin.
+                if !browser_trusts(config.policy, run.navigate) { return .Err(driver_error("unknown error", "the page tried to open another origin, which is blocked")) }
+                let opened = driver_go(store, config, session, run.navigate, .Push)
+                if opened.status != 200 { return .Err(opened) }
+            }
+            .Ok(run.clone())
+        },
+    }
+}
+
+/// Calls one operation of DRIVER_JS. `args` is JSON text that follows the operation's name, starting with a comma, or "".
+priv fn driver_call(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, op: str, args: str) -> Result<std.json.Value, ServeReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let loader: Option<str> = browser_read(store, session.tab, |mut doc| doc.loader.clone())
+    let source = "$DRIVER_JS(\"${loader ?? ""}\",\"$op\"$args)"
+    if op != "run" { return driver_result(driver_step(store, config, session, "{\"op\":\"eval\",\"expression\":${cdp_json(source)}}", DRIVER_STEP_MS)?) }
+
+    // A script may return a promise. The page is free while that is pending.
+    let key = "\"key\":\"${browser_id()}\""
+    let start = std.sys.Clock.now()
+    let limit = session.script_ms ?? 3_600_000
+    let run = driver_step(store, config, session, "{\"op\":\"eval\",\"expression\":${cdp_json(source)},$key}", std.num.max(limit, 1))?
+    while run.waiting {
+        let spent = (std.sys.Clock.now() - start) / 1_000_000
+        if spent >= limit {
+            let _ = driver_step(store, config, session, "{\"op\":\"forget\",$key}", DRIVER_STEP_MS)
+            return .Err(driver_error("script timeout", "the promise did not settle within $limit ms"))
+        }
+        driver_pause(limit - spent, run.timer)
+        run = driver_step(store, config, session, "{\"op\":\"await\",$key}", std.num.max(limit - spent, 1))?
+    }
+    driver_result(run)
+}
+
+/// Waits for the page's next timer, but only for a moment, because another client may change the page too.
+priv fn driver_pause(left: u64, timer: Option<u64>) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(std.num.min(left, std.num.clamp(timer ?? DRIVER_POLL_MS, 1, DRIVER_POLL_MS)).to_i64()))
+}
+
+priv fn driver_result(run: BrowserRun) -> Result<std.json.Value, ServeReply> {
+    let answer = std.json.Value.parse(run.value) catch { std.json.Bad { .. } => return .Err(driver_error("unknown error", "the page gave no answer")) }
+    if answer.get_view("v") is .Some(value) { return .Ok(value.to_owned()) }
+    let error = cdp_text(answer, "e")
+    .Err(driver_error(if error.is_empty() { "unknown error" } else { error }, cdp_text(answer, "m")))
+}
+
+/// Element, shadow root and script commands on a page from the trusted origin.
+priv fn driver_live(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, parts: [str], params: std.json.Value) -> Result<ServeReply, ServeReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if parts[2] == "execute" {
+        let script: Option<str> = if params.get_view("script") is .Some(value) { value.as_str() } else { .None }
+        let .Some(source) = script else { return .Err(driver_error("invalid argument", "script must be a string")) }
+        let .Some(args) = params.get_view("args") else { return .Err(driver_error("invalid argument", "args must be an array")) }
+        if !args.is_array() { return .Err(driver_error("invalid argument", "args must be an array")) }
+        return .Ok(driver_ok("${driver_call(store, config, session, "run", ",${cdp_json(source)},$args")?}"))
+    }
+    if parts.len() == 4 { return .Ok(driver_ok("${driver_call(store, config, session, "active", "")?}")) }
+    let action = parts[parts.len() - 1].clone()
+    let id = if parts.len() > 3 { ",${cdp_json(parts[3])}" } else { ",null" }
+    if parts.len() == 6 {
+        action = parts[4].clone()
+        id.push(",${cdp_json(parts[5])}")
+    }
+    match action {
+        "element" | "elements" => {
+            let (using, value) = (cdp_text(params, "using"), cdp_text(params, "value"))
+            if using == "xpath" { return .Err(driver_error("unsupported operation", "xpath is not supported, use a CSS selector")) }
+            if !(using is "css selector" | "tag name" | "link text" | "partial link text") { return .Err(driver_error("invalid argument", "unknown location strategy")) }
+            if value.is_empty() { return .Err(driver_error("invalid argument", "value must be a non-empty string")) }
+            let start = std.sys.Clock.now()
+            loop {
+                let found = driver_call(store, config, session, "find", "$id,${parts[2] == "shadow"},${cdp_json(using)},${cdp_json(value)}")?
+                if found.len() > 0 {
+                    if action == "elements" { return .Ok(driver_ok("$found")) }
+                    let .Some(first) = found.at_view(0) else { continue }
+                    return .Ok(driver_ok("$first"))
+                }
+                let spent = (std.sys.Clock.now() - start) / 1_000_000
+                if spent >= session.wait_ms {
+                    return if action == "elements" { .Ok(driver_ok("[]")) } else { .Err(driver_error("no such element", "no element matches")) }
+                }
+                driver_pause(session.wait_ms - spent, .None)
+            }
+        },
+        "attribute" => .Ok(driver_ok("${driver_call(store, config, session, action, "$id,${driver_boolean(std.text.ascii_lower_str(parts[5]))}")?}")),
+        "text" | "displayed" | "css" => driver_copy(store, config, session, parts, action),
+        "rect" => {
+            let found = driver_call(store, config, session, action, id)?
+            if found.is_null() { return driver_copy(store, config, session, parts, action) }
+            .Ok(driver_ok("$found"))
+        },
+        "click" => {
+            driver_reach(store, config, session, parts)?
+            let place = driver_call(store, config, session, "point", id)?
+            if place.is_null() { return .Ok(driver_ok("null")) }
+            let at = "\"x\":${place.get_view("x") ?? .Null},\"y\":${place.get_view("y") ?? .Null}"
+            for (kind, held) in [("mouseMoved", "\"button\":\"none\",\"buttons\":0"), ("mousePressed", "\"button\":\"left\",\"buttons\":1,\"clickCount\":1"), ("mouseReleased", "\"button\":\"left\",\"buttons\":0,\"clickCount\":1")] {
+                let _ = driver_step(store, config, session, "{\"op\":\"mouse\",\"type\":\"$kind\",$at,$held}", DRIVER_STEP_MS)?
+            }
+            .Ok(driver_ok("null"))
+        },
+        "clear" => {
+            driver_reach(store, config, session, parts)?
+            .Ok(driver_ok("${driver_call(store, config, session, action, id)?}"))
+        },
+        "value" => {
+            let given: Option<str> = if params.get_view("text") is .Some(value) { value.as_str() } else { .None }
+            let .Some(text) = given else { return .Err(driver_error("invalid argument", "text must be a string")) }
+            driver_reach(store, config, session, parts)?
+            let done = driver_call(store, config, session, "type", "$id,${cdp_json(text)}")?
+            if done.as_bool() ?? false { return .Ok(driver_ok("null")) }
+            for event in driver_keys(text) {
+                if event == DRIVER_SELECT_ALL {
+                    let _ = driver_call(store, config, session, "selectAll", "")?
+                    continue
+                }
+                let run = driver_step(store, config, session, event, DRIVER_STEP_MS)?
+                // The rest was meant for the old page.
+                if !run.navigate.is_empty() { break }
+            }
+            .Ok(driver_ok("null"))
+        },
+        // enabled, selected, name, property and shadow
+        _ => .Ok(driver_ok("${driver_call(store, config, session, action, id)?}")),
+    }
+}
+
+/// Lays out a copy of the live page to answer `text`, `displayed`, `css` or `rect`.
+priv fn driver_copy(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, parts: [str], action: str) -> Result<ServeReply, ServeReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let copy = driver_call(store, config, session, "copy", ",${cdp_json(parts[3])}")?
+    let loader = parts[3].split_once(".") catch { NotFound => return .Err(driver_error("no such element", "no such element")) }
+    let reply = driver_drawn(copy.as_str() ?? "", .Some("ichor-driver-${std.text.ascii_lower_str(loader.before)}"), 0, action, if parts.len() > 5 { parts[5] } else { "" })
+    if reply.status == 200 { .Ok(reply) } else { .Err(reply) }
+}
+
+/// Fails unless the element can be used, which needs it to be displayed.
+priv fn driver_reach(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, parts: [str]) -> Result<(), ServeReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let shown = driver_copy(store, config, session, parts, "displayed")?
+    if shown.body.contains("true") { return .Ok(()) }
+    .Err(driver_error("element not interactable", "the element is not displayed"))
+}
+
+// Typing
+
+/// Stands between key events where Control or Command with A selects the whole field.
+priv const DRIVER_SELECT_ALL: str = "select all"
+
+/// The key and code of a WebDriver special key, which is a private-use character, and the text it types.
+priv fn driver_special(c: u32) -> Option<(str, str, str)> {
+    let named: (str, str) = match c {
+        0xE002 => ("Help", "Help"), 0xE003 => ("Backspace", "Backspace"), 0xE004 => ("Tab", "Tab"), 0xE005 => ("Clear", ""),
+        0xE00B => ("Pause", ""), 0xE00C => ("Escape", "Escape"), 0xE00E | 0xE054 => ("PageUp", "PageUp"), 0xE00F | 0xE055 => ("PageDown", "PageDown"),
+        0xE010 | 0xE056 => ("End", "End"), 0xE011 | 0xE057 => ("Home", "Home"), 0xE012 | 0xE058 => ("ArrowLeft", "ArrowLeft"), 0xE013 | 0xE059 => ("ArrowUp", "ArrowUp"),
+        0xE014 | 0xE05A => ("ArrowRight", "ArrowRight"), 0xE015 | 0xE05B => ("ArrowDown", "ArrowDown"), 0xE016 | 0xE05C => ("Insert", "Insert"), 0xE017 | 0xE05D => ("Delete", "Delete"),
+        0xE006 => return .Some(("Enter", "Enter", "\r")),
+        0xE007 => return .Some(("Enter", "NumpadEnter", "\r")),
+        0xE00D => return .Some((" ", "Space", " ")),
+        0xE018 => return .Some((";", "Semicolon", ";")),
+        0xE019 => return .Some(("=", "Equal", "=")),
+        0xE024 => return .Some(("*", "NumpadMultiply", "*")),
+        0xE025 => return .Some(("+", "NumpadAdd", "+")),
+        0xE026 => return .Some((",", "NumpadComma", ",")),
+        0xE027 => return .Some(("-", "NumpadSubtract", "-")),
+        0xE028 => return .Some((".", "NumpadDecimal", ".")),
+        0xE029 => return .Some(("/", "NumpadDivide", "/")),
+        _ => {
+            if c >= 0xE01A && c <= 0xE023 { return .Some(("${c - 0xE01A}", "Numpad${c - 0xE01A}", "${c - 0xE01A}")) }
+            if c >= 0xE031 && c <= 0xE03C { return .Some(("F${c - 0xE030}", "F${c - 0xE030}", "")) }
+            return .None
+        },
+    }
+    .Some((named.0, named.1, ""))
+}
+
+/// The modifier key that a character stands for: its bit in a CDP event, key and code.
+priv fn driver_modifier(c: u32) -> Option<(u64, str, str)> {
+    match c {
+        0xE00A => .Some((1, "Alt", "AltLeft")),
+        0xE052 => .Some((1, "Alt", "AltRight")),
+        0xE009 => .Some((2, "Control", "ControlLeft")),
+        0xE051 => .Some((2, "Control", "ControlRight")),
+        0xE03D => .Some((4, "Meta", "MetaLeft")),
+        0xE053 => .Some((4, "Meta", "MetaRight")),
+        0xE008 => .Some((8, "Shift", "ShiftLeft")),
+        0xE050 => .Some((8, "Shift", "ShiftRight")),
+        _ => .None,
+    }
+}
+
+/// Where a character sits on a US keyboard: its code and whether it needs Shift.
+priv fn driver_code(c: u32) -> (str, bool) {
+    if c >= 'a' && c <= 'z' { return ("Key${std.text.ascii_upper_str(driver_char(c))}", false) }
+    if c >= 'A' && c <= 'Z' { return ("Key${driver_char(c)}", true) }
+    if c >= '0' && c <= '9' { return ("Digit${driver_char(c)}", false) }
+    let one = driver_char(c)
+    if one == " " { return ("Space", false) }
+    for (pair, code) in [
+        ("`~", "Backquote"), ("-_", "Minus"), ("=+", "Equal"), ("[{", "BracketLeft"), ("]}", "BracketRight"), ("\\|", "Backslash"),
+        (";:", "Semicolon"), ("'\"", "Quote"), (",<", "Comma"), (".>", "Period"), ("/?", "Slash"),
+    ] {
+        if pair[0..1] == one { return (code.clone(), false) }
+        if pair[1..2] == one { return (code.clone(), true) }
+    }
+    let shifted = ")!@#$$%^&*("
+    for i in 0..shifted.len() { if shifted[i..i + 1] == one { return ("Digit$i", true) } }
+    ("", false)
+}
+
+priv fn driver_char(c: u32) -> str {
+    let out = ""
+    if std.text.Char.check(c) is .Some(ch) { std.text.push_char(mut out, ch) }
+    out
+}
+
+priv fn driver_key(kind: str, key: str, code: str, text: str, held: u64) -> str {
+    "{\"op\":\"key\",\"type\":\"$kind\",\"key\":${cdp_json(key)},\"code\":\"$code\",\"text\":${cdp_json(text)},\"modifiers\":$held}"
+}
+
+/// The session commands that type `text`. A modifier stays down until it comes again, until U+E000 or until the end.
+priv fn driver_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let down: Vec<(u64, str, str)> = []
+    let held: u64 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == 0xE000 {
+            driver_lift(mut out, mut down, mut held)
+            continue
+        }
+        if driver_modifier(c) is .Some((bit, key, code)) {
+            if held & bit == 0 {
+                held |= bit
+                out.push(driver_key("keyDown", key, code, "", held))
+                down.push((bit, key, code))
+            } else {
+                held &= ~bit
+                out.push(driver_key("keyUp", key, code, "", held))
+                down.retain(|d| d.0 != bit)
+            }
+            continue
+        }
+        let special = driver_special(if c == '\n' || c == '\r' { 0xE006 } else if c == '\t' { 0xE004 } else { c })
+        let (key, code, typed): (str, str, str) = if special is .Some(found) { found.clone() } else { (driver_char(c), driver_code(c).0, driver_char(c)) }
+        let shift = special is .None && driver_code(c).1 && held & 8 == 0
+        if shift {
+            held |= 8
+            out.push(driver_key("keyDown", "Shift", "ShiftLeft", "", held))
+        }
+        if special is .None && held & 8 != 0 && c >= 'a' && c <= 'z' {
+            key = std.text.ascii_upper_str(key)
+            typed = key.clone()
+        }
+        // With Control, Alt or Command a key is a shortcut and types nothing.
+        out.push(driver_key("keyDown", key, code, if held & 7 == 0 { typed } else { "" }, held))
+        if held & 6 != 0 && code == "KeyA" { out.push(DRIVER_SELECT_ALL.clone()) }
+        out.push(driver_key("keyUp", key, code, "", held))
+        if shift {
+            held &= ~8
+            out.push(driver_key("keyUp", "Shift", "ShiftLeft", "", held))
+        }
+    }
+    driver_lift(mut out, mut down, mut held)
+    out
+}
+
+priv fn driver_lift(mut out: Vec<str>, mut down: Vec<(u64, str, str)>, mut held: u64) {
+    for (bit, key, code) in down {
+        held &= ~bit
+        out.push(driver_key("keyUp", key, code, "", held))
+    }
+    down.clear()
+}
+
+test "typed text becomes key events" {
+    // "type key code text modifiers" of each event.
+    let told = driver_keys("a\"\u{E009}a\u{E000}\u{E003}\né\u{E008}b").map(|event| {
+        let v = std.json.Value.parse(event) catch { std.json.Bad { .. } => return event.clone() }
+        "${cdp_text(v, "type")} ${cdp_text(v, "key")} ${cdp_text(v, "code")} ${cdp_text(v, "text").trim()} ${v.get_view("modifiers") ?? .Null}"
+    })
+    assert told == [
+        "keyDown a KeyA a 0", "keyUp a KeyA  0", "keyDown Shift ShiftLeft  8", "keyDown \" Quote \" 8", "keyUp \" Quote  8", "keyUp Shift ShiftLeft  0",
+        "keyDown Control ControlLeft  2", "keyDown a KeyA  2", "select all", "keyUp a KeyA  2", "keyUp Control ControlLeft  0",
+        "keyDown Backspace Backspace  0", "keyUp Backspace Backspace  0", "keyDown Enter Enter  0", "keyUp Enter Enter  0", "keyDown é  é 0", "keyUp é   0",
+        "keyDown Shift ShiftLeft  8", "keyDown B KeyB B 8", "keyUp B KeyB  8", "keyUp Shift ShiftLeft  0",
+    ]
 }

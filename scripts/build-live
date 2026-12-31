@@ -168,32 +168,96 @@ def shared_ffi():
 """
 
 
-FUNCTION = re.compile(r"^(?:pub |priv )?fn ([\w.]+)[^\n]*(?:\n(?!\}|(?:pub |priv )?fn |test \")[^\n]*)*", re.M)
+def blank(text):
+    """Replace comments and text in quotes by spaces, keeping `${code}` and every offset."""
+    out, at, quotes = list(text), 0, []  # `quotes` has the brace depth of each `${` that is open.
+    in_text = False
+    while at < len(text):
+        if in_text:
+            if text.startswith("${", at):
+                quotes.append(0)
+                in_text, step = False, 2
+                out[at:at + 2] = "  "
+            else:
+                step = 2 if text[at] == "\\" else 1
+                in_text = text[at] != '"'
+                out[at:at + step] = " " * len(text[at:at + step])
+        elif skip := re.compile(r'//[^\n]*|r(#*)".*?"\1|' + r"'(?:\\[^\n]|[^'\\\n])[^'\n]{0,8}'", re.S).match(text, at):
+            step = len(skip[0])
+            out[at:at + step] = re.sub(r"[^\n]", " ", skip[0])
+        else:
+            step = 1
+            if text[at] == '"':
+                in_text, out[at] = True, " "
+            elif quotes and text[at] == "{":
+                quotes[-1] += 1
+            elif quotes and text[at] == "}":
+                if quotes[-1] == 0:
+                    quotes.pop()
+                    in_text, out[at] = True, " "
+                else:
+                    quotes[-1] -= 1
+        at += step
+    return "".join(out)
+
+
+def closing(code, at):
+    """The offset after the brace that closes the one at `at`."""
+    depth = 0
+    for i in range(at, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        if depth == 0:
+            return i + 1
+    sys.exit("build-live: unbalanced braces in the Blood sources")
+
+
+def definitions(code):
+    """Yield (name, params, needs, insert, body, end) for each top-level fn and layer in blanked code.
+    `needs` is the offset inside an existing needs list, or None. A new list goes at `insert`."""
+    for head in re.finditer(r"^(?:pub |priv )?(?:shareable )?(?:fn|layer) ([\w.]+)", code, re.M):
+        needs = insert = None
+        at = head.end()
+        while brace := re.compile(r"\{").search(code, at):
+            clause = re.search(r"\b(needs|fails|from)\s*$", code[head.end():brace.start()])
+            if clause is None:
+                yield head[1], head.end(), needs, brace.start() if insert is None else insert, brace.start(), closing(code, brace.start())
+                break
+            if clause[1] == "needs":
+                needs = brace.end()
+            elif insert is None:
+                insert = head.end() + clause.start()
+            at = closing(code, brace.start())
+
+
+def uses(code, name):
+    """Whether blanked code calls `name`, or passes it by name to something that may."""
+    owner, _, method = name.rpartition(".")
+    if owner:
+        return re.search(rf"\.{method}\(", code) is not None
+    if re.search(rf"(?<![\w.]){name}\(", code):
+        return True
+    local = re.search(rf"\b(?:let|for|mut|move|view) {name}\b|\b{name}\s*:|\|\s*{name}\b", code)
+    return local is None and re.search(rf"[(,]\s*{name}\s*[,)]", code) is not None
 
 
 def grant_v8(sources):
-    """Give `main` the V8 service and declare it on every function between main and live/."""
-    reached, grew = {"run_live", "live_step", "live_close"}, True
-    while grew:
-        grew = False
-        for path, text in sources.items():
-            for match in FUNCTION.finditer(text):
-                name, body = match[1], match[0]
-                called = body[body.index("("):]
-                if name in reached or not any(re.search(rf"(?<![\w.]){re.escape(r)}\(", called) for r in reached):
-                    continue
-                if name == "main":
-                    new = replace_once(body, "provide { std.sys.Host,", "provide { V8, std.sys.Host,", "main")
-                elif re.search(r"\bneeds \{", body.split(" {\n", 1)[0]):
-                    new = body.replace("needs {", "needs { V8,", 1)
-                else:
-                    new = re.sub(r"( fails \{[^}\n]*\})? \{\n", lambda m: " needs { V8 }" + m[0], body, count=1)
-                sources[path] = text = text.replace(body, new, 1)
-                reached.add(name)
-                grew = True
-                break  # Offsets moved, so scan this file again.
+    """Provide the V8 service in `main` and declare it on every fn and layer between main and live/.
+    Blood provides services only in main, so root files call live_step without naming V8."""
+    found = [(path, code[params:end], name, needs, insert, body) for path, text in sources.items()
+             for code in [blank(text)] for name, params, needs, insert, body, end in definitions(code)]
+    reached, new = set(), {"run_live", "live_step", "live_step_for", "live_close"}
+    while new:
+        callers = {name for _, code, name, *_ in found if name not in reached and any(uses(code, n) for n in new)}
+        reached |= new
+        new = callers - reached
     if "main" not in reached:
-        sys.exit("build-live: main does not reach run_live, so the CLI cannot run scripts")
+        sys.exit("build-live: main does not reach live/, so the CLI cannot run scripts")
+    for path, _, name, needs, insert, body in sorted(found, key=lambda d: d[4], reverse=True):
+        text = sources[path]
+        if name == "main":
+            sources[path] = text[:body] + replace_once(text[body:], "provide { std.sys.Host,", "provide { V8, std.sys.Host,", "main")
+        elif name in reached:
+            sources[path] = f"{text[:needs]} V8,{text[needs:]}" if needs else f"{text[:insert]}needs {{ V8 }} {text[insert:]}"
 
 
 def assemble(target, home, tests=False):
@@ -225,7 +289,14 @@ def assemble(target, home, tests=False):
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
                        apis, "live/web.js")
     if sessions:
-        web = replace_once(web, "//! live/session.js", (ROOT / "live/session.js").read_text(encoding="utf-8"), "live/web.js")
+        session = (ROOT / "live/session.js").read_text(encoding="utf-8")
+        if "//! live/cdp.js" in session:
+            if "cdp.js" not in present:
+                sys.exit("build-live: live/session.js includes live/cdp.js, which does not exist")
+            session = replace_once(session, "//! live/cdp.js", (ROOT / "live/cdp.js").read_text(encoding="utf-8"), "live/session.js")
+        elif "cdp.js" in present:
+            print("build-live: live/cdp.js is not used, live/session.js has no //! live/cdp.js line", file=sys.stderr)
+        web = replace_once(web, "//! live/session.js", session, "live/web.js")
     if '"#' in web:
         sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")
     (live / "web.blood").write_text(f'namespace ichor\n\nconst LIVE_WEB_JS: str = r#"{web}"#\n', encoding="utf-8")
@@ -251,7 +322,13 @@ def main():
         if subprocess.run([BLOOD, "--frozen", "build", "--offline", *flags, "-o", "built"], cwd=folder).returncode:
             sys.exit("build-live: the build failed")
         output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(pathlib.Path(folder) / "built", output)
+        # Replaced in one step. macOS kills a running program whose file is overwritten in place.
+        ready = output.with_name(f".{output.name}.{os.getpid()}")
+        try:
+            shutil.copy(pathlib.Path(folder) / "built", ready)
+            os.replace(ready, output)
+        finally:
+            ready.unlink(missing_ok=True)
     print(f"built {output}")
 
 

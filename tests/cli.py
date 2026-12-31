@@ -77,6 +77,8 @@ A **bold** and *soft* [link](../next?a=1&b=2).
 
 
 class Server(ThreadingHTTPServer):
+    # Older Python versions queue only five sockets, fewer than a single scrape burst.
+    request_queue_size = 128
     daemon_threads = True
     connections = 0
 
@@ -206,6 +208,9 @@ class Cli(Case):
             ["scrape", "-"],
             ["scrape", "--concurrency", "0", url],
             ["scrape", "-o", "out", url],
+            ["scrape", "--format", "xml", url],
+            ["scrape", "--format", "json", "--dump", "text", url],
+            ["fetch", "--format", "json", url],
         ):
             with self.subTest(args=args):
                 result = execute(BINARY, "--allow-private-network", *args)
@@ -224,9 +229,44 @@ class Cli(Case):
             path = pathlib.Path(folder, "page")
             self.assertEqual(self.ok(self.fetch("/docs/article", "--dump", "original", "-o", str(path))), "")
             self.assertEqual(path.read_text("utf-8"), ARTICLE)
-            self.fails(self.fetch("/missing", "-o", str(path)), 1, "HTTP status 404")
+            self.fails(self.fetch("/bad-gzip", "-o", str(path)), 1, "invalid response encoding")
             self.assertEqual(path.read_text("utf-8"), ARTICLE, "a failed fetch must keep the old file")
             self.fails(self.fetch("/docs/article", "-o", str(path / "child")), 1, "output failed")
+
+    def test_error_status_pages_are_printed(self):
+        for mode, want in (("text", f"missing {SECRET}\n"), ("original", f"<p>missing {SECRET}</p>"), ("links", "\n")):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.ok(self.fetch("/missing", "--dump", mode)), want)
+
+    def report(self, *args):
+        result = execute(BINARY, "scrape", "--allow-private-network", "-q", *args)
+        return json.loads(self.ok(result)), result.stdout.decode()
+
+    def test_scrape_report(self):
+        urls = [self.base + path for path in ("/docs/article", "/missing", "/bad-gzip", "/redirect", "/docs/empty")]
+        report, text = self.report("--concurrency", "2", *urls)
+        self.assertEqual(text, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        self.assertEqual(list(report), ["total_urls", "concurrency", "total_time_ms", "avg_time_ms", "results"])
+        self.assertEqual((report["total_urls"], report["concurrency"]), (5, 2))
+        self.assertIsInstance(report["avg_time_ms"], float)
+        for page in report["results"]:
+            self.assertIsInstance(page.pop("time_ms"), int)
+        page = lambda at, title: {"url": urls[at], "title": title, "eval": None, "worker": at}
+        self.assertEqual(report["results"], [
+            page(0, "Café & tea"), page(1, ""), {"url": urls[2], "error": "invalid response encoding"},
+            page(3, "Café & tea"), page(4, "")])
+
+    def test_scrape_text(self):
+        urls = [self.base + "/docs/article", "bad"]
+        got = execute(BINARY, "scrape", "--allow-private-network", "-q", "--format", "text", *urls)
+        self.assertEqual(got.returncode, 0)
+        self.assertEqual(re.sub(r"(?m)^\d+ms", "0ms", got.stdout.decode()), f"0ms\t{urls[0]}\tCafé & tea\n0ms\tbad\t\n")
+        self.assertEqual(got.stderr, b"ichor: URL 2 failed: invalid HTTP or HTTPS URL\n")
+
+    def test_scrape_timeout(self):
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            report, _ = self.report("--timeout", "1", f"http://127.0.0.1:{silent.getsockname()[1]}/", self.base + "/docs/empty")
+        self.assertEqual([page.get("error") for page in report["results"]], ["timeout", None])
 
     def test_scrape_mixed_status(self):
         result = execute(BINARY, "scrape", "--allow-private-network", "-q", "--dump", "links",
@@ -243,7 +283,7 @@ class Cli(Case):
             closed_port = closed.getsockname()[1]
         with socket.create_server(("127.0.0.1", 0)) as silent:
             for url, reason in (
-                (f"{self.base}/missing?token={SECRET}", "HTTP status 404"),
+                (f"{self.base}/bad-gzip?token={SECRET}", "invalid response encoding"),
                 (f"http://user:{SECRET}@127.0.0.1:{closed_port}/", "invalid HTTP or HTTPS URL"),
                 (f"http://127.0.0.1:{closed_port}/?token={SECRET}", "connection failed"),
                 (f"http://127.0.0.1:{silent.getsockname()[1]}/?token={SECRET}", "request timed out"),
@@ -251,10 +291,17 @@ class Cli(Case):
             ):
                 with self.subTest(url=url):
                     self.fails(execute(BINARY, "fetch", "--allow-private-network", "--timeout", "2", url), 1, reason)
+                    # The report repeats the URL it was given on stdout only.
+                    got = execute(BINARY, "scrape", "--allow-private-network", "--timeout", "2", "--format", "text", url)
+                    self.assertEqual(got.returncode, 0)
+                    self.assertNotIn(SECRET, got.stderr.decode())
+        got = execute(BINARY, "fetch", "--allow-private-network", f"{self.base}/missing?token={SECRET}")
+        self.assertIn(b"HTTP status 404", got.stderr)
+        self.assertNotIn(SECRET, got.stderr.decode())
 
 
 class Parity(Case):
-    """Obscura's scrape output has a different schema, so only fetch is compared."""
+    """Pages without scripts only. tests/coverage.py compares scrape reports."""
 
     def same(self, path, mode):
         args = ("fetch", "--allow-private-network", "--quiet", "--dump", mode, self.base + path)

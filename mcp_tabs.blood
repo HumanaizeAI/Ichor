@@ -1,0 +1,274 @@
+namespace ichor
+
+/// Each tab keeps its page source, which can be 8 MiB.
+priv const MCP_MAX_TABS: u64 = 16
+/// The most stylesheets and images fetched for one page, and the bytes after which no more start.
+priv const MCP_MAX_ASSETS: u64 = 32
+priv const MCP_MAX_ASSET_BYTES: u64 = 33_554_432
+
+/// One request a page made, for `browser_network_requests`.
+priv struct McpRequest {
+    method: str
+    url: str
+    status: u16
+    bytes: u64
+}
+
+/// History keeps URLs only, so moving through it fetches again and memory stays at one page a tab.
+/// `parsed` is the page's tree. It changes with the page, and an HTTP server may drop it.
+priv struct McpTab {
+    /// Never used again in the same session, even after the tab closes.
+    id: u64
+    page: McpPage = McpPage { url: "about:blank", title: "", source: "" }
+    parsed: Option<McpView> = .None
+    history: Vec<str> = []
+    at: u64 = 0
+    /// The script session of a trusted page, or 0. `mcp_forget` ends it.
+    live: u64 = 0
+    requests: Vec<McpRequest> = []
+    console: Vec<str> = []
+}
+
+/// One client's browser. Its tabs share cookies and one table of refs, and no other client sees either.
+priv struct McpSession {
+    policy: BrowserPolicy
+    slim: bool = false
+    tabs: Vec<McpTab> = []
+    /// Index of the active tab. Meaningless without tabs.
+    active: u64 = 0
+    /// The number of tabs ever opened.
+    opened: u64 = 0
+    refs: McpRefs = McpRefs {}
+    cookies: Cookies
+}
+
+priv fn mcp_session(policy: BrowserPolicy, slim: bool) -> Result<McpSession, str> needs { std.sys.Random } {
+    let cookies = match move cookies_new() {
+        .Ok(fresh) => fresh,
+        .Err(reason) => return .Err(reason),
+    }
+    .Ok(McpSession { policy: BrowserPolicy { allow_private: policy.allow_private, trusted: policy.trusted.clone() }, slim, cookies })
+}
+
+/// Every tab that leaves a session ends here, so no script session outlives its page.
+priv fn mcp_forget(move tab: McpTab) {
+    if tab.live != 0 { live_close(tab.live) }
+}
+
+/// Closes every tab.
+priv fn mcp_end(mut s: McpSession) {
+    let tabs = std.mem.take(mut s.tabs)
+    for tab in move tabs { mcp_forget(move tab) }
+    s.active = 0
+    s.refs.nodes = []
+}
+
+/// Opens an `about:blank` tab and makes it the active one.
+priv fn mcp_blank(mut s: McpSession) -> Result<(), str> {
+    if s.tabs.len() == MCP_MAX_TABS { return .Err("too many tabs, close one first (limit $MCP_MAX_TABS)") }
+    s.opened += 1
+    s.tabs.push(McpTab { id: s.opened })
+    mcp_activate(mut s, s.tabs.len() - 1)
+    .Ok(())
+}
+
+/// Page tools used before any navigation see an empty page.
+priv fn mcp_ready(mut s: McpSession) -> Result<(), str> {
+    if s.tabs.is_empty() { mcp_blank(mut s) } else { .Ok(()) }
+}
+
+/// Refs belong to the page that was listed last, so they end when another tab is shown.
+priv fn mcp_activate(mut s: McpSession, at: u64) {
+    s.active = at
+    s.refs.nodes = []
+}
+
+/// The tab that `tab_id` names.
+priv fn mcp_find_tab(s: McpSession, args: std.json.Value) -> Result<u64, str> {
+    let .Some(value) = args.get_view("tab_id") else { return .Err("Missing tab_id parameter") }
+    let .Some(name) = value.as_str() else { return .Err("tab_id must be a string") }
+    for i in 0..s.tabs.len() { if "tab-${s.tabs[i].id}" == name { return .Ok(i) } }
+    .Err("No such tab: ${mcp_cut(name, 80)}")
+}
+
+priv fn mcp_tab_list(s: McpSession) -> str {
+    if s.tabs.is_empty() { return "No tabs open." }
+    let rows: Vec<str> = []
+    for i in 0..s.tabs.len() {
+        let mark = if i == s.active { "*" } else { " " }
+        rows.push("$mark tab-${s.tabs[i].id}  ${s.tabs[i].page.url}  \"${s.tabs[i].page.title}\"")
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn mcp_tab_new(mut s: McpSession, args: std.json.Value) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let url = if args.get_view("url") is .Some(_) { mcp_text(args, "url")? } else { "" }
+    mcp_blank(mut s)?
+    let id = s.opened
+    if url.is_empty() { return .Ok("Opened tab-$id (about:blank).") }
+    let _ = mcp_navigate(mut s, url)?
+    .Ok("Opened tab-$id and navigated to ${s.tabs[s.active].page.url}")
+}
+
+priv fn mcp_tab_switch(mut s: McpSession, args: std.json.Value) -> Result<str, str> {
+    let at = mcp_find_tab(s, args)?
+    mcp_activate(mut s, at)
+    .Ok("Active tab: tab-${s.tabs[at].id}")
+}
+
+/// Closes a tab, the active one by default. The first tab takes over from a closed active tab.
+priv fn mcp_tab_close(mut s: McpSession, args: std.json.Value) -> Result<str, str> {
+    let at = s.active
+    if args.get_view("tab_id") is .Some(_) { at = mcp_find_tab(s, args)? }
+    let gone = s.tabs.remove(at) catch { NotFound => return .Err("No tab to close") }
+    let id = gone.id
+    mcp_forget(move gone)
+    if at == s.active {
+        mcp_activate(mut s, 0)
+    } else if at < s.active { s.active -= 1 }
+    if s.tabs.is_empty() { return .Ok("Closed tab-$id. No tabs remain.") }
+    .Ok("Closed tab-$id. Active tab now tab-${s.tabs[s.active].id}.")
+}
+
+/// Takes over the HTML that a page's scripts left.
+priv fn mcp_replace(mut tab: McpTab, source: str) -> Result<(), str> {
+    if source == tab.page.source { return .Ok(()) }
+    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    tab.page.title = mcp_short((tree.title() ?? "").to_owned(), 4096)
+    tab.page.source = source.clone()
+    tab.parsed = .Some(mcp_view(move tree))
+    .Ok(())
+}
+
+/// The page's tree, parsed again only if it was dropped. Put it back after use.
+priv fn mcp_take_view(mut tab: McpTab) -> Result<McpView, str> {
+    let kept = std.mem.take(mut tab.parsed)
+    match move kept {
+        .Some(ready) => .Ok(move ready),
+        .None => .Ok(mcp_view(mcp_tree(tab.page)?)),
+    }
+}
+
+/// URLs of the stylesheets a page links to, in document order, then of its images, sorted. Each appears once.
+/// Only those on the page's own trusted loopback origin count, see `resource_url`.
+priv fn mcp_assets(tab: McpTab) -> Vec<str> {
+    let sheets: Vec<str> = []
+    let images: Vec<str> = []
+    let .Some(page) = tab.parsed else { return sheets }
+    let base = document_base(page.tree, tab.page.url)
+    for id in page.live {
+        if sheets.len() + images.len() >= MCP_MAX_ASSETS { break }
+        let node: view html.Node = page.tree.nodes()[id]
+        let sheet = node.tag == "link" && std.text.ascii_lower_str(mcp_attr(page.tree, id, "rel")).split_whitespace().contains("stylesheet")
+        let target = if sheet { mcp_attr(page.tree, id, "href") } else if node.tag == "img" { mcp_attr(page.tree, id, "src") } else { continue }
+        if target.trim().is_empty() || mcp_in_noscript(page, id) { continue }
+        let resolved = std.url.parse(base) catch { std.Malformed { .. } => break }
+        let full = std.url.Url.resolve(resolved, target.trim()) catch { std.Malformed { .. } => continue }
+        let .Ok(url) = resource_url(tab.page.url, full.href()) else { continue }
+        if sheets.contains(url) || images.contains(url) { continue }
+        if sheet { sheets.push(url) } else { images.push(url) }
+    }
+    images.sort()
+    for url in images { sheets.push(url.clone()) }
+    sheets
+}
+
+/// With scripts on, a browser ignores what `<noscript>` holds.
+priv fn mcp_in_noscript(page: McpView, id: u64) -> bool {
+    let at = id
+    while at != 0 {
+        at = page.links.parent[at].to_u64()
+        if page.tree.nodes()[at].tag == "noscript" { return true }
+    }
+    false
+}
+
+/// Fetches a trusted page's stylesheets and images, so that `browser_network_requests` can report them.
+/// Other pages never cause extra requests. The contents are not kept. A failed request does not fail the page.
+priv fn mcp_load_assets(mut tab: McpTab, policy: BrowserPolicy, mut cookies: Cookies)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if !browser_trusts(policy, tab.page.url) { return }
+    // All of them share one deadline.
+    let session = Session { user_agent: "ichor/0.1.0", began: std.sys.Clock.now(), timeout: RESOURCE_TIMEOUT }
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: policy.allow_private }
+    let total: u64 = 0
+    provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
+        for href in mcp_assets(tab) {
+            if total >= MCP_MAX_ASSET_BYTES { break }
+            let url = std.url.parse(href) catch { std.Malformed { .. } => continue }
+            let now = wall_seconds()
+            touch_host(mut cookies, url.host)
+            // A redirect is recorded but not followed, so no other origin is ever contacted.
+            let response = match send(session, href, cookie_header(cookies, url, now)) { .Ok(r) => r, .Err(_) => continue }
+            for header in response.headers.get_all("Set-Cookie") { let _ = store_cookie(mut cookies, url, header, now) }
+            let bytes = response.bytes().len()
+            total += bytes
+            tab.requests.push(McpRequest { method: "GET", url: href.clone(), status: response.status, bytes })
+        }
+    }
+}
+
+/// Fetches a page into the active tab. The old page and its scripts stay until the new one is ready.
+priv fn mcp_load(mut s: McpSession, url: str) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let at = s.active
+    // Console messages stay when a tab moves on, and scripts of the new page add to them.
+    let next = McpTab { id: s.tabs[at].id, console: s.tabs[at].console.clone() }
+    if url != "about:blank" {
+        let fetched = fetch_with_cookies(url, s.policy.allow_private, "ichor/0.1.0", MCP_TIMEOUT, mut s.cookies)?
+        next.requests.push(McpRequest { method: "GET", url: fetched.url.clone(), status: fetched.status, bytes: fetched.body.len() })
+        let (page, tree) = mcp_parsed(move fetched)?
+        next.page = move page
+        next.parsed = .Some(mcp_view(move tree))
+        mcp_load_assets(mut next, s.policy, mut s.cookies)
+        if mcp_live_open(mut next, s.policy, mut s.cookies) is .Err(reason) {
+            mcp_forget(move next)
+            return .Err(reason.clone())
+        }
+    }
+    next.history = std.mem.take(mut s.tabs[at].history)
+    next.at = s.tabs[at].at
+    let old = std.mem.replace(mut s.tabs[at], move next)
+    mcp_forget(move old)
+    s.refs.nodes = []
+    .Ok(())
+}
+
+/// Loads a URL into the active tab, or into a new one when none is open, and adds it to the history.
+priv fn mcp_navigate(mut s: McpSession, url: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    mcp_ready(mut s)?
+    mcp_load(mut s, url)?
+    let at = s.active
+    let past = std.mem.take(mut s.tabs[at].history)
+    if !past.is_empty() { past = past.slice(0, s.tabs[at].at + 1) }
+    if past.len() == MCP_MAX_HISTORY { past = past.slice(1, MCP_MAX_HISTORY) }
+    past.push(url.clone())
+    s.tabs[at].at = past.len() - 1
+    s.tabs[at].history = move past
+    .Ok("Navigated to ${s.tabs[at].page.url} — \"${s.tabs[at].page.title}\"")
+}
+
+/// Moves through the active tab's history: back, forward or reload.
+priv fn mcp_revisit(mut s: McpSession, name: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    mcp_ready(mut s)?
+    let active = s.active
+    let count = s.tabs[active].history.len()
+    let at = if count == 0 { 0 } else { s.tabs[active].at }
+    let verb = "Reloaded"
+    if name == "browser_back" {
+        if at == 0 { return .Err("No previous page in history.") }
+        at -= 1
+        verb = "Back to"
+    } else if name == "browser_forward" {
+        at += 1
+        if at >= count { return .Err("No forward page in history.") }
+        verb = "Forward to"
+    } else if count == 0 { return .Err("Nothing to reload.") }
+    let url = s.tabs[active].history[at].clone()
+    mcp_load(mut s, url)?
+    s.tabs[active].at = at
+    .Ok("$verb ${s.tabs[active].page.url}")
+}

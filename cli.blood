@@ -6,8 +6,10 @@ pub struct Options {
     command: str,
     @cli.Command(positional: true, help: "HTTP(S) URL or - for UTF-8 HTML on stdin")
     urls: Vec<str>,
-    @cli.Command(help: "html, original, text, markdown, links, assets or cookies (default html)")
+    @cli.Command(help: "html, original, text, markdown, links, assets or cookies (default html). With scrape, print each page as a JSON line instead of the report")
     dump: Option<str>,
+    @cli.Command(help: "scrape only: print the report as json or text (default json)")
+    format: Option<str>,
     @cli.Command(help: "Time limit per URL in seconds", default: "30")
     timeout: u64,
     @cli.Command(help: "Permit private network requests")
@@ -24,11 +26,11 @@ pub struct Options {
     identity: Option<str>,
     @cli.Command(help: "URLs scrape or --file fetches at once, 1 to 64", default: "10")
     concurrency: u64,
-    @cli.Command(help: "Fetch each URL listed in this file (- for stdin) and print one JSON status line for each")
+    @cli.Command(help: "Fetch each URL listed in this file (- for stdin) and print one JSON status line for each, with its URL")
     file: Option<str>,
     @cli.Command(help: "Follow robots.txt rules")
     obey_robots: bool,
-    @cli.Command(help: "Fail unless this CSS selector matches an element")
+    @cli.Command(help: "Fail unless this CSS selector matches an element. With --trusted-origin, fetch waits for it up to --wait seconds (default 5), then warns")
     selector: Option<str>,
     @cli.Command(short: "s", help: "Write a PNG of the page to this file. The page itself is output only with --dump or --output")
     screenshot: Option<str>,
@@ -36,19 +38,19 @@ pub struct Options {
     width: u64,
     @cli.Command(help: "Screenshot height in pixels, 1 to 4096", default: "720")
     height: u64,
-    @cli.Command(help: "Seconds to pause between loading the page and output, 0 to 300")
+    @cli.Command(help: "Seconds to pause between loading the page and output, 0 to 300. Scripts of a trusted page keep running")
     wait: Option<u64>,
     @cli.Command(help: "load, domcontentloaded or networkidle. Without scripts or subresources, a page reaches all three once parsed")
     wait_until: Option<str>,
     @cli.Command(help: "Run the scripts in HTML from stdin. Use only with HTML you trust")
     trusted_scripts: bool,
-    @cli.Command(short: "e", help: "Print the result of this JavaScript instead of the page. Needs --trusted-scripts")
+    @cli.Command(short: "e", help: "Print the result of this JavaScript. Needs --trusted-origin, or --trusted-scripts for stdin")
     eval: Option<str>,
     @cli.Command(short: "p", help: "Port for serve (default 9222), webdriver (default 4444) or mcp --http (default 3000)")
     port: Option<u64>,
     @cli.Command(help: "Serve MCP over HTTP on 127.0.0.1 instead of stdio")
     http: bool,
-    @cli.Command(help: "serve only: run the scripts of pages from this origin, given as http://127.0.0.1:PORT. Needs --allow-private-network and the V8 build")
+    @cli.Command(help: "Run the scripts of pages from this origin, given as http://127.0.0.1:PORT. Needs --allow-private-network and the V8 build")
     trusted_origin: Option<str>,
     @cli.Command(help: "List only the basic MCP tools. The others can still be called by name")
     slim: bool,
@@ -63,13 +65,18 @@ pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
         "ichor fetch [OPTIONS] URL",
         "ichor fetch [OPTIONS] [--base-url URL] -",
         "ichor fetch [OPTIONS] --file FILE",
-        "ichor scrape [OPTIONS] URL...",
+        "ichor fetch [OPTIONS] --allow-private-network --trusted-origin ORIGIN URL",
+        "ichor scrape [OPTIONS] [--format FORMAT] URL...",
         "ichor identity add NAME [--user-agent VALUE] [--profile N] [--force]",
-        "ichor identity show NAME | remove NAME | list | profiles | help",
-        "ichor worker [--allow-private-network]",
-        "ichor mcp [--slim] [--http [--port PORT]] [--allow-private-network]",
+        "ichor identity show NAME",
+        "ichor identity remove NAME",
+        "ichor identity list",
+        "ichor identity profiles",
+        "ichor identity [--help]",
+        "ichor worker [--allow-private-network [--trusted-origin ORIGIN]]",
+        "ichor mcp [--slim] [--http [--port PORT]] [--allow-private-network [--trusted-origin ORIGIN]]",
         "ichor serve [--port PORT] [--allow-private-network [--trusted-origin ORIGIN]]",
-        "ichor webdriver [--port PORT] [--allow-private-network]",
+        "ichor webdriver [--port PORT] [--allow-private-network [--trusted-origin ORIGIN]]",
     ])
     cli.parse_spec<Options>(move spec, args)?
 }
@@ -103,7 +110,7 @@ priv fn service_usage_error(o: Options) -> Option<str> {
         if !o.urls.is_empty() { return .Some("${o.command} takes no URL") }
         if o.user_agent is .Some(_) { return .Some("--user-agent requires fetch, scrape or identity") }
     }
-    if o.dump is .Some(_) || o.wait is .Some(_) || o.wait_until is .Some(_) || o.obey_robots || o.trusted_scripts || o.file is .Some(_) || o.output is .Some(_) ||
+    if o.dump is .Some(_) || o.wait is .Some(_) || o.wait_until is .Some(_) || o.obey_robots || o.trusted_scripts || o.file is .Some(_) || o.format is .Some(_) || o.output is .Some(_) ||
         o.base_url is .Some(_) || o.selector is .Some(_) || o.screenshot is .Some(_) || o.eval is .Some(_) || o.identity is .Some(_) {
         return .Some("page options require fetch or scrape")
     }
@@ -117,8 +124,8 @@ priv fn service_usage_error(o: Options) -> Option<str> {
     .None
 }
 
-/// Ichor loads no subresources, so a page without scripts reaches every milestone as soon as it is parsed.
-/// Trusted scripts run on a virtual clock that has finished before a real delay could start.
+/// A page without scripts reaches every milestone as soon as it is parsed.
+/// Scripts from stdin run on a virtual clock that has finished before a real delay could start.
 priv fn wait_usage_error(o: Options) -> Option<str> {
     if o.wait is .None && o.wait_until is .None { return .None }
     if o.command != "fetch" { return .Some("--wait and --wait-until require fetch") }
@@ -147,11 +154,11 @@ priv fn page_usage_error(o: Options) -> Option<str> {
     if o.screenshot is .Some(_) && o.command != "fetch" { return .Some("--screenshot requires fetch") }
     if wait_usage_error(o) is .Some(reason) { return .Some(reason) }
     if o.eval is .Some(expression) {
-        if !o.trusted_scripts { return .Some("--eval requires --trusted-scripts") }
+        if !o.trusted_scripts && o.trusted_origin is .None { return .Some("--eval requires --trusted-scripts or --trusted-origin") }
         if expression.trim().is_empty() { return .Some("--eval requires an expression") }
-        if dump_mode(o) != "html" || o.selector is .Some(_) || o.screenshot is .Some(_) {
-            return .Some("--eval cannot be used with --dump, --selector or --screenshot")
-        }
+        if dump_mode(o) != "html" || o.screenshot is .Some(_) { return .Some("--eval cannot be used with --dump or --screenshot") }
+        // Scripts from stdin finish before a selector could be waited for.
+        if o.trusted_scripts && o.selector is .Some(_) { return .Some("--eval cannot be used with --trusted-scripts and --selector") }
     }
     .None
 }
@@ -159,7 +166,10 @@ priv fn page_usage_error(o: Options) -> Option<str> {
 /// Scripts get only one literal loopback origin. A host name would leave the choice of server to DNS.
 priv fn trusted_usage_error(o: Options) -> Option<str> {
     let .Some(origin) = o.trusted_origin else { return .None }
-    if o.command != "serve" { return .Some("--trusted-origin requires serve") }
+    let takers: Vec<str> = ["fetch", "scrape", "mcp", "serve", "webdriver", "worker"]
+    if !takers.contains(o.command) { return .Some("--trusted-origin requires fetch, scrape, mcp, serve, webdriver or worker") }
+    // --file is fine. It prints only status lines, so it never runs scripts.
+    if o.trusted_scripts || o.urls.contains("-") { return .Some("--trusted-origin cannot be used with stdin or --trusted-scripts") }
     if !o.allow_private_network { return .Some("--trusted-origin requires --allow-private-network") }
     let invalid = "--trusted-origin must be http://127.0.0.1:PORT"
     let raw = origin.strip_prefix("http://127.0.0.1:") catch { NotFound => return .Some(invalid) }
@@ -169,12 +179,17 @@ priv fn trusted_usage_error(o: Options) -> Option<str> {
 }
 
 test "scripts can be trusted only for one literal loopback origin" {
-    assert line_error("serve --allow-private-network --trusted-origin http://127.0.0.1:8080")? is .None
-    for line in ["serve --trusted-origin http://127.0.0.1:8080", "webdriver --allow-private-network --trusted-origin http://127.0.0.1:8080", "fetch --allow-private-network --trusted-origin http://127.0.0.1:8080 url"] {
-        assert line_error(line)? is .Some(_)
+    for line in ["serve", "webdriver", "worker", "mcp", "fetch url", "scrape a b", "fetch --eval 1 --selector p url", "scrape --eval 1 url", "fetch --file - --concurrency 2", "fetch --wait 1 --selector p --screenshot f url"] {
+        assert line_error("$line --allow-private-network --trusted-origin http://127.0.0.1:8080")? is .None
+        assert line_error("$line --trusted-origin http://127.0.0.1:8080")? is .Some(_)
+    }
+    for line in ["worker url", "identity list", "fetch -", "fetch --file f --eval 1", "fetch --trusted-scripts -", "fetch --trusted-scripts url", "scrape --eval 1 --dump html url", "fetch --eval 1 --dump text url", "scrape --wait 1 url"] {
+        assert line_error("$line --allow-private-network --trusted-origin http://127.0.0.1:8080")? is .Some(_)
     }
     for origin in ["http://127.0.0.1", "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:080", "http://127.0.0.1:80/", "https://127.0.0.1:80", "http://localhost:80", "http://[::1]:80", "http://127.0.0.1:80@evil.test", "http://127.0.0.1.evil.test:80", "*"] {
-        assert line_error("serve --allow-private-network --trusted-origin $origin")? is .Some(_)
+        for line in ["serve", "webdriver", "worker", "mcp", "fetch url", "scrape url"] {
+            assert line_error("$line --allow-private-network --trusted-origin $origin")? is .Some(_)
+        }
     }
 }
 
@@ -190,9 +205,9 @@ pub fn usage_error(o: Options) -> Option<str> {
     if o.http || o.slim { return .Some("--http and --slim require mcp") }
     if o.file is .Some(_) {
         if o.command != "fetch" || !o.urls.is_empty() { return .Some("--file requires fetch without a URL") }
-        if (dump_mode(o) != "html" && dump_mode(o) != "original") || o.output is .Some(_) || o.base_url is .Some(_) ||
+        if (dump_mode(o) != "html" && dump_mode(o) != "original") || o.eval is .Some(_) || o.base_url is .Some(_) ||
             o.selector is .Some(_) || o.screenshot is .Some(_) || o.wait is .Some(_) || o.wait_until is .Some(_) {
-            return .Some("--file prints only status lines, so page and output options do not apply")
+            return .Some("--file prints only status lines, so page options do not apply")
         }
     } else if o.urls.is_empty() || (o.command == "fetch" && o.urls.len() != 1) {
         return .Some("fetch requires one URL or -, scrape requires one or more URLs")
@@ -208,7 +223,12 @@ pub fn usage_error(o: Options) -> Option<str> {
         return .Some("unknown --dump mode")
     }
     if page_usage_error(o) is .Some(reason) { return .Some(reason) }
+    if o.format is .Some(format) {
+        if o.command != "scrape" || o.dump is .Some(_) { return .Some("--format requires scrape without --dump") }
+        if format != "json" && format != "text" { return .Some("--format must be json or text") }
+    }
     if o.command == "scrape" {
+        if o.eval is .Some(_) && o.dump is .Some(_) { return .Some("--eval cannot be used with --dump") }
         if o.output is .Some(_) { return .Some("--output requires fetch") }
         if o.urls.contains("-") { return .Some("stdin requires fetch") }
     }
@@ -282,6 +302,15 @@ test "waiting applies to one fetched page without scripts" {
         assert line_error(line)? is .None
     }
     for line in ["fetch --wait 301 url", "fetch --wait-until idle url", "fetch --wait 1 --dump original url", "scrape --wait 1 url", "fetch --file f --wait 1", "mcp --wait-until load", "fetch --trusted-scripts --wait 1 -"] {
+        assert line_error(line)? is .Some(_)
+    }
+}
+
+test "only the scrape report has a format" {
+    for line in ["scrape url", "scrape --format json url", "scrape --format text url", "scrape --dump text url"] {
+        assert line_error(line)? is .None
+    }
+    for line in ["scrape --format xml url", "scrape --format json --dump text url", "fetch --format json url", "fetch --file f --format json", "mcp --format json"] {
         assert line_error(line)? is .Some(_)
     }
 }

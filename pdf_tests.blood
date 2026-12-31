@@ -1,0 +1,167 @@
+namespace ichor
+
+/// The whole file as text, with compressed streams unpacked and other bytes above ASCII shown as "?".
+priv fn pdf_plain(file: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < file.len() {
+        let rest = file[at..file.len()]
+        if rest.len() > 7 && rest[0..7].eq(b"stream\n") && !out.ends_with("end") {
+            let size = pdf_length(out)
+            let packed = file[at + 7..at + 7 + size]
+            let data = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options {}) catch { e => return "damaged stream: $e" }
+            for c in data { out.push(if c >= 32 && c < 127 || c == 10 { std.text.from_utf8_lossy([c]) } else { "?" }) }
+            at += 7 + size
+            continue
+        }
+        let c = file[at]
+        out.push(if c >= 32 && c < 127 || c == 10 { std.text.from_utf8_lossy([c]) } else { "?" })
+        at += 1
+    }
+    out
+}
+
+/// The last /Length written so far, which belongs to the stream about to start.
+priv fn pdf_length(text: str) -> u64 {
+    let from = if text.len() > 400 { text.len() - 400 } else { 0 }
+    let parts = css_split(text[from..text.len()], " ")
+    let i = parts.len()
+    while i > 1 { i -= 1; if parts[i - 1] == "/Length" { return std.num.parse_u64(parts[i]) ?? 0 } }
+    0
+}
+
+priv fn printed(source: str, args: str) -> str {
+    let parsed = std.json.Value.parse(args) catch { std.json.Bad { .. } => return "bad arguments" }
+    match mcp_pdf_with(source, parsed) { .Ok(file) => pdf_plain(file), .Err(why) => "error: $why" }
+}
+
+priv fn pdf_times(text: str, part: str) -> u64 { (text.len() - text.replace(part, "").len()) / part.len() }
+
+/// The glyphs of a word in the regular face, as they appear in a page's commands.
+priv fn pdf_word(word: str) -> str {
+    let .Some(faces) = faces_new() else { return "no fonts" }
+    let out = ""
+    for ch in word.chars() { let c: u32 = ch; if faces.glyph(0, c) is .Some(found) { pdf_push_hex(mut out, found.1.to_u32().to_u64()) } }
+    out
+}
+
+test "a PDF is well formed and every offset in its table is right" {
+    let .Ok(file) = mcp_pdf_with("<title>Tea & (cake) é</title><h1>One</h1><p>two <b>three</b> <code>four</code>", .Null) else { assert false; return }
+    let bytes = file.view_of()
+    assert bytes[0..9].eq(b"%PDF-1.4\n") && bytes[bytes.len() - 6..bytes.len()].eq(b"%%EOF\n")
+    let text = pdf_plain(file)
+    let table = text[text.find("xref\n")?..text.len()].clone()
+    let rows = css_split(table, "\n")
+    let count = std.num.parse_u64(css_split(rows[1], " ")[1])?
+    assert count > 10
+    for i in 1..count {
+        let at = std.num.parse_u64(css_split(rows[2 + i], " ")[0])?
+        let want = std.bytes.of_str("$i 0 obj\n")
+        assert bytes[at..at + want.len()].eq(want)
+    }
+    let start = std.num.parse_u64(rows[rows.len() - 2])?
+    assert bytes[start..start + 5].eq(b"xref\n")
+    assert text.contains("/Title <FEFF00540065006100200026002000280063")
+    assert pdf_times(text, "/FontFile2") == 3 && pdf_times(text, "/Type /Page ") == 1
+}
+
+test "a PDF holds real text in reading order with its characters" {
+    let text = printed("<p>Hello world</p>", "{}")
+    assert text.contains("<${pdf_word("Hello world")}> Tj")
+    assert text.contains("<${pdf_word("H")}> <0048>") && text.contains("<${pdf_word("w")}> <0077>")
+    // A character without a glyph is drawn as a box and can still be copied.
+    let missing = printed("<p>日😀</p>", "{}")
+    assert missing.contains("/ActualText <FEFF65E5>") && missing.contains("/ActualText <FEFFD83DDE00>")
+}
+
+test "PDF paper, orientation and scale follow the options" {
+    assert printed("x", "{}").contains("/MediaBox [0 0 612 792]")
+    assert printed("x", "{\"landscape\":true}").contains("/MediaBox [0 0 792 612]")
+    assert printed("x", "{\"paper_width\":4,\"paper_height\":6.5}").contains("/MediaBox [0 0 288 468]")
+    // 7.7 inches for 1280 pixels, from the top left margin corner.
+    assert printed("x", "{}").contains("0.4331 0 0 -0.4331 28.8 763.2 cm")
+    assert printed("x", "{\"scale\":0.5,\"margin_left\":0.8,\"margin_top\":1}").contains("0.2053 0 0 -0.2053 57.6 720 cm")
+    // Content wider than the viewport shrinks the page instead of being cut.
+    assert printed("<style>body{margin:0}</style><hr style='margin:0;width:2558px'>", "{}").contains("0.2166 0 0 -0.2166 28.8 763.2 cm")
+}
+
+test "PDF options outside their limits are errors" {
+    for bad in ["{\"scale\":5}", "{\"scale\":0}", "{\"scale\":\"1\"}", "{\"scale\":null}", "{\"paper_width\":0}", "{\"paper_height\":201}", "{\"paper_width\":-1}",
+        "{\"margin_left\":9}", "{\"margin_top\":-1}", "{\"margin_top\":1e308,\"margin_bottom\":1e308}", "{\"landscape\":1}", "{\"print_background\":\"yes\"}"] {
+        assert printed("x", bad).starts_with("error: ")
+    }
+    assert cdp_pdf("x", 0, 10, .Null).is_err() && cdp_pdf("x", 20_000, 10, .Null).is_err()
+    for bad in ["{\"displayHeaderFooter\":true}", "{\"preferCSSPageSize\":true}", "{\"pageRanges\":\"9\"}", "{\"pageRanges\":\"0\"}", "{\"pageRanges\":\"2-1\"}",
+        "{\"pageRanges\":\"-\"}", "{\"pageRanges\":\"1,,2\"}", "{\"pageRanges\":\"x\"}", "{\"pageRanges\":7}", "{\"pageRanges\":\"99999999999999999999\"}"] {
+        assert cdp_pdf("x", 1280, 720, std.json.Value.parse(bad)?).is_err()
+    }
+}
+
+test "PDF backgrounds are printed only on request" {
+    let page = "<body style='background:#00ff00'><p style='background:#ff0000;border:2px solid #0000ff'>x</p>"
+    let plain = printed(page, "{}")
+    assert !plain.contains("1 0 0 rg") && !plain.contains("0 1 0 rg") && plain.contains("0 0 1 rg")
+    let full = printed(page, "{\"print_background\":true}")
+    assert full.contains("1 0 0 rg") && full.contains("0 1 0 rg") && full.contains("0 0 1 rg")
+}
+
+test "PDF pages use print styles" {
+    let page = "<style>@media screen{b{display:none}}@media print and (min-width:100px){i{display:none}}@media not screen{u{display:none}}</style><style media=print>s{display:none}</style><style media=screen>*{display:none}</style><b>AA</b><i>BB</i><u>CC</u><s>DD</s>"
+    let text = printed(page, "{}")
+    assert pdf_times(text, " Tj") == 1 && !text.contains("damaged")
+    assert pdf_media("<p>@media screen</p><STYLE Media='Print'>é@MEDIA only screen{a{b:c}} screen</sTYLE> print é") ==
+        "<p>@media screen</p><STYLE media='all'>é@MEDIA only print{a{b:c}} screen</sTYLE> print é"
+    for odd in ["", "<style", "<style>", "<style>@media", "<style>@media print", "<style media", "é<style>@media é{", "<style></style><style>@media print{"] {
+        assert pdf_media(odd).len() <= odd.len()
+    }
+}
+
+test "long pages split between lines and page ranges select pages" {
+    let page = "<style>body{margin:0}p{margin:0;height:30px;font:20px/30px sans-serif}</style>${"<p>Mg</p>".repeat(200)}"
+    let .Ok(done) = page_layout(page, 1280, 720) else { assert false; return }
+    let fixed: Vec<bool> = Vec.filled(done.l.styles.len(), false)
+    let .Ok(starts) = done.l.pdf_breaks(fixed, 6000.0, 1000.0) else { assert false; return }
+    assert starts.len() > 6
+    for item in done.l.items {
+        if !(item.kind is .Text) { continue }
+        let .Some((top, bottom)) = done.l.pdf_span(item) else { continue }
+        for start in starts { assert start <= top || start >= bottom }
+    }
+    for i in 1..starts.len() { assert starts[i] > starts[i - 1] && starts[i] - starts[i - 1] <= 1000.0 }
+    // 6000 pixels at 1695.6 per page.
+    let word = "<${pdf_word("Mg")}> Tj"
+    let all = printed(page, "{}")
+    assert pdf_times(all, "/Type /Page ") == 4 && all.contains("/Count 4 ") && pdf_times(all, word) == 200
+    let some = std.json.Value.parse("{\"pageRanges\":\" 1 , 3- ,1-1\"}")?
+    let .Ok(file) = cdp_pdf(page, 1280, 720, some) else { assert false; return }
+    assert pdf_times(pdf_plain(file), "/Type /Page ") == 3
+}
+
+test "boxes with a fixed position repeat on every PDF page" {
+    let text = printed("<div style='position:fixed;top:0'><p>Top</p></div><p style='height:4000px'>Once</p>", "{}")
+    assert pdf_times(text, "/Type /Page ") == 3
+    assert pdf_times(text, "<${pdf_word("Top")}> Tj") == 3 && pdf_times(text, "<${pdf_word("Once")}> Tj") == 1
+}
+
+test "PDF pictures keep their transparency and are stored once" {
+    let dot = "<svg style='position:fixed' width=4 height=4><circle cx=2 cy=2 r=1 fill=red /></svg>"
+    let text = printed("$dot<div style='height:4000px'></div><img alt='No picture' style='width:90px;height:40px' src='https://example.com/a.png'>", "{}")
+    assert pdf_times(text, " Do Q") == 3 && pdf_times(text, "/ColorSpace /DeviceRGB") == 1 && pdf_times(text, "/ColorSpace /DeviceGray") == 1
+    assert text.contains("<${pdf_word("No picture")}> Tj") && !text.contains("example.com")
+}
+
+test "hidden content stays out of a PDF and see-through content keeps its strength" {
+    let text = printed("<p style='visibility:hidden'>a</p><p style='opacity:0'>b</p><p style='display:none'>c</p><p style='opacity:.5'>D</p>", "{}")
+    assert pdf_times(text, " Tj") == 1 && text.contains("/A128 gs") && text.contains("/A128 << /ca 0.502 >>")
+}
+
+test "PDF size and page count are bounded" {
+    assert printed("<div style='height:900000px'></div>".repeat(3), "{}") == "error: PDF would have more than 1000 pages"
+    assert printed("<div>".repeat(300), "{}").starts_with("error: ")
+    assert !printed("<p style='position:absolute;left:1e30px;top:1e30px;font-size:1e30px'>x</p>", "{}").starts_with("error: ")
+}
+
+test "PDF numbers have no exponent" {
+    assert pdf_text_number(0.0) == "0" && pdf_text_number(-0.00001) == "0" && pdf_text_number(1.5) == "1.5" && pdf_text_number(-0.4331) == "-0.4331"
+    assert pdf_text_number(12.0305) == "12.0305" && pdf_text_number(1e300) == "0" && pdf_text_number(0.0 / 0.0) == "0"
+}

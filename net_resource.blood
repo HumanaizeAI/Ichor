@@ -20,7 +20,7 @@ priv fn resource_url(base: str, target: str) -> Result<str, str> {
 
 /// One GET without cookies. A redirect is an error, so the checked origin is the only one contacted.
 priv fn read_resource(s: Session, url: str) -> Result<str, str> needs { http.Client, std.sys.Clock } {
-    let response = send(s, url, .None)?
+    let response = send(s, url, .None, true)?
     if http.is_redirect(response.status) { return .Err("resource redirect blocked") }
     if !response.is_ok() { return .Err("HTTP status ${response.status}") }
     if !is_decoded(response) { return .Err("unsupported content encoding") }
@@ -30,12 +30,14 @@ priv fn read_resource(s: Session, url: str) -> Result<str, str> needs { http.Cli
 
 /// Loads a same-origin resource for a page whose scripts the user trusts.
 /// Only live/resource.blood calls it, so the normal build never does.
+/// `headers` are the CDP client's own and go only to that one origin.
 /// `allow_private` must be the user's --allow-private-network flag. Even when set, only `base`'s loopback origin is contacted.
-priv fn load_resource(base: str, target: str, allow_private: bool) -> Result<str, str>
+priv fn load_resource(base: str, target: str, allow_private: bool, agent: str = "ichor/0.1.0", headers: Vec<(str, str)> = []) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let url = resource_url(base, target)?
+    check_headers(headers)?
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
     provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
-        read_resource(Session { user_agent: "ichor/0.1.0", began: std.sys.Clock.now(), timeout: RESOURCE_TIMEOUT }, url)
+        read_resource(Session { user_agent: agent.clone(), began: std.sys.Clock.now(), timeout: RESOURCE_TIMEOUT, headers: headers.clone() }, url)
     }
 }

@@ -6,7 +6,7 @@ priv const MCP_MAX_CONNECTIONS: u64 = 64
 /// Parsed pages kept for all clients together. The page in use is kept whatever its size.
 priv const MCP_MAX_PARSED: u64 = 64 * 1024 * 1024
 
-/// Each client gets its own page, history and refs, reachable only through its random ID.
+/// Each client gets its own tabs, cookies and refs, reachable only through its random ID.
 priv struct McpClient {
     id: str
     used: u64
@@ -14,7 +14,7 @@ priv struct McpClient {
 }
 
 priv struct McpClients {
-    allow_private: bool
+    policy: BrowserPolicy
     slim: bool
     list: Vec<McpClient> = []
 }
@@ -70,7 +70,10 @@ priv fn mcp_is_initialize(message: std.json.Value) -> bool {
 priv fn mcp_open(mut clients: McpClients, message: std.json.Value) -> http.Response
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if clients.list.len() >= MCP_MAX_SESSIONS { return mcp_refuse(503, "too many sessions") }
-    let session = McpSession { allow_private: clients.allow_private, slim: clients.slim }
+    let session = match move mcp_session(clients.policy, clients.slim) {
+        .Ok(ready) => ready,
+        .Err(reason) => return mcp_refuse(500, reason),
+    }
     let reply = mcp_message(mut session, message) ?? ""
     if !reply.contains("\"result\":{\"protocolVersion\"") { return mcp_json(400, reply) }
     let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return mcp_refuse(500, "random source failed") }
@@ -79,27 +82,41 @@ priv fn mcp_open(mut clients: McpClients, message: std.json.Value) -> http.Respo
     mcp_json(200, reply).with_header("Mcp-Session-Id", id)
 }
 
-/// Drops the parsed pages used longest ago until the rest fit. Their next read parses again.
+/// Drops parsed pages until the rest fit, from the client used longest ago first. Their next read
+/// parses again. The current client's active tab is kept whatever its size.
 priv fn mcp_trim(mut clients: McpClients, current: u64, budget: u64) {
     while true {
         let total: u64 = 0
-        let oldest = current
+        let oldest: Option<(u64, u64)> = .None
         for i in 0..clients.list.len() {
-            if clients.list[i].session.parsed is .Some(parsed) {
+            for t in 0..clients.list[i].session.tabs.len() {
+                let .Some(parsed) = clients.list[i].session.tabs[t].parsed else { continue }
                 total += parsed.cost
-                if i != current && (oldest == current || clients.list[i].used < clients.list[oldest].used) { oldest = i }
+                if i == current && t == clients.list[i].session.active { continue }
+                let older = if oldest is .Some(best) { clients.list[i].used < clients.list[best.0].used } else { true }
+                if older { oldest = .Some((i, t)) }
             }
         }
-        if total <= budget || oldest == current { return }
-        clients.list[oldest].session.parsed = .None
+        let .Some((i, t)) = oldest else { return }
+        if total <= budget { return }
+        clients.list[i].session.tabs[t].parsed = .None
     }
+}
+
+/// Removes a client and ends its script sessions.
+priv fn mcp_leave(mut clients: McpClients, at: u64) {
+    let gone = clients.list.remove(at) catch { NotFound => return }
+    mcp_end(mut gone.session)
 }
 
 priv fn mcp_respond(mut clients: McpClients, req: http.Request) -> http.Response
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if mcp_guard(req) is .Some(refusal) { return refusal.clone() }
     let now = std.sys.Clock.now()
-    clients.list.retain { c => now - c.used < MCP_IDLE_NS }
+    let i: u64 = 0
+    while i < clients.list.len() {
+        if now - clients.list[i].used < MCP_IDLE_NS { i += 1 } else { mcp_leave(mut clients, i) }
+    }
     let id = req.header("Mcp-Session-Id") ?? ""
     let at = clients.list.len()
     for i in 0..clients.list.len() { if clients.list[i].id == id { at = i } }
@@ -107,7 +124,7 @@ priv fn mcp_respond(mut clients: McpClients, req: http.Request) -> http.Response
     if req.method() is .Delete {
         if id.is_empty() { return mcp_refuse(400, "Mcp-Session-Id is required") }
         if !found { return mcp_refuse(404, "unknown session") }
-        let _ = clients.list.remove(at) catch { NotFound => return mcp_refuse(404, "unknown session") }
+        mcp_leave(mut clients, at)
         return http.Response.no_content()
     }
     let kind = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
@@ -131,14 +148,14 @@ priv fn mcp_respond(mut clients: McpClients, req: http.Request) -> http.Response
     }
 }
 
-priv fn mcp_clients(allow_private: bool, slim: bool) -> std.sync.Shared<std.sync.Mutex<McpClients>> {
-    std.sync.Shared.new_mutex<McpClients>(McpClients { allow_private, slim })
+priv fn mcp_clients(policy: BrowserPolicy, slim: bool) -> std.sync.Shared<std.sync.Mutex<McpClients>> {
+    std.sync.Shared.new_mutex<McpClients>(McpClients { policy: BrowserPolicy { allow_private: policy.allow_private, trusted: policy.trusted.clone() }, slim })
 }
 
 /// The server handles one request at a time, so the lock is never contended.
-priv layer McpHttpApp(allow_private: bool, slim: bool): http.App
+priv layer McpHttpApp(policy: BrowserPolicy, slim: bool): http.App
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let state: std.sync.Shared<std.sync.Mutex<McpClients>> = mcp_clients(allow_private, slim)
+    let state: std.sync.Shared<std.sync.Mutex<McpClients>> = mcp_clients(policy, slim)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/mcp", 1)?
         b.add(.Delete, "/mcp", 2)?
@@ -152,7 +169,7 @@ priv layer McpHttpApp(allow_private: bool, slim: bool): http.App
 }
 
 /// Serves MCP at http://127.0.0.1:PORT/mcp until the process is stopped. Port 0 picks a free one.
-priv fn mcp_http(port: u16, allow_private: bool, slim: bool) -> u8
+priv fn mcp_http(port: u16, policy: BrowserPolicy, slim: bool) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     try {
         let listener = http.listen_on(http.LOOPBACK, port)?
@@ -163,7 +180,7 @@ priv fn mcp_http(port: u16, allow_private: bool, slim: bool) -> u8
             config: http.Config { max_body: MCP_MAX_LINE },
             max_conns: MCP_MAX_CONNECTIONS,
         }
-        provide { McpHttpApp(allow_private, slim) } {
+        provide { McpHttpApp(policy, slim) } {
             http.serve_on(listener, options, |_| http.TickAction.Continue)?
         }
         0

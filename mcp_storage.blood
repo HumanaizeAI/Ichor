@@ -1,0 +1,210 @@
+namespace ichor
+
+/// Tool objects for tools/list, without the enclosing array.
+priv const MCP_STORAGE_TOOLS: str = r#"{"name":"browser_get_cookies","description":"List this session's cookies, one JSON object per line, HttpOnly ones included.","inputSchema":{"type":"object","properties":{"domain":{"type":"string","description":"Only cookies of this exact host (default: all)"}}}},
+{"name":"browser_set_cookie","description":"Add or replace a cookie in this session. It is sent only to the exact host given, not to its subdomains.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"domain":{"type":"string","description":"Host such as example.com. A leading dot is ignored"},"path":{"type":"string","description":"default '/'"},"secure":{"type":"boolean","description":"Send over HTTPS only"},"http_only":{"type":"boolean"}},"required":["name","value","domain"]}},
+{"name":"browser_clear_cookies","description":"Delete every cookie in this session. Web storage stays.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_storage_state","description":"Export this session's cookies and web storage as JSON for browser_set_storage_state. It contains secrets.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_set_storage_state","description":"Merge exported cookies and web storage into this session. An invalid state changes nothing.","inputSchema":{"type":"object","properties":{"state":{"type":"object","description":"{cookies: [...], origins: [{origin, localStorage: [[name, value], ...], sessionStorage: [[name, value], ...]}]}"}},"required":["state"]}}"#
+
+priv const BAD_ORIGIN: str = "Storage origins must be canonical http(s) origins without paths or credentials"
+
+/// A cookie from the user, checked and ready for `store_cookie`.
+priv struct UserCookie {
+    url: std.url.Url
+    header: str
+}
+
+/// A string argument, which may be empty.
+priv fn storage_text(args: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = args.get_view(key) else { return .None }
+    value.as_str()
+}
+
+/// An optional member under either of two names. JSON null counts as absent.
+priv fn storage_either(args: std.json.Value, key: str, other: str) -> Option<view std.json.Value> from { args } {
+    if args.get_view(key) is .Some(value) { if !value.is_null() { return .Some(value) } }
+    if args.get_view(other) is .Some(value) { if !value.is_null() { return .Some(value) } }
+    .None
+}
+
+priv fn storage_flag(args: std.json.Value, key: str, other: str) -> Result<bool, str> {
+    let .Some(value) = storage_either(args, key, other) else { return .Ok(false) }
+    let .Some(flag) = value.as_bool() else { return .Err("$key must be true or false") }
+    .Ok(flag)
+}
+
+/// The URL of a cookie's host, or `None` unless `domain` is a plain host name or address.
+priv fn cookie_host(domain: str) -> Option<std.url.Url> {
+    let name = if domain.starts_with(".") { domain[1..domain.len()].clone() } else { domain.clone() }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' { return .None }
+    }
+    let url = std.url.parse("https://$name/") catch { std.Malformed { .. } => return .None }
+    // The parser drops the default port, so look for one in the text as well.
+    if url.host.is_empty() || url.port is .Some(_) || (name.contains(":") && !name.ends_with("]")) { return .None }
+    .Some(url)
+}
+
+/// Turns a JSON cookie into the Set-Cookie value a server would send for it.
+priv fn user_cookie(args: std.json.Value, now: i64) -> Result<UserCookie, str> {
+    let .Some(name) = storage_text(args, "name") else { return .Err("Missing name parameter") }
+    let .Some(value) = storage_text(args, "value") else { return .Err("Missing value parameter") }
+    let .Some(domain) = storage_text(args, "domain") else { return .Err("Missing domain parameter") }
+    let path = "/"
+    if storage_either(args, "path", "path") is .Some(given) {
+        let .Some(text) = given.as_str() else { return .Err("path must be a string") }
+        path = text.clone()
+    }
+    // Without these checks one field could add attributes to the cookie or be cut short.
+    if name.contains("=") || name.contains(";") || name != name.trim() { return .Err("invalid cookie name") }
+    if value.contains(";") || value != value.trim() { return .Err("invalid cookie value") }
+    if !path.starts_with("/") || path.contains(";") || path.contains("?") || path.contains("#") || path != path.trim() || path.len() > 1024 {
+        return .Err("path must start with / and have no query")
+    }
+    let .Some(url) = cookie_host(domain) else { return .Err("domain must be a host name or address") }
+    let header = "$name=$value; Path=$path"
+    if storage_flag(args, "secure", "secure")? { header.push("; Secure") }
+    if storage_flag(args, "http_only", "httpOnly")? { header.push("; HttpOnly") }
+    if storage_either(args, "same_site", "sameSite") is .Some(given) {
+        let site = given.as_str() ?? ""
+        if site != "Strict" && site != "Lax" && site != "None" { return .Err("same_site must be Strict, Lax or None") }
+        header.push("; SameSite=$site")
+    }
+    if storage_either(args, "expires", "expires") is .Some(given) {
+        let .Some(at) = given.as_f64() else { return .Err("expires must be Unix seconds") }
+        // Playwright writes -1 for a cookie that lasts as long as the session.
+        if at != -1.0 {
+            if !(at >= 0.0 && at < 1.0e12) { return .Err("expires must be Unix seconds") }
+            header.push("; Max-Age=${at.to_i64() - now}")
+        }
+    }
+    // The jar knows the remaining rules, such as valid characters and the __Host- prefix.
+    let trial = Cookies { key: std.crypto.SipKey.from_bytes([0; 16]) }
+    if !store_cookie(mut trial, url, header, now) { return .Err("invalid cookie") }
+    .Ok(UserCookie { url, header })
+}
+
+priv fn cookie_lines(c: Cookies, host: Option<str>, now: i64) -> str {
+    let lines: Vec<str> = []
+    for h in c.hosts {
+        if host is .Some(only) { if h.host != only { continue } }
+        for cookie in host_cookies(h, now) { lines.push("${cookie_fields(h.host, cookie)}}") }
+    }
+    if lines.is_empty() { "No cookies." } else { std.text.join(lines, "\n") }
+}
+
+/// An open JSON object, so the storage state can add its two extra members.
+priv fn cookie_fields(host: str, cookie: http.StoredCookie) -> str {
+    "{\"name\":${std.json.encode(cookie.name)},\"value\":${std.json.encode(cookie.value)},\"domain\":${std.json.encode(host)},\"path\":${std.json.encode(cookie.path)},\"secure\":${cookie.secure},\"http_only\":${cookie.http_only}"
+}
+
+priv fn pairs_json(pairs: Vec<(str, str)>) -> str {
+    let items: Vec<str> = []
+    for pair in pairs { items.push("[${std.json.encode(pair.0)},${std.json.encode(pair.1)}]") }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn storage_state(c: Cookies, now: i64) -> Result<str, str> {
+    let cookies: Vec<str> = []
+    for h in c.hosts {
+        for cookie in host_cookies(h, now) {
+            let expires = if cookie.expires_at is .Some(at) { "$at" } else { "null" }
+            cookies.push("${cookie_fields(h.host, cookie)},\"same_site\":\"${same_site_name(cookie)}\",\"expires\":$expires}")
+        }
+    }
+    let origins: Vec<str> = []
+    for entry in c.storage {
+        // A page that removed all its items leaves an entry without data.
+        if entry.local.is_empty() && entry.session.is_empty() { continue }
+        origins.push("{\"origin\":${std.json.encode(entry.origin)},\"localStorage\":${pairs_json(entry.local)},\"sessionStorage\":${pairs_json(entry.session)}}")
+    }
+    let raw = "{\"cookies\":[${std.text.join(cookies, ",")}],\"origins\":[${std.text.join(origins, ",")}]}"
+    let text = std.json.format_pretty(raw) catch { _ => return .Err("could not write the storage state") }
+    .Ok(text)
+}
+
+priv fn storage_pairs(origin: std.json.Value, key: str) -> Result<Vec<(str, str)>, str> {
+    let bad = "Invalid storage origins: $key must be a list of [name, value] string pairs"
+    let pairs: Vec<(str, str)> = []
+    let .Some(list) = origin.get_view(key) else { return .Ok(pairs) }
+    if !list.is_array() { return .Err(bad) }
+    for i in 0..list.len() {
+        let .Some(pair) = list.at_view(i) else { break }
+        if !pair.is_array() || pair.len() != 2 { return .Err(bad) }
+        let name: Option<str> = if pair.at_view(0) is .Some(part) { part.as_str() } else { .None }
+        let value: Option<str> = if pair.at_view(1) is .Some(part) { part.as_str() } else { .None }
+        if name is .None || value is .None { return .Err(bad) }
+        pairs.push((name ?? "", value ?? ""))
+    }
+    .Ok(pairs)
+}
+
+/// Checks the whole state first, so a mistake anywhere leaves the session as it was.
+priv fn restore_state(mut c: Cookies, state: std.json.Value, now: i64) -> Result<str, str> {
+    let cookies: Vec<UserCookie> = []
+    if state.get_view("cookies") is .Some(list) {
+        if !list.is_array() { return .Err("cookies must be an array") }
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { break }
+            if storage_text(item, "name") is .None || storage_text(item, "value") is .None || storage_text(item, "domain") is .None {
+                return .Err("Each cookie requires string name, value and domain fields")
+            }
+            match move user_cookie(item, now) {
+                .Ok(cookie) => { cookies.push(move cookie) },
+                .Err(reason) => return .Err("cookie ${cookies.len() + 1}: $reason"),
+            }
+        }
+    }
+    // Merged on a copy, because the size limit can fail after some origins fit.
+    let merged = Cookies { key: c.key, storage: c.storage.clone() }
+    let entries: u64 = 0
+    if state.get_view("origins") is .Some(list) {
+        if !list.is_array() { return .Err("Invalid storage origins: expected an array") }
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { break }
+            let .Some(origin) = storage_text(item, "origin") else { return .Err("Invalid storage origins: missing field `origin`") }
+            let url = std.url.parse(origin) catch { std.Malformed { .. } => return .Err(BAD_ORIGIN) }
+            if (url.scheme != "http" && url.scheme != "https") || url.origin() != origin { return .Err(BAD_ORIGIN) }
+            let local = storage_pairs(item, "localStorage")?
+            let session = storage_pairs(item, "sessionStorage")?
+            entries += local.len() + session.len()
+            merge_storage(mut merged, OriginStorage { origin: origin.clone(), local, session })?
+        }
+    }
+    c.storage = move merged.storage
+    for cookie in cookies { let _ = store_cookie(mut c, cookie.url, cookie.header, now) }
+    .Ok("Restored $entries web storage entries; processed ${cookies.len()} cookie entries.")
+}
+
+/// Runs one storage tool on the caller's own session. No page has to be open.
+priv fn mcp_storage_tool(mut c: Cookies, name: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Clock } {
+    let now = wall_seconds()
+    if name == "browser_get_cookies" {
+        let .Some(given) = storage_either(args, "domain", "domain") else { return .Ok(cookie_lines(c, .None, now)) }
+        let .Some(domain) = given.as_str() else { return .Err("domain must be a string") }
+        let .Some(url) = cookie_host(domain) else { return .Ok("No cookies.") }
+        return .Ok(cookie_lines(c, .Some(url.host.clone()), now))
+    }
+    if name == "browser_set_cookie" {
+        let cookie = match move user_cookie(args, now) {
+            .Ok(ready) => ready,
+            .Err(reason) => return .Err(reason),
+        }
+        let _ = store_cookie(mut c, cookie.url, cookie.header, now)
+        return .Ok("Set cookie ${storage_text(args, "name") ?? ""} on ${storage_text(args, "domain") ?? ""}${storage_text(args, "path") ?? "/"}")
+    }
+    if name == "browser_clear_cookies" {
+        c.hosts = []
+        return .Ok("Cleared all cookies.")
+    }
+    if name == "browser_storage_state" { return storage_state(c, now) }
+    if name == "browser_set_storage_state" {
+        if args.get_view("state") is .Some(state) {
+            if state is .Object { .. } { return restore_state(mut c, state, now) }
+        }
+        return .Err("Missing state object")
+    }
+    .Err("Unknown tool: $name")
+}

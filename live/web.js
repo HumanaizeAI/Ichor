@@ -66,16 +66,23 @@ function settle() {
 }
 
 class Event {
-  #type; #bubbles; #cancelable; #prevented = false;
+  #type; #bubbles; #cancelable; #composed; #prevented = false;
   target = null; currentTarget = null; eventPhase = 0; isTrusted = false; timeStamp = clock;
   constructor(type, init = {}) {
     this.#type = `${type}`;
     this.#bubbles = !!init?.bubbles;
     this.#cancelable = !!init?.cancelable;
+    this.#composed = !!init?.composed;
   }
   get type() { return this.#type; }
   get bubbles() { return this.#bubbles; }
   get cancelable() { return this.#cancelable; }
+  /** Whether it leaves shadow trees, as the user's own input always does. */
+  get composed() { return this.#composed || this.isTrusted && USER_INPUT.test(this.#type); }
+  composedPath() {
+    const near = shadowsAround(this.currentTarget);
+    return (paths.get(this) ?? []).filter(n => shadowsAround(n).every(s => near.includes(s) || !closed.has(s)));
+  }
   get defaultPrevented() { return this.#prevented; }
   preventDefault() { if (this.#cancelable) this.#prevented = true; }
   stopPropagation() { this.cancelBubble = true; }
@@ -90,6 +97,8 @@ class ErrorEvent extends Event {
   constructor(type, init) { super(type, init); this.message = init?.message ?? ''; this.error = init?.error ?? null; }
 }
 
+const USER_INPUT = /^(blur|focus(in|out)?|(dbl|aux)?click|contextmenu|(mouse|pointer)(down|up|move|over|out)|wheel|key(down|up|press)|(before)?input)$/;
+const paths = new WeakMap(); // The path of each event being dispatched.
 const listeners = new WeakMap();
 class EventTarget {
   addEventListener(type, callback, options) {
@@ -109,22 +118,45 @@ class EventTarget {
   }
   dispatchEvent(event) {
     if (!(event instanceof Event)) throw new TypeError('dispatchEvent needs an Event');
-    const path = [this];
+    const path = [this], related = event.relatedTarget;
     if (this instanceof Node) {
-      for (let n = this.parentNode; n; n = n.parentNode) path.push(n);
+      const { composed } = event;
+      const above = n => n.parentNode ?? (composed ? hostOf(n) : null);
+      for (let n = above(this); n; n = above(n)) path.push(n);
       if (path.at(-1) === document && event.type !== 'load') path.push(window);
     }
+    // Outside a shadow tree its host stands for everything in it.
+    const inShadow = shadowsAround(this).length > 0, retargets = inShadow || shadowsAround(related).length > 0;
+    let targets = null;
+    if (retargets) {
+      targets = path.map(n => retarget(this, n));
+      // A move within one shadow tree is not seen from outside.
+      const end = related === this ? -1 : targets.findIndex((t, i) => i > 0 && t === retarget(related, path[i]));
+      if (end > 0) path.length = end;
+    }
     event.target = this;
-    const visit = (target, phase, capture) => {
+    paths.set(event, path);
+    const visit = (i, capture) => {
       if (event.cancelBubble) return;
-      event.currentTarget = target;
-      event.eventPhase = phase;
-      notify(target, event, capture);
+      const current = path[i];
+      if (retargets) {
+        event.target = targets[i];
+        if (related) event.relatedTarget = retarget(related, current);
+      }
+      const atTarget = event.target === current;
+      if (!capture && !atTarget && !event.bubbles) return;
+      event.currentTarget = current;
+      event.eventPhase = atTarget ? 2 : capture ? 1 : 3;
+      notify(current, event, capture);
     };
-    for (let i = path.length - 1; i > 0; i--) visit(path[i], 1, true);
-    visit(this, 2, true);
-    visit(this, 2, false);
-    if (event.bubbles) for (let i = 1; i < path.length; i++) visit(path[i], 3, false);
+    for (let i = path.length - 1; i >= 0; i--) visit(i, true);
+    for (let i = 0; i < path.length; i++) visit(i, false);
+    if (retargets) { // Nothing inside a shadow tree stays readable on the event.
+      const last = targets[path.length - 1], hidden = shadowsAround(last).length > 0;
+      event.target = hidden ? null : last;
+      if (related) event.relatedTarget = hidden ? null : retarget(related, document);
+    }
+    paths.delete(event);
     event.currentTarget = null;
     event.eventPhase = 0;
     event.cancelBubble = event.stopped = false;
@@ -137,9 +169,44 @@ function inlineHandler(target, type) {
   const own = target['on' + type];
   if (typeof own === 'function') return own;
   const element = target === window && type === 'load' ? document.body : target;
+  if (handlers.get(element)?.has('on' + type)) return null; // Set to null by the page.
   const code = element instanceof Element ? element.getAttribute('on' + type) : null;
   return code === null ? null : new Function('event', code);
 }
+// Event handler properties. Libraries look for them with `in` to learn which events an element has.
+const HANDLED = `abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay
+  change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop error focus input
+  invalid keydown keypress keyup load mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play
+  pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup reset resize scroll select
+  submit toggle transitioncancel transitionend transitionrun transitionstart wheel`.split(/\s+/);
+const handlers = new WeakMap(); // The handlers that scripts set, by property name, for each target.
+const compiled = new WeakMap(); // The last handler made from each attribute, so that reading it twice gives one function.
+const defineHandlers = Type => {
+  for (const type of HANDLED) {
+    const name = 'on' + type;
+    Object.defineProperty(Type.prototype, name, {
+      configurable: true, enumerable: true,
+      get() {
+        const own = handlers.get(this);
+        if (own?.has(name)) return own.get(name);
+        const code = this instanceof Element ? this.getAttribute(name) : null;
+        if (code === null) return null;
+        if (!compiled.has(this)) compiled.set(this, new Map());
+        const made = compiled.get(this);
+        if (made.get(name)?.code !== code) {
+          let handler = null;
+          try { handler = new Function('event', code); } catch (e) { report(e); }
+          made.set(name, { code, handler });
+        }
+        return made.get(name).handler;
+      },
+      set(value) {
+        if (!handlers.has(this)) handlers.set(this, new Map());
+        handlers.get(this).set(name, typeof value === 'function' ? value : null);
+      },
+    });
+  }
+};
 function notify(target, event, capture) {
   const attempt = f => { try { return f(); } catch (e) { report(e); } };
   if (!capture) {
@@ -173,7 +240,51 @@ const wrap = id => {
   const node = wrappers.get(id);
   if (node) return node;
   const tag = tagOf(id);
+  if (tag && foreign) return makeElement(id, spaceOf(id), tag);
   return wrapAs(id, tag ? ELEMENTS[tag] ?? HTMLElement : { 3: Text, 8: Comment, 9: Document, 11: DocumentFragment }[typeOf(id)]);
+};
+
+// Blood keeps lowercase names and no namespaces. An element's wrapper lives as long as the page, so it
+// remembers both from the moment it is made, wherever the element moves later.
+const HTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg', MATHML = 'http://www.w3.org/1998/Math/MathML';
+const XLINK = 'http://www.w3.org/1999/xlink', XML = 'http://www.w3.org/XML/1998/namespace', XMLNS = 'http://www.w3.org/2000/xmlns/';
+const MARKUP_WITH_FOREIGN = /<(svg|math)[\s/>]/i;
+let foreign = false; // Whether the page may have elements outside the HTML namespace. Most have none.
+/** The namespace of an element without a wrapper, by the rules of the HTML parser. */
+const spaceOf = id => {
+  for (let at = id; at !== null; at = call('parent', at)) {
+    const tag = tagOf(at);
+    if (at !== id) {
+      if (/^(foreignobject|desc|title|annotation-xml|m[inos]|mtext)$/.test(tag)) return HTML;
+      const known = wrappers.get(at);
+      if (known instanceof Element) return known.namespaceURI === SVG || known.namespaceURI === MATHML ? known.namespaceURI : HTML;
+    }
+    if (tag === 'svg') return SVG;
+    if (tag === 'math') return MATHML;
+  }
+  return HTML;
+};
+/** Makes the wrapper of an element. `name` is its qualified name in the case it was given. */
+const makeElement = (id, space, name) => {
+  const Type = space === HTML ? ELEMENTS[name] ?? HTMLElement : space === SVG ? SVG_ELEMENTS[name] ?? SVGElement
+    : space === MATHML ? MathMLElement : Element;
+  const element = wrapAs(id, Type);
+  if (space !== HTML || name !== lower(name) || name.includes(':')) nameElement(element, space, name);
+  return element;
+};
+/** Checks a namespace and a qualified name as createElementNS and setAttributeNS do. */
+const NAME_START = String.raw`[A-Za-z_\u0080-\uffff]`, NAME_PART = `${NAME_START}[-.\\w\\u00b7\\u0080-\\uffff]*`;
+const QUALIFIED = new RegExp(`^(?:(${NAME_PART}):)?${NAME_PART}$`);
+const checkName = (space, name) => {
+  space = space === null || space === undefined || space === '' ? null : `${space}`;
+  name = `${name}`;
+  const match = QUALIFIED.exec(name);
+  if (!match) throw new DOMException('invalid qualified name', 'InvalidCharacterError');
+  const [, prefix] = match, xmlns = name === 'xmlns' || prefix === 'xmlns';
+  if (prefix !== undefined && space === null || prefix === 'xml' && space !== XML || xmlns !== (space === XMLNS)) {
+    throw new DOMException('the prefix does not fit the namespace', 'NamespaceError');
+  }
+  return [space, name];
 };
 
 // Queries work on indexes and only wrap what they return, because each `dom` call is costly.
@@ -223,6 +334,41 @@ const firstIn = (id, tag, name) => {
 };
 const elementsIn = (id, tag) => idsIn(id, tag).map(wrap);
 
+// A shadow root is a Fragment that Blood does not connect to its host, so queries, text and HTML
+// cannot cross between them. Only these link the two.
+const hosts = new Map(); // The host's index for each shadow root's index.
+const shadows = new Map(); // The ShadowRoot for each host's index.
+const closed = new Set(); // Indexes of closed shadow roots.
+const hostOf = root => root instanceof Node && hosts.has(idOf(root)) ? wrap(hosts.get(idOf(root))) : null;
+/** Indexes of the shadow roots around a node, from the inside out. */
+const shadowsAround = node => {
+  const found = [];
+  if (!hosts.size || !(node instanceof Node)) return found;
+  for (let root = call('root', idOf(node)); hosts.has(root); root = call('root', hosts.get(root))) found.push(root);
+  return found;
+};
+/** `node` as code at `from` may see it: itself, or the host of a shadow tree that `from` is not in. */
+const retarget = (node, from) => {
+  const near = shadowsAround(from);
+  for (const root of shadowsAround(node)) {
+    if (near.includes(root)) break;
+    node = wrap(hosts.get(root));
+  }
+  return node;
+};
+/** The index of the root reached by going on from each shadow root to its host. */
+const topOf = id => {
+  let root = call('root', id);
+  while (hosts.has(root)) root = call('root', hosts.get(root));
+  return root;
+};
+/** The index of a node that is about to be inserted. */
+const movable = node => {
+  const id = need(node);
+  if (hosts.has(id)) throw new DOMException('a shadow root cannot be inserted', 'HierarchyRequestError');
+  return id;
+};
+
 class Node extends EventTarget {
   #id;
   static { idOf = node => node.#id; }
@@ -248,7 +394,7 @@ class Node extends EventTarget {
     for (let n = this.firstChild; n; n = n.nextSibling) list.push(n);
     return list;
   }
-  get isConnected() { return call('root', this.#id) === 0; }
+  get isConnected() { return topOf(this.#id) === 0; }
   get textContent() { return this === document ? null : call('textContent', this.#id); }
   set textContent(value) {
     if (this === document) return;
@@ -258,12 +404,17 @@ class Node extends EventTarget {
     if (text !== null) call('insert', this.#id, text);
   }
   #clear() { for (let n; (n = call('first', this.#id)) !== null;) call('remove', n); }
-  getRootNode() { return wrap(call('root', this.#id)); }
+  getRootNode(options) { return wrap(options?.composed ? topOf(this.#id) : call('root', this.#id)); }
   hasChildNodes() { return this.firstChild !== null; }
   contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
   insertBefore(node, before) {
-    const inserted = need(node) !== null && node instanceof DocumentFragment ? node.childNodes : [node];
-    call('insert', this.#id, need(node), before == null ? NONE : need(before));
+    const id = movable(node);
+    const inserted = node instanceof DocumentFragment ? node.childNodes : [node];
+    for (const root of shadowsAround(this)) {
+      const host = wrap(hosts.get(root));
+      if (inserted.some(n => n.contains(host))) throw new DOMException('a node cannot contain itself', 'HierarchyRequestError');
+    }
+    call('insert', this.#id, id, before == null ? NONE : need(before));
     inserted.forEach(runInserted);
     return node;
   }
@@ -280,10 +431,26 @@ class Node extends EventTarget {
     return this.removeChild(old);
   }
   cloneNode(deep = false) {
-    const copy = wrap(call('clone', this.#id, deep ? 1 : 0));
+    const made = call('clone', this.#id, deep ? 1 : 0);
+    if (foreign) { // A copy has the names of its original, even outside the tree that explains them.
+      const from = [this.#id, ...idsIn(this.#id)];
+      [made, ...idsIn(made)].forEach((id, i) => {
+        const original = wrap(from[i]);
+        if (original instanceof Element) makeElement(id, original.namespaceURI, givenName(original));
+      });
+    }
+    const copy = wrap(made);
     const scripts = n => [n, ...elementsIn(idOf(n), 'script')];
     const from = scripts(this);
     scripts(copy).forEach((n, i) => { if (started.has(idOf(from[i]))) started.add(idOf(n)); });
+    if (shadows.size) {
+      const all = n => [idOf(n), ...idsIn(idOf(n))];
+      const originals = all(this);
+      all(copy).forEach((id, i) => {
+        const root = shadows.get(originals[i]);
+        if (root?.clonable) attach(id, root).append(...root.childNodes.map(n => n.cloneNode(true)));
+      });
+    }
     return copy;
   }
   normalize() {
@@ -316,6 +483,10 @@ class Node extends EventTarget {
   }
   querySelectorAll(selector) { return select(this, selector, false); }
   getElementsByTagName(tag) { return listOf(elementsIn(this.#id, lower(tag))); }
+  getElementsByTagNameNS(space, name) {
+    space = space === '' ? null : space;
+    return listOf(elementsIn(this.#id, '*').filter(e => (space === '*' || e.namespaceURI === space) && (name === '*' || e.localName === `${name}`)));
+  }
   getElementsByClassName(names) {
     const wanted = words(names);
     if (!wanted.length) return listOf([]);
@@ -344,7 +515,7 @@ class Node extends EventTarget {
 const gather = nodes => {
   if (nodes.length === 1) return nodes[0] instanceof Node ? nodes[0] : document.createTextNode(nodes[0]);
   const fragment = document.createDocumentFragment();
-  for (const n of nodes) call('insert', idOf(fragment), need(n instanceof Node ? n : document.createTextNode(n)));
+  for (const n of nodes) call('insert', idOf(fragment), movable(n instanceof Node ? n : document.createTextNode(n)));
   return fragment;
 };
 const words = s => `${s}`.split(/[\t\n\f\r ]+/).filter(Boolean);
@@ -378,22 +549,61 @@ class DocumentFragment extends Node {
   constructor(key, id) { super(KEY, key === KEY ? id : call('fragment')); }
   getElementById(id) { return wrap(withText('byId', idOf(this), id)); }
 }
+class ShadowRoot extends DocumentFragment {
+  #init;
+  constructor(key, id, init) {
+    if (key !== KEY) throw new TypeError('Illegal constructor');
+    super(key, id);
+    this.#init = init;
+  }
+  get host() { return hostOf(this); }
+  get mode() { return this.#init.mode; }
+  get delegatesFocus() { return this.#init.delegatesFocus; }
+  get slotAssignment() { return this.#init.slotAssignment; }
+  get clonable() { return this.#init.clonable; }
+  get serializable() { return this.#init.serializable; }
+  get innerHTML() { return call('inner', idOf(this)); }
+  set innerHTML(html) { this.replaceChildren(parseInto(this, `${html ?? ''}`)); }
+  cloneNode() { throw new DOMException('a shadow root cannot be cloned', 'NotSupportedError'); }
+}
+// The elements that may have a shadow root: these, and any with a valid custom element name.
+const HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span|[a-z][^\sA-Z/>]*-[^\sA-Z/>]*)$/;
+const NOT_CUSTOM = /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/;
+/** Gives the element `host` a shadow root. `init` may be another ShadowRoot. */
+function attach(host, init) {
+  const { clonable, delegatesFocus, mode, serializable, slotAssignment = 'named' } = init ?? {};
+  const settings = { clonable: !!clonable, delegatesFocus: !!delegatesFocus, mode: `${mode}`, serializable: !!serializable, slotAssignment: `${slotAssignment}` };
+  if (!/^(open|closed)$/.test(settings.mode)) throw new TypeError("mode must be 'open' or 'closed'");
+  if (!/^(named|manual)$/.test(settings.slotAssignment)) throw new TypeError("slotAssignment must be 'named' or 'manual'");
+  if (!HOST.test(tagOf(host)) || NOT_CUSTOM.test(tagOf(host))) throw new DOMException('this element cannot have a shadow root', 'NotSupportedError');
+  if (shadows.has(host)) throw new DOMException('this element already has a shadow root', 'NotSupportedError');
+  const id = call('fragment');
+  const root = new ShadowRoot(KEY, id, settings);
+  wrappers.set(id, root);
+  hosts.set(id, host);
+  shadows.set(host, root);
+  if (settings.mode === 'closed') closed.add(id);
+  return root;
+}
 
 class DOMTokenList {
   #element;
   constructor(element) { this.#element = element; }
+  // Not through className, which is an object on SVG elements.
+  get #text() { return attrOf(idOf(this.#element), 'class') ?? ''; }
+  set #text(value) { this.#element.setAttribute('class', value); }
   #edit(change) {
-    const list = new Set(words(this.#element.className));
+    const list = new Set(words(this.#text));
     const result = change(list);
-    this.#element.className = [...list].join(' ');
+    this.#text = [...list].join(' ');
     return result;
   }
   #check(names) {
     for (const n of names) if (!/^[^\t\n\f\r ]+$/.test(n)) throw new DOMException('invalid token', 'InvalidCharacterError');
   }
-  get length() { return new Set(words(this.#element.className)).size; }
-  get value() { return this.#element.className; }
-  set value(v) { this.#element.className = v; }
+  get length() { return new Set(words(this.#text)).size; }
+  get value() { return this.#text; }
+  set value(v) { this.#text = v; }
   item(i) { return [...this][i] ?? null; }
   contains(name) { return hasWord(attrOf(idOf(this.#element), 'class') ?? '', `${name}`); }
   add(...names) { this.#check(names); this.#edit(l => names.forEach(n => l.add(`${n}`))); }
@@ -408,12 +618,12 @@ class DOMTokenList {
   replace(old, name) {
     this.#check([old, name]);
     if (!this.contains(old)) return false;
-    this.#element.className = [...new Set(words(this.#element.className).map(n => n === `${old}` ? `${name}` : n))].join(' ');
+    this.#text = [...new Set(words(this.#text).map(n => n === `${old}` ? `${name}` : n))].join(' ');
     return true;
   }
   forEach(f) { [...this].forEach(f); }
   toString() { return this.value; }
-  [Symbol.iterator]() { return new Set(words(this.#element.className)).values(); }
+  [Symbol.iterator]() { return new Set(words(this.#text)).values(); }
 }
 
 // Inline styles only. Declarations are kept as written, there is no cascade or validation.
@@ -470,46 +680,94 @@ const datasetOf = element => {
 
 const parseInto = (element, html) => {
   // Script and style hold raw text, title and textarea hold text without tags.
-  const fragment = /^(script|style)$/.test(element.localName) ? gather(html === '' ? [] : [html])
-    : wrap(withText('parse', 0, html));
+  const around = element instanceof SVGElement && lower(element.localName) !== 'foreignobject' ? 'svg' : element instanceof MathMLElement ? 'math' : '';
+  if (around || MARKUP_WITH_FOREIGN.test(html)) foreign = true;
+  let fragment;
+  if (/^(script|style)$/.test(element.localName)) fragment = gather(html === '' ? [] : [html]);
+  else if (around) { // Only inside such an element does the parser read its children as SVG or MathML.
+    fragment = wrap(withText('parse', 0, `<${around}>${html}</${around}>`));
+    const outer = fragment.firstChild;
+    outer.replaceWith(...outer.childNodes);
+  } else fragment = wrap(withText('parse', 0, html));
   elementsIn(idOf(fragment), 'script').forEach(s => started.add(idOf(s)));
   return fragment;
 };
+let nameElement, givenName, attributeSpace;
 class Element extends Node {
   #classList; #style; #dataset;
-  get tagName() { return this.localName.toUpperCase(); }
+  #space = HTML; #name = null; #spaces = null; // The last one maps attributes set with a namespace to it.
+  static {
+    nameElement = (element, space, name) => { element.#space = space; element.#name = name; };
+    givenName = element => element.#name ?? tagOf(idOf(element));
+    attributeSpace = (element, name) => {
+      const known = element.#spaces?.get(name);
+      if (known !== undefined || element.#space === HTML) return known ?? null;
+      // The parser gives these prefixes a namespace on SVG and MathML elements.
+      return name === 'xmlns' || name.startsWith('xmlns:') ? XMLNS : /^xlink:/.test(name) ? XLINK : /^xml:/.test(name) ? XML : null;
+    };
+  }
+  get tagName() { const name = givenName(this); return this.#space === HTML ? name.toUpperCase() : name; }
   get nodeName() { return this.tagName; }
-  get localName() { return tagOf(idOf(this)); }
-  get namespaceURI() { return 'http://www.w3.org/1999/xhtml'; }
+  get localName() { return this.#name === null ? tagOf(idOf(this)) : this.#name.slice(this.#name.indexOf(':') + 1); }
+  get prefix() { return this.#name?.includes(':') ? this.#name.slice(0, this.#name.indexOf(':')) : null; }
+  get namespaceURI() { return this.#space; }
   getAttribute(name) { return attrOf(idOf(this), lower(name)); }
   setAttribute(name, value) {
     if (!/^[^\s"'<>/=\0]+$/.test(name)) throw new DOMException('invalid attribute name', 'InvalidCharacterError');
     name = lower(name);
     value = `${value}`; // This can run page code, so it comes before the cached class is dropped.
     if (name === 'class') classes[idOf(this)] = undefined;
+    if (name.startsWith('on')) handlers.get(this)?.delete(name);
     call('setAttr', idOf(this), 0, NONE, name, value);
   }
   removeAttribute(name) {
     name = lower(name);
     if (name === 'class') classes[idOf(this)] = undefined;
+    if (name.startsWith('on')) handlers.get(this)?.delete(name);
+    this.#spaces?.delete(name);
     call('removeAttr', idOf(this), 0, NONE, name);
   }
+  setAttributeNS(space, name, value) {
+    [space, name] = checkName(space, name);
+    const local = name.slice(name.indexOf(':') + 1);
+    // One attribute per namespace and local name. The first prefix stays.
+    name = this.#named(space, local) ?? lower(name);
+    this.setAttribute(name, value);
+    if (space !== null) (this.#spaces ??= new Map()).set(name, space);
+  }
+  /** The stored name of the attribute with this namespace and local name, or undefined. */
+  #named(space, local) {
+    space = space === '' ? null : space ?? null;
+    local = lower(local);
+    return this.getAttributeNames().find(name => {
+      const known = attributeSpace(this, name);
+      return known === space && (known === null ? name : name.slice(name.indexOf(':') + 1)) === local;
+    });
+  }
+  getAttributeNS(space, local) { const name = this.#named(space, local); return name === undefined ? null : this.getAttribute(name); }
+  hasAttributeNS(space, local) { return this.#named(space, local) !== undefined; }
+  removeAttributeNS(space, local) { const name = this.#named(space, local); if (name !== undefined) this.removeAttribute(name); }
   hasAttribute(name) { return this.getAttribute(name) !== null; }
   toggleAttribute(name, force = !this.hasAttribute(name)) {
     if (!force) this.removeAttribute(name); else if (!this.hasAttribute(name)) this.setAttribute(name, '');
     return !!force;
   }
   getAttributeNames() { return call('attrNames', idOf(this)).split('\n').filter(Boolean); }
-  get attributes() { return listOf(this.getAttributeNames().map(name => ({ name, value: this.getAttribute(name) }))); }
+  get attributes() { return listOf(this.getAttributeNames().map(name => {
+    const namespaceURI = attributeSpace(this, name), at = namespaceURI === null ? -1 : name.indexOf(':');
+    return { name, value: this.getAttribute(name), namespaceURI, prefix: at < 0 ? null : name.slice(0, at), localName: name.slice(at + 1) };
+  })); }
   get classList() { return this.#classList ??= new DOMTokenList(this); }
   set classList(value) { this.className = value; }
   get style() { return this.#style ??= styleOf(this); }
   set style(value) { this.setAttribute('style', value); }
   get dataset() { return this.#dataset ??= datasetOf(this); }
+  attachShadow(init) { return attach(idOf(this), init); }
+  get shadowRoot() { const root = shadows.get(idOf(this)); return root && !closed.has(idOf(root)) ? root : null; }
   get innerHTML() { return call('inner', idOf(this)); }
   set innerHTML(html) {
     const fragment = parseInto(this, `${html ?? ''}`);
-    (this.localName === 'template' ? this.content : this).replaceChildren(fragment);
+    (this instanceof HTMLTemplateElement ? this.content : this).replaceChildren(fragment);
   }
   get outerHTML() { return call('outer', idOf(this)); }
   set outerHTML(html) { if (this.parentNode) this.replaceWith(parseInto(this.parentNode, `${html ?? ''}`)); }
@@ -535,12 +793,29 @@ class Element extends Node {
     while (id !== null && !matchesAny(id, list)) id = parentElementOf(id);
     return wrap(id);
   }
-  click() { this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true })); }
+  click() { this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true, composed: true })); }
 }
 class HTMLElement extends Element {
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
 }
+class SVGElement extends Element {
+  // Read-only here. Pages set the attribute.
+  get className() { const baseVal = asText(this, 'class'); return Object.freeze({ baseVal, animVal: baseVal }); }
+  get ownerSVGElement() {
+    for (let e = this.parentElement; e instanceof SVGElement; e = e.parentElement) if (e.localName === 'svg') return e;
+    return null;
+  }
+}
+class SVGSVGElement extends SVGElement {}
+class SVGScriptElement extends SVGElement {
+  get text() { return this.textContent; }
+}
+class MathMLElement extends Element {}
+const SVG_ELEMENTS = { __proto__: null, svg: SVGSVGElement, script: SVGScriptElement };
+defineHandlers(HTMLElement);
+defineHandlers(SVGElement);
+defineHandlers(MathMLElement);
 
 const reflect = (Type, names, get, set) => {
   for (const [property, attribute = lower(property)] of names.map(n => [n].flat())) {
@@ -561,6 +836,12 @@ reflect(HTMLElement, ['href', 'src', 'action'], asUrl, setText);
 reflect(HTMLElement, ['hidden', 'disabled', 'required', 'readOnly', 'multiple', 'async', 'defer', 'open'],
   (e, name) => e.hasAttribute(name), (e, name, value) => e.toggleAttribute(name, !!value));
 
+// A missing or unknown type reads as the default. The attribute keeps what the page wrote.
+const reflectType = (Type, names, fallback) => reflect(Type, ['type'], e => {
+  const type = lower(asText(e, 'type'));
+  return names.includes(type) ? type : fallback;
+}, setText);
+
 // As in browsers, a value or checked state set by a script does not change the HTML.
 let inputChecked, optionSelected; // For :checked, whatever a page does to the properties.
 class HTMLInputElement extends HTMLElement {
@@ -573,8 +854,11 @@ class HTMLInputElement extends HTMLElement {
   get checked() { return inputChecked(this); }
   set checked(v) { this.#checked = !!v; }
 }
+reflectType(HTMLInputElement, ['hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month', 'week', 'time',
+  'datetime-local', 'number', 'range', 'color', 'checkbox', 'radio', 'file', 'submit', 'image', 'reset', 'button'], 'text');
 class HTMLTextAreaElement extends HTMLElement {
   #value = null;
+  get type() { return 'textarea'; }
   get value() { return this.#value ?? this.textContent; }
   set value(v) { this.#value = `${v ?? ''}`; }
 }
@@ -588,6 +872,7 @@ class HTMLOptionElement extends HTMLElement {
   set selected(v) { this.#selected = !!v; }
 }
 class HTMLSelectElement extends HTMLElement {
+  get type() { return this.multiple ? 'select-multiple' : 'select-one'; }
   get options() { return this.getElementsByTagName('option'); }
   get selectedIndex() {
     const at = this.options.findLastIndex(o => o.selected);
@@ -601,6 +886,7 @@ class HTMLButtonElement extends HTMLElement {
   get value() { return asText(this, 'value'); }
   set value(v) { this.setAttribute('value', v); }
 }
+reflectType(HTMLButtonElement, ['submit', 'reset', 'button'], 'submit');
 class HTMLTemplateElement extends HTMLElement {
   get content() { return wrap(call('content', idOf(this))); }
 }
@@ -608,9 +894,18 @@ class HTMLScriptElement extends HTMLElement {
   get text() { return this.textContent; }
   set text(value) { this.textContent = value; }
 }
+/** Frames are never loaded, so there is no window or document inside. */
+class HTMLIFrameElement extends HTMLElement {
+  get contentWindow() { return null; }
+  get contentDocument() { return null; }
+  getSVGDocument() { return null; }
+}
+reflect(HTMLIFrameElement, ['srcdoc', 'width', 'height', 'allow', 'loading', 'referrerPolicy'], asText, setText);
+reflect(HTMLIFrameElement, ['allowFullscreen'], (e, name) => e.hasAttribute(name), (e, name, value) => e.toggleAttribute(name, !!value));
 const ELEMENTS = {
   __proto__: null, input: HTMLInputElement, textarea: HTMLTextAreaElement, option: HTMLOptionElement,
   select: HTMLSelectElement, button: HTMLButtonElement, template: HTMLTemplateElement, script: HTMLScriptElement,
+  iframe: HTMLIFrameElement,
 };
 
 let currentScript = null;
@@ -648,7 +943,13 @@ class Document extends Node {
   createElement(tag) {
     if (!/^[A-Za-z][^\s/>\0]*$/.test(tag)) throw new DOMException('invalid tag name', 'InvalidCharacterError');
     tag = lower(tag);
-    return wrap(learnTag(withText('element', 0, tag), tag));
+    return makeElement(learnTag(withText('element', 0, tag), tag), HTML, tag);
+  }
+  createElementNS(space, name) {
+    [space, name] = checkName(space, name);
+    if (space !== HTML) foreign = true;
+    const tag = lower(name);
+    return makeElement(learnTag(withText('element', 0, tag), tag), space, name);
   }
   createTextNode(text) { return wrapAs(withText('text', 0, text), Text); }
   createComment(text) { return wrapAs(withText('comment', 0, text), Comment); }
@@ -817,8 +1118,19 @@ function select(root, selector, first) {
   // Only elements with the last step's tag and class can match, so ask Blood for just those.
   const one = list.length === 1 ? list[0] : null;
   const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name) : idsIn(idOf(root));
+  // idsIn already checked the last tag and class. For child and descendant
+  // selectors the remaining answer is identical for siblings in this query.
+  const byParent = one && !last.tests.length && (last.link === ' ' || last.link === '>');
+  let previous, matches;
   for (const id of ids) {
-    if (!(one ? matchesFrom(id, one, one.length - 1, null, true) : matchesAny(id, list))) continue;
+    if (byParent) {
+      const parent = call('parent', id);
+      if (parent !== previous) {
+        previous = parent;
+        matches = matchesFrom(id, one, one.length - 1, null, true);
+      }
+      if (!matches) continue;
+    } else if (!(one ? matchesFrom(id, one, one.length - 1, null, true) : matchesAny(id, list))) continue;
     found.push(wrap(id));
     if (first) break;
   }
@@ -834,7 +1146,7 @@ function startScript(element) {
   const id = idOf(element);
   if (started.has(id) || !element.isConnected) return;
   const type = element.getAttribute('type') ?? '';
-  if (loadScript && element.hasAttribute('src') && CLASSIC.test(type)) {
+  if (loadScript && element instanceof HTMLScriptElement && element.hasAttribute('src') && CLASSIC.test(type)) {
     started.add(id);
     loadScript(element);
     return;
@@ -850,7 +1162,7 @@ function startScript(element) {
 }
 function runElement(element, source, name) {
   const outer = currentScript;
-  currentScript = element;
+  currentScript = shadowsAround(element).length ? null : element;
   try {
     runScript(source, name);
   } catch (e) {
@@ -863,6 +1175,7 @@ function runInserted(node) {
   if (!(node instanceof Element)) return;
   if (node.localName === 'script') startScript(node);
   else if (call('first', idOf(node)) !== null) elementsIn(idOf(node), 'script').forEach(startScript);
+  if (shadows.size) for (const id of [idOf(node), ...idsIn(idOf(node))]) shadows.get(id)?.childNodes.forEach(runInserted);
 }
 
 // Timers run in due order on a virtual clock, so a page never waits for real time.
@@ -888,8 +1201,10 @@ function nextTimer(limit) {
   return true;
 }
 
+defineHandlers(Document);
 const window = globalThis;
 const document = wrap(0);
+foreign = firstIn(0, 'svg', '') !== null || firstIn(0, 'math', '') !== null;
 const [, protocol = '', authority = '', pathname = '', search = '', hash = ''] =
   /^([^:/?#]+:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(document.URL) ?? [];
 const host = authority.replace(/^.*@/, '');
@@ -917,8 +1232,9 @@ const globals = {
   },
   reportError: report,
   DOMException, Event, CustomEvent, ErrorEvent, EventTarget, Node, NodeList, CharacterData, Text, Comment,
-  DocumentFragment, Document, HTMLDocument: Document, Element, HTMLElement, DOMTokenList, HTMLInputElement,
+  DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, DOMTokenList, HTMLInputElement,
   HTMLTextAreaElement, HTMLOptionElement, HTMLSelectElement, HTMLButtonElement, HTMLTemplateElement, HTMLScriptElement,
+  HTMLIFrameElement, SVGElement, SVGSVGElement, SVGScriptElement, MathMLElement,
 };
 for (const [name, value] of Object.entries(globals)) {
   Object.defineProperty(window, name, { value, writable: !['window', 'document', 'location'].includes(name),

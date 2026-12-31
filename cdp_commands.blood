@@ -17,15 +17,44 @@ priv struct CdpSession {
     filter: std.json.Value = .Null
     seen: std.json.Value = .Null
     worlds: Vec<CdpScript> = []
+    /// Handles to nodes of a static page. A live page keeps its own, see live/cdp.js.
+    objects: Vec<CdpObject> = []
+    searches: Vec<CdpSearch> = []
+    ignore_input: bool = false
+    /// Replaces the User-Agent of this page's documents when it is not "".
+    agent: str = ""
+    /// Extra headers of this page's documents.
+    headers: Vec<(str, str)> = []
+    /// URL patterns that this page may not request.
+    blocked: Vec<str> = []
+    /// Requests to pause, or `.None` while Fetch is off.
+    pauses: Option<Vec<CdpPattern>> = .None
+    /// Names of functions that report their calls to this session.
+    bindings: Vec<str> = []
+    media: str = ""
+    media_features: Vec<(str, str)> = []
+    /// Whether the load of a trusted page still waits for a paused request.
+    loading: bool = false
+    /// The page load and the `news` that this session was last told about.
+    told_page: str = ""
+    told: u64 = 0
+    cast: Option<CdpCast> = .None
     contexts: Vec<u64> = []
     /// Those of `contexts` that are isolated worlds.
     isolated: Vec<u64> = []
 }
 
-/// A registered new-document script. It never holds code, only the isolated world it asks for.
+/// A registered new-document script. One for an isolated world never holds code.
 priv struct CdpScript {
     id: str
     world: str
+    source: str = ""
+}
+
+/// Requests that Fetch pauses. `kind` is a resource type, or "" for all.
+priv struct CdpPattern {
+    url: str
+    kind: str
 }
 
 priv struct CdpClient {
@@ -34,6 +63,14 @@ priv struct CdpClient {
     sessions: Vec<CdpSession>
     before: Vec<str> = []
     after: Vec<str> = []
+    held: Vec<CdpHeld> = []
+    streams: Vec<CdpStream> = []
+    windows: Vec<CdpWindow> = []
+    /// The id of the message being handled.
+    message: i64 = 0
+    /// Set when the reply to that message has to wait for the client.
+    silent: bool = false
+    serial: u64 = 0
 }
 
 priv struct CdpError {
@@ -46,6 +83,7 @@ priv struct CdpView {
     id: str
     context: str
     url: str
+    /// The Content-Type as the server sent it.
     kind: str
     title: str
     loader: str
@@ -58,13 +96,18 @@ priv struct CdpView {
 priv fn cdp_fail(message: str) -> Result<str, CdpError> { .Err(CdpError { code: -32000, message: message.clone() }) }
 priv fn cdp_invalid(message: str) -> Result<str, CdpError> { .Err(CdpError { code: -32602, message: message.clone() }) }
 
-/// Commands that clients send while connecting. They change nothing on a static page, so they succeed.
+/// Commands that clients send while connecting. They succeed because they would change nothing: there is
+/// no cache, service worker, content security policy or download, and these domains have no events here.
 priv fn cdp_inert(method: str) -> bool {
     method is "Log.enable" | "Log.disable" | "Performance.enable" | "Performance.disable" |
+        "Accessibility.enable" | "Accessibility.disable" | "CSS.enable" | "CSS.disable" | "Overlay.enable" | "Overlay.disable" |
+        "DOMSnapshot.enable" | "DOMSnapshot.disable" | "Profiler.enable" | "Profiler.disable" | "HeapProfiler.enable" | "HeapProfiler.disable" |
+        "ServiceWorker.enable" | "ServiceWorker.disable" | "Debugger.disable" | "Runtime.discardConsoleEntries" |
+        "Network.setCacheDisabled" | "Network.clearBrowserCache" | "Network.setBypassServiceWorker" | "Page.setBypassCSP" | "Page.setDownloadBehavior" |
         "Inspector.enable" | "Security.enable" | "Audits.enable" | "Runtime.runIfWaitingForDebugger" | "Page.bringToFront" |
         "Page.stopLoading" | "Target.activateTarget" | "Emulation.setFocusEmulationEnabled" | "DOM.enable" | "DOM.disable" |
         "Emulation.setTouchEmulationEnabled" |
-        "Emulation.setEmulatedMedia" | "Page.setInterceptFileChooserDialog" | "Browser.setDownloadBehavior"
+        "Page.setInterceptFileChooserDialog" | "Browser.setDownloadBehavior"
 }
 
 priv fn cdp_text(params: std.json.Value, key: str) -> str {
@@ -93,7 +136,7 @@ priv fn cdp_admits(filter: std.json.Value, kind: str) -> bool {
 
 priv fn cdp_view(id: str, context: str, doc: BrowserDoc) -> CdpView {
     CdpView {
-        id: id.clone(), context: context.clone(), url: doc.url.clone(), kind: doc.kind.clone(),
+        id: id.clone(), context: context.clone(), url: doc.url.clone(), kind: if doc.sent.is_empty() { doc.kind.clone() } else { doc.sent.clone() },
         title: doc.title.clone(), loader: doc.loader.clone(), status: doc.status, bytes: doc.bytes, live: doc.live != 0,
     }
 }
@@ -123,7 +166,14 @@ priv fn cdp_info(c: CdpClient, v: CdpView, wrapper: bool) -> str {
 /// Attaches a new session under `parent` and queues its event ahead of the reply.
 priv fn cdp_attach(mut c: CdpClient, parent: str, v: CdpView, wrapper: bool) -> str needs { std.sys.Random, std.sys.Clock } {
     let id = browser_id()
-    c.sessions.push(CdpSession { id: id.clone(), target: if wrapper { "TAB-${v.id}" } else { v.id.clone() } })
+    let made = CdpSession { id: id.clone(), target: if wrapper { "TAB-${v.id}" } else { v.id.clone() } }
+    for w in c.windows {
+        if w.tab == v.id {
+            made.width = w.width
+            made.height = w.height
+        }
+    }
+    c.sessions.push(move made)
     let info = cdp_info(c, v, wrapper)
     c.before.push(cdp_event(parent, "Target.attachedToTarget", "{\"sessionId\":\"$id\",\"targetInfo\":$info,\"waitingForDebugger\":false}"))
     id
@@ -180,6 +230,7 @@ priv fn cdp_release(store: view std.sync.Mutex<BrowserState>, owner: u64) {
     store.with(|mut s: BrowserState| -> () {
         for context in s.contexts { if context.owner == owner { dead.push(context.id.clone()) } }
         s.contexts.retain(|x| !dead.contains(x.id))
+        s.jars.retain(|x| !dead.contains(x.context))
     })
     let _ = browser_remove(store, |t| dead.contains(t.view.context))
 }
@@ -187,7 +238,7 @@ priv fn cdp_release(store: view std.sync.Mutex<BrowserState>, owner: u64) {
 priv fn cdp_frame(v: CdpView) -> str {
     let cut = v.url.find("#") catch { NotFound => v.url.len() }
     let hash = if cut < v.url.len() { ",\"urlFragment\":${cdp_json(v.url[cut..v.url.len()].clone())}" } else { "" }
-    "{\"id\":\"${v.id}\",\"loaderId\":\"${v.loader}\",\"url\":${cdp_json(v.url[0..cut].clone())}$hash,\"domainAndRegistry\":\"\",\"securityOrigin\":${cdp_json(cdp_origin(v.url))},\"mimeType\":${cdp_json(v.kind)},\"secureContextType\":\"${if v.url.starts_with("https:") { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
+    "{\"id\":\"${v.id}\",\"loaderId\":\"${v.loader}\",\"url\":${cdp_json(v.url[0..cut].clone())}$hash,\"domainAndRegistry\":\"\",\"securityOrigin\":${cdp_json(cdp_origin(v.url))},\"mimeType\":${cdp_json((v.kind.split(";"))[0].trim())},\"secureContextType\":\"${if v.url.starts_with("https:") { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
 }
 
 priv fn cdp_origin(url: str) -> str {
@@ -235,7 +286,8 @@ priv fn cdp_exchange(mut c: CdpClient, session: str, v: CdpView) needs { std.sys
 }
 
 /// Queues what a finished load means for every session on that page.
-priv fn cdp_loaded(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, v: CdpView) needs { std.sys.Clock } {
+priv fn cdp_loaded(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, v: CdpView)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let frame = "{\"frameId\":\"${v.id}\"}"
     for i in 0..c.sessions.len() {
         if c.sessions[i].discover && cdp_admits(c.sessions[i].seen, "page") {
@@ -251,6 +303,8 @@ priv fn cdp_loaded(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, v
         cdp_lifecycle(mut c, i, v, "init")
         c.sessions[i].contexts = []
         c.sessions[i].isolated = []
+        c.sessions[i].objects = []
+        c.sessions[i].searches = []
         if c.sessions[i].runtime { c.after.push(cdp_event(session, "Runtime.executionContextsCleared", "{}")) }
         if page { c.after.push(cdp_event(session, "Page.frameNavigated", "{\"frame\":${cdp_frame(v)},\"type\":\"Navigation\"}")) }
         let _ = cdp_context(store, mut c, i, v, .None)
@@ -259,13 +313,32 @@ priv fn cdp_loaded(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, v
         for world in worlds { let _ = cdp_context(store, mut c, i, v, .Some(world.clone())) }
         c.after.push(cdp_event(session, "DOM.documentUpdated", "{}"))
         cdp_lifecycle(mut c, i, v, "commit")
-        cdp_lifecycle(mut c, i, v, "DOMContentLoaded")
-        if page { c.after.push(cdp_event(session, "Page.domContentEventFired", "{\"timestamp\":${cdp_time()}}")) }
-        cdp_lifecycle(mut c, i, v, "load")
-        if page { c.after.push(cdp_event(session, "Page.loadEventFired", "{\"timestamp\":${cdp_time()}}")) }
-        cdp_lifecycle(mut c, i, v, "networkAlmostIdle")
-        cdp_lifecycle(mut c, i, v, "networkIdle")
-        if page { c.after.push(cdp_event(session, "Page.frameStoppedLoading", frame)) }
+        c.sessions[i].loading = true
+        // A trusted page may still wait for a paused request.
+        if !v.live || cdp_drain(store, mut c, i, v.id) { cdp_finished(mut c, i, v) }
+    }
+}
+
+/// Queues the end of a load.
+priv fn cdp_finished(mut c: CdpClient, at: u64, v: CdpView) needs { std.sys.Clock } {
+    if !c.sessions[at].loading { return }
+    c.sessions[at].loading = false
+    let session = c.sessions[at].id.clone()
+    let page = c.sessions[at].page
+    cdp_lifecycle(mut c, at, v, "DOMContentLoaded")
+    if page { c.after.push(cdp_event(session, "Page.domContentEventFired", "{\"timestamp\":${cdp_time()}}")) }
+    cdp_lifecycle(mut c, at, v, "load")
+    if page { c.after.push(cdp_event(session, "Page.loadEventFired", "{\"timestamp\":${cdp_time()}}")) }
+    cdp_lifecycle(mut c, at, v, "networkAlmostIdle")
+    cdp_lifecycle(mut c, at, v, "networkIdle")
+    if page { c.after.push(cdp_event(session, "Page.frameStoppedLoading", "{\"frameId\":\"${v.id}\"}")) }
+}
+
+priv fn cdp_reply(id: i64, session: str, result: Result<str, CdpError>) -> str {
+    let suffix = if session.is_empty() { "" } else { ",\"sessionId\":${cdp_json(session)}" }
+    match result {
+        .Ok(body) => "{\"id\":$id,\"result\":$body$suffix}",
+        .Err(e) => "{\"id\":$id,\"error\":{\"code\":${e.code},\"message\":${cdp_json(e.message)}}$suffix}",
     }
 }
 
@@ -278,9 +351,10 @@ priv fn cdp_message(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     let number: Option<i64> = if message.get_view("id") is .Some(value) { value.as_i64() } else { .None }
     let .Some(id) = number else { return ["{\"error\":{\"code\":-32600,\"message\":\"message needs an integer id\"}}"] }
     let session = cdp_text(message, "sessionId")
-    let suffix = if session.is_empty() { "" } else { ",\"sessionId\":${cdp_json(session)}" }
     let method = cdp_text(message, "method")
     let params: std.json.Value = message.get("params") catch { NotFound => .Null }
+    c.message = id
+    c.silent = false
     let result: Result<str, CdpError> = if method.is_empty() {
         .Err(CdpError { code: -32600, message: "message needs a method" })
     } else if !params.is_object() && !params.is_null() {
@@ -291,10 +365,7 @@ priv fn cdp_message(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
         .Err(CdpError { code: -32001, message: "Session with given id not found." })
     }
     let out: Vec<str> = std.mem.take(mut c.before)
-    out.push(match result {
-        .Ok(body) => "{\"id\":$id,\"result\":$body$suffix}",
-        .Err(e) => "{\"id\":$id,\"error\":{\"code\":${e.code},\"message\":${cdp_json(e.message)}}$suffix}",
-    })
+    if !c.silent { out.push(cdp_reply(id, session, result)) }
     for event in std.mem.take(mut c.after) { out.push(event.clone()) }
     out
 }
@@ -308,12 +379,15 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     if method.starts_with("Target.") { return cdp_target(store, mut c, at, method, params) }
     let missing: Result<str, CdpError> = .Err(CdpError { code: -32601, message: "'$method' is not supported" })
     let (tab, wrapper) = cdp_page_id(c.sessions[at].target)
+    if method.starts_with("Browser.") { return cdp_window(store, mut c, at, method, params) }
+    if method.starts_with("Storage.") { return cdp_storage(store, tab, method, params) }
+    if method.starts_with("IO.") { return cdp_io(mut c, method, params) }
     if tab.is_empty() || wrapper { return missing }
     let .Some(view_now) = cdp_look(store, tab) else { return cdp_fail(BROWSER_NO_PAGE) }
-    if method.starts_with("DOM.") {
-        let answer: Option<Result<str, CdpError>> = browser_read(store, tab, |mut doc| cdp_dom(doc, method, params, mut c, at))
-        return answer ?? cdp_fail(BROWSER_NO_PAGE)
-    }
+    if method.starts_with("DOM.") { return cdp_dom(store, mut c, at, view_now, method, params) }
+    if method.starts_with("Fetch.") { return cdp_fetch(store, mut c, at, view_now, method, params) }
+    if method.starts_with("Runtime.") { return cdp_runtime(store, mut c, at, view_now, method, params) }
+    if method.starts_with("Network.") { return cdp_network(store, mut c, at, view_now, method, params) }
     if method.starts_with("Page.") { return cdp_page(store, mut c, at, view_now, method, params) }
     match method {
         "Emulation.setDeviceMetricsOverride" => cdp_metrics(mut c.sessions[at], params),
@@ -322,38 +396,42 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
             c.sessions[at].height = BROWSER_HEIGHT
             .Ok("{}")
         },
-        "Runtime.enable" => {
-            if !c.sessions[at].runtime {
-                c.sessions[at].runtime = true
-                let _ = cdp_context(store, mut c, at, view_now, .None)
-                // Chrome reports existing contexts before it replies.
-                c.before = std.mem.take(mut c.after)
+        "Emulation.setUserAgentOverride" => cdp_agent(store, mut c, at, view_now, params),
+        "Emulation.setEmulatedMedia" => cdp_media(store, mut c, at, view_now, params),
+        "Emulation.setDefaultBackgroundColorOverride" => {
+            // Screenshots always start from opaque white.
+            if params.get_view("color") is .Some(color) {
+                let white = cdp_number(color, "r", 0.0) == .Some(255.0) && cdp_number(color, "g", 0.0) == .Some(255.0) && cdp_number(color, "b", 0.0) == .Some(255.0)
+                if !white || cdp_number(color, "a", 1.0) != .Some(1.0) { return cdp_invalid("only an opaque white background is supported") }
             }
             .Ok("{}")
         },
-        "Network.enable" | "Network.disable" => {
-            c.sessions[at].network = method == "Network.enable"
+        "Emulation.setLocaleOverride" => {
+            // Only scripts can see the locale.
+            if view_now.live && !cdp_text(params, "locale").is_empty() { return cdp_fail("the locale of a page with scripts cannot be changed") }
             .Ok("{}")
         },
-        "Runtime.disable" => {
-            c.sessions[at].runtime = false
-            .Ok("{}")
+        "HeapProfiler.collectGarbage" => if view_now.live { missing } else { .Ok("{}") },
+        "Accessibility.getFullAXTree" => {
+            let .Some(depth) = cdp_depth(params, 1024) else { return cdp_invalid("depth must be -1 or a non-negative integer") }
+            let answer: Option<str> = browser_read(store, tab, |mut doc| cdp_accessible(doc, depth))
+            match answer { .Some(text) => .Ok("{\"nodes\":$text}"), .None => cdp_fail(BROWSER_NO_PAGE) }
         },
-        "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-            let evaluate = method == "Runtime.evaluate"
-            let key = if evaluate { "contextId" } else { "executionContextId" }
-            if params.get_view(key) is .Some(value) {
-                if !c.sessions[at].contexts.contains(value.as_u64() ?? 0) { return cdp_fail("Cannot find context with specified id") }
-            }
-            let source = cdp_text(params, if evaluate { "expression" } else { "functionDeclaration" })
-            if evaluate && view_now.live {
-                if cdp_evaluate(store, mut c, at, tab, source, params) is .Some(result) { return result.clone() }
-            }
-            let answer: Option<Option<str>> = browser_read(store, tab, |mut doc| cdp_property(doc, source, !evaluate))
-            match answer ?? .None {
-                .Some(text) => .Ok("{\"result\":{\"type\":\"string\",\"value\":${cdp_json(text)}}}"),
-                .None => cdp_fail(CDP_NO_SCRIPT),
-            }
+        "DOMSnapshot.captureSnapshot" => {
+            if params.get_view("computedStyles") is .Some(names) { if names.len() > 0 { return cdp_invalid("computedStyles must be empty, styles are not reported") } }
+            let (width, height) = (c.sessions[at].width, c.sessions[at].height)
+            let answer: Option<Result<str, str>> = browser_read(store, tab, |mut doc| cdp_snapshot(doc, tab, width, height))
+            match answer ?? .Err(BROWSER_NO_PAGE) { .Ok(text) => .Ok(text), .Err(reason) => cdp_fail(reason) }
+        },
+        "LP.getMarkdown" => {
+            let answer: Option<Result<str, str>> = browser_read(store, tab, |mut doc| cdp_markdown(doc))
+            match answer ?? .Err(BROWSER_NO_PAGE) { .Ok(text) => .Ok("{\"markdown\":${cdp_json(text)}}"), .Err(reason) => cdp_fail(reason) }
+        },
+        "Input.setIgnoreInputEvents" => {
+            let .Some(value) = params.get_view("ignore") else { return cdp_invalid("ignore must be a boolean") }
+            let .Some(ignore) = value.as_bool() else { return cdp_invalid("ignore must be a boolean") }
+            c.sessions[at].ignore_input = ignore
+            .Ok("{}")
         },
         "Input.insertText" => {
             if !view_now.live { return missing }
@@ -369,6 +447,13 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
                 .Err(reason) => cdp_invalid(reason),
             }
         },
+        "Input.dispatchTouchEvent" => {
+            if !view_now.live { return missing }
+            match cdp_touch(params) {
+                .Ok(command) => cdp_input(store, mut c, at, tab, method, command),
+                .Err(reason) => cdp_invalid(reason),
+            }
+        },
         "Input.dispatchKeyEvent" => {
             if !view_now.live { return missing }
             match cdp_key(params) {
@@ -380,101 +465,10 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     }
 }
 
-/// Runs a command in a trusted page's scripts, or returns `.None` for any other page.
-priv fn cdp_live(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str) -> Option<Result<BrowserRun, str>>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let allow = c.policy.allow_private
-    // The page lays itself out for the viewport of the session that asks.
-    let full = "${command[0..command.len() - 1]},\"width\":${c.sessions[at].width},\"height\":${c.sessions[at].height}}"
-    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| browser_run(mut doc, full, allow))
-    let .Some(result) = ran ?? .None else { return .None }
-    match result {
-        .Err(reason) => .Some(.Err(reason.clone())),
-        .Ok(run) => {
-            if run.changed {
-                for i in 0..c.sessions.len() {
-                    if c.sessions[i].target == tab { c.after.push(cdp_event(c.sessions[i].id, "DOM.documentUpdated", "{}")) }
-                }
-            }
-            if !run.navigate.is_empty() {
-                // Scripts may not make this server contact another origin.
-                if !browser_trusts(c.policy, run.navigate) { return .Some(.Err("the page tried to open another origin, which is blocked")) }
-                if cdp_navigate(store, mut c, tab, run.navigate, .Push) is .Err(reason) { return .Some(.Err(reason.clone())) }
-            }
-            .Some(.Ok(run.clone()))
-        },
-    }
-}
-
-/// How long Runtime.evaluate waits for a promise. The client's other commands wait with it.
-priv const CDP_PROMISE_MS: u64 = 10_000
-/// The longest pause between looks at a pending promise. A page timer that is due sooner shortens it.
-priv const CDP_POLL_MS: u64 = 50
-
-/// Evaluates in a trusted page's main context. Results are always copied, never kept as remote objects.
-priv fn cdp_evaluate(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, source: str, params: std.json.Value) -> Option<Result<str, CdpError>>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if params.get_view("contextId") is .Some(value) {
-        if c.sessions[at].isolated.contains(value.as_u64() ?? 0) { return .Some(cdp_invalid("isolated worlds cannot run scripts")) }
-    }
-    let wait = cdp_flag(params, "awaitPromise")
-    // The key is new each time, so an answer can never belong to an earlier promise or to another page.
-    let key = if wait { ",\"key\":\"${browser_id()}\"" } else { "" }
-    let .Some(first) = cdp_live(store, mut c, at, tab, "{\"op\":\"eval\",\"expression\":${cdp_json(source)}$key}") else { return .None }
-    let ran: Result<BrowserRun, str> = first
-    let deadline = std.sys.Clock.now() + CDP_PROMISE_MS * 1_000_000
-    while ran is .Ok(run) && run.waiting {
-        let now = std.sys.Clock.now()
-        if now >= deadline {
-            let _ = cdp_live(store, mut c, at, tab, "{\"op\":\"forget\"$key}")
-            return .Some(cdp_fail("the promise did not settle within $CDP_PROMISE_MS ms"))
-        }
-        // The page is free meanwhile, so another client can do what the promise waits for.
-        let left = (deadline - now) / 1_000_000 + 1
-        std.sys.Clock.sleep(std.time.millis(std.num.min(left, std.num.clamp(run.timer ?? CDP_POLL_MS, 1, CDP_POLL_MS)).to_i64()))
-        let .Some(next) = cdp_live(store, mut c, at, tab, "{\"op\":\"await\"$key}") else {
-            return .Some(cdp_fail("the page changed before the promise settled"))
-        }
-        ran = next
-    }
-    match ran {
-        .Err(reason) => {
-            let error = "{\"type\":\"object\",\"subtype\":\"error\",\"description\":${cdp_json(reason)}}"
-            .Some(.Ok("{\"result\":$error,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\",\"lineNumber\":0,\"columnNumber\":0,\"exception\":$error}}"))
-        },
-        .Ok(run) => .Some(cdp_result(run.value, cdp_flag(params, "returnByValue"))),
-    }
-}
-
-/// A JSON value as a CDP remote object. An empty text stands for `undefined`.
-priv fn cdp_result(raw: str, by_value: bool) -> Result<str, CdpError> {
-    if raw.is_empty() { return .Ok("{\"result\":{\"type\":\"undefined\"}}") }
-    let value = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return cdp_fail("the script engine returned an invalid value") }
-    if (value.is_object() || value.is_array()) && !by_value { return cdp_invalid("an object result needs returnByValue") }
-    let kind = if value.is_null() { "\"object\",\"subtype\":\"null\"" }
-        else if value.is_array() { "\"object\",\"subtype\":\"array\"" }
-        else if value.is_object() { "\"object\"" }
-        else if value.as_str() is .Some(_) { "\"string\"" }
-        else if value.as_bool() is .Some(_) { "\"boolean\"" }
-        else { "\"number\"" }
-    .Ok("{\"result\":{\"type\":$kind,\"value\":$raw}}")
-}
-
-test "script values become remote objects" {
-    for (raw, want) in [
-        ("", "{\"type\":\"undefined\"}"), ("null", "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}"),
-        ("[1]", "{\"type\":\"object\",\"subtype\":\"array\",\"value\":[1]}"), ("{}", "{\"type\":\"object\",\"value\":{}}"),
-        ("\"a\"", "{\"type\":\"string\",\"value\":\"a\"}"), ("true", "{\"type\":\"boolean\",\"value\":true}"), ("1.5", "{\"type\":\"number\",\"value\":1.5}"),
-    ] {
-        assert cdp_result(raw, true) is .Ok(text) && text == "{\"result\":$want}"
-    }
-    assert cdp_result("{}", false) is .Err(_)
-    assert cdp_result("nonsense", true) is .Err(_)
-}
-
 /// Sends an input event to a trusted page.
 priv fn cdp_input(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, method: str, command: str) -> Result<str, CdpError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if c.sessions.any(|s| s.target == tab && s.ignore_input) { return .Ok("{}") }
     let .Some(ran) = cdp_live(store, mut c, at, tab, command) else {
         return .Err(CdpError { code: -32601, message: "'$method' is not supported on a page without scripts" })
     }
@@ -519,6 +513,41 @@ test "mouse events are checked before they reach a page" {
             assert !command.contains("extra")
         }
     }
+}
+
+/// The session command for a touch event. Pressure and the size of a finger are ignored.
+priv fn cdp_touch(params: std.json.Value) -> Result<str, str> {
+    let kind = cdp_text(params, "type")
+    if !(kind is "touchStart" | "touchMove" | "touchEnd" | "touchCancel") { return .Err("type must be touchStart, touchMove, touchEnd or touchCancel") }
+    let .Some(list) = params.get_view("touchPoints") else { return .Err("touchPoints must be an array") }
+    if !list.is_array() || list.len() > 16 { return .Err("touchPoints must be an array of at most 16 points") }
+    let ends = kind is "touchEnd" | "touchCancel"
+    if ends != (list.len() == 0) { return .Err(if ends { "touchPoints must be empty when a touch ends" } else { "touchPoints must not be empty" }) }
+    let points: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { break }
+        let at: Vec<str> = []
+        for key in ["x", "y"] {
+            let given: Option<f64> = if one.get_view(key) is .Some(value) { value.as_f64() } else { .None }
+            let .Some(n) = given else { return .Err("$key must be a number") }
+            at.push("\"$key\":${std.json.encode(n)}")
+        }
+        // Without an id a point is known by its place in the list.
+        let id: Option<f64> = if one.get_view("id") is .Some(value) { value.as_f64() } else { .Some(i.to_f64()) }
+        let .Some(finger) = id else { return .Err("id must be a number") }
+        points.push("{\"id\":${std.json.encode(finger)},${std.text.join(at, ",")}}")
+    }
+    let held: Option<u64> = if params.get_view("modifiers") is .Some(value) { value.as_u64() } else { .Some(0) }
+    let .Some(modifiers) = held else { return .Err("modifiers must be a non-negative integer") }
+    .Ok("{\"op\":\"touch\",\"type\":\"$kind\",\"modifiers\":$modifiers,\"points\":[${std.text.join(points, ",")}]}")
+}
+
+test "touch events are checked before they reach a page" {
+    for (text, want) in [
+        ("{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":1,\"y\":2}]}", true), ("{\"type\":\"touchEnd\",\"touchPoints\":[]}", true),
+        ("{\"type\":\"touchStart\",\"touchPoints\":[]}", false), ("{\"type\":\"touchEnd\",\"touchPoints\":[{\"x\":1,\"y\":2}]}", false),
+        ("{\"type\":\"touchMove\",\"touchPoints\":[{\"x\":\"1\",\"y\":2}]}", false), ("{\"type\":\"touchStart\"}", false), ("{\"type\":\"tap\",\"touchPoints\":[]}", false),
+    ] { assert cdp_touch(std.json.Value.parse(text)?) is .Ok(_) == want }
 }
 
 /// The session command for a key event. Fields that only describe the hardware key are ignored.
@@ -740,6 +769,7 @@ priv fn cdp_target(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, a
             let known = store.with(|mut s: BrowserState| -> bool {
                 let found = s.contexts.any(|x| x.id == id)
                 s.contexts.retain(|x| x.id != id)
+                s.jars.retain(|x| x.context != id)
                 found
             })
             if !known { return cdp_fail("Failed to find context with id") }
@@ -753,13 +783,36 @@ priv fn cdp_target(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, a
 /// Runs a load and answers with its frame. A failure is part of the result, as in Chrome.
 priv fn cdp_navigate(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, tab: str, url: str, how: BrowserMove) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    match browser_go(store, tab, url, how, c.policy, CDP_TIMEOUT) {
+    if c.sessions.any(|s| s.target == tab && s.blocked.any(|pattern| cdp_wild(pattern, url))) { return .Err("net::ERR_BLOCKED_BY_CLIENT") }
+    cdp_arrived(store, mut c, tab, browser_go(store, tab, url, how, cdp_policy(c, tab), CDP_TIMEOUT))
+}
+
+/// Reports a finished load to every session on the page.
+priv fn cdp_arrived(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, tab: str, done: Result<str, str>) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match done {
         .Err(reason) => .Err(reason.clone()),
         .Ok(loader) => {
             if cdp_look(store, tab) is .Some(v) { cdp_loaded(store, mut c, v) }
+            cdp_frames(store, mut c, tab)
             .Ok(loader.clone())
         },
     }
+}
+
+/// The reply to Page.navigate, or to one of the commands that also load a document.
+priv fn cdp_landed(tab: str, method: str, done: Result<str, str>) -> Result<str, CdpError> {
+    match done {
+        .Ok(loader) => .Ok(if method == "Page.navigate" { "{\"frameId\":\"$tab\",\"loaderId\":\"$loader\"}" } else { "{}" }),
+        .Err(reason) => if method == "Page.navigate" { .Ok("{\"frameId\":\"$tab\",\"errorText\":${cdp_json(reason)}}") } else { cdp_fail(reason) },
+    }
+}
+
+/// Loads a document for a client's command, or pauses it for a session that intercepts it.
+priv fn cdp_visit(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, url: str, how: BrowserMove, method: str) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if cdp_pause(mut c, at, tab, url, how, method) { return .Ok("{}") }
+    cdp_landed(tab, method, cdp_navigate(store, mut c, tab, url, how))
 }
 
 priv fn cdp_page(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, method: str, params: std.json.Value) -> Result<str, CdpError>
@@ -776,24 +829,19 @@ priv fn cdp_page(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at:
             let on = cdp_flag(params, "enabled")
             let fresh = on && !c.sessions[at].lifecycle
             c.sessions[at].lifecycle = on
-            // The current document has already loaded, so its milestones are replayed.
-            if fresh { for name in ["commit", "DOMContentLoaded", "load", "networkAlmostIdle", "networkIdle"] { cdp_lifecycle(mut c, at, v, name) } }
+            // What the current document has already reached is replayed.
+            let names: Vec<str> = if c.sessions[at].loading { ["commit"] } else { ["commit", "DOMContentLoaded", "load", "networkAlmostIdle", "networkIdle"] }
+            if fresh { for name in names { cdp_lifecycle(mut c, at, v, name) } }
             .Ok("{}")
         },
         "Page.navigate" => {
             let url = cdp_text(params, "url")
             if url.is_empty() { return cdp_invalid("url must be a non-empty string") }
-            match cdp_navigate(store, mut c, v.id, url, .Push) {
-                .Ok(loader) => .Ok("{\"frameId\":\"${v.id}\",\"loaderId\":\"$loader\"}"),
-                .Err(reason) => .Ok("{\"frameId\":\"${v.id}\",\"errorText\":${cdp_json(reason)}}"),
-            }
+            cdp_visit(store, mut c, at, v.id, url, .Push, method)
         },
         "Page.reload" => {
             if !cdp_text(params, "scriptToEvaluateOnLoad").is_empty() { return cdp_fail(CDP_NO_SCRIPT) }
-            match cdp_navigate(store, mut c, v.id, v.url, .Reload) {
-                .Ok(_) => .Ok("{}"),
-                .Err(reason) => cdp_fail(reason),
-            }
+            cdp_visit(store, mut c, at, v.id, v.url, .Reload, method)
         },
         "Page.getNavigationHistory" => {
             let body = store.with(|mut s: BrowserState| -> str {
@@ -811,17 +859,20 @@ priv fn cdp_page(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at:
                 .Some(s.tabs[i].history[k].url.clone())
             })
             let .Some(found) = url else { return cdp_invalid("No entry with passed id") }
-            match cdp_navigate(store, mut c, v.id, found, .Entry { id }) {
-                .Ok(_) => .Ok("{}"),
-                .Err(reason) => cdp_fail(reason),
-            }
+            cdp_visit(store, mut c, at, v.id, found, .Entry { id }, method)
         },
         "Page.addScriptToEvaluateOnNewDocument" => {
             // Clients register an empty script only to get an isolated world.
-            let source = cdp_text(params, "source").trim()
-            if !source.is_empty() && !(source.starts_with("//") && !source.contains("\n")) { return cdp_fail(CDP_NO_SCRIPT) }
+            let source = cdp_text(params, "source")
+            let world = cdp_text(params, "worldName")
+            let idle = source.trim().is_empty() || (source.trim().starts_with("//") && !source.trim().contains("\n"))
+            if !idle && c.policy.trusted.is_empty() { return cdp_fail(CDP_NO_SCRIPT) }
+            if !idle && !world.is_empty() { return cdp_fail("isolated worlds cannot run scripts") }
             let id = store.with(|mut s: BrowserState| -> u64 { browser_take(mut s, 1) })
-            c.sessions[at].worlds.push(CdpScript { id: "$id", world: cdp_text(params, "worldName") })
+            c.sessions[at].worlds.push(CdpScript { id: "$id", world, source: if idle { "" } else { source.clone() } })
+            if !idle && v.live && cdp_flag(params, "runImmediately") {
+                let _ = cdp_live(store, mut c, at, v.id, "{\"op\":\"object\",\"expression\":${cdp_json(source)},\"byValue\":false,${cdp_keep(c.sessions[at], v, "")}}")
+            }
             .Ok("{\"identifier\":\"$id\"}")
         },
         "Page.removeScriptToEvaluateOnNewDocument" => {
@@ -835,125 +886,29 @@ priv fn cdp_page(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at:
             c.before = std.mem.take(mut c.after)
             .Ok("{\"executionContextId\":$id}")
         },
+        "Page.resetNavigationHistory" => {
+            store.with(|mut s: BrowserState| -> () {
+                let .Some(i) = browser_find(s, v.id) else { return }
+                let now = s.tabs[i].history[s.tabs[i].at].clone()
+                s.tabs[i].history = [now]
+                s.tabs[i].at = 0
+            })
+            .Ok("{}")
+        },
+        "Page.handleJavaScriptDialog" => cdp_fail("No dialog is showing"),
+        "Page.getLayoutMetrics" => {
+            let (width, height) = (c.sessions[at].width, c.sessions[at].height)
+            let answer: Option<Result<str, str>> = browser_read(store, v.id, |mut doc| cdp_extent(doc, width, height))
+            match answer ?? .Err(BROWSER_NO_PAGE) { .Ok(text) => .Ok(text), .Err(reason) => cdp_fail(reason) }
+        },
+        "Page.printToPDF" => cdp_print(store, mut c, at, v.id, params),
+        "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck" => cdp_screencast(store, mut c, at, v.id, method, params),
         "Page.captureScreenshot" => cdp_capture(store, c.sessions[at], v.id, params),
         "Page.close" => {
             let _ = cdp_close(store, mut c, v.id)
             .Ok("{}")
         },
         _ => .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
-    }
-}
-
-/// The parser keeps some text, such as a title's, on the element itself. Those get a text node of
-/// their own at `count + id`, so clients see an ordinary tree.
-priv fn cdp_children(tree: html.Tree, id: u64) -> Vec<u64> {
-    let count = tree.nodes().len()
-    let out: Vec<u64> = []
-    if id >= count { return out }
-    if tree.nodes()[id].kind is .Element && !tree.nodes()[id].text.is_empty() { out.push(count + id) }
-    for child in tree.children(id) {
-        if id != 0 || tree.nodes()[child].kind is .Element { out.push(child) }
-    }
-    out
-}
-
-/// `depth` counts the levels of children to include. The parser bounds nesting, and so this recursion.
-priv fn cdp_node(doc: BrowserDoc, id: u64, depth: u64) -> str {
-    let count = doc.tree.nodes().len()
-    let ids = "\"nodeId\":${doc.base + id},\"backendNodeId\":${doc.base + id}"
-    let node: view html.Node = doc.tree.nodes()[if id < count { id } else { id - count }]
-    if id >= count || node.kind is .Text {
-        return "{$ids,\"nodeType\":3,\"nodeName\":\"#text\",\"localName\":\"\",\"nodeValue\":${cdp_json(node.text)}}"
-    }
-    let children = cdp_children(doc.tree, id)
-    let below = ""
-    if depth > 0 {
-        let rows: Vec<str> = []
-        for child in children { rows.push(cdp_node(doc, child, depth - 1)) }
-        below = ",\"children\":[${std.text.join(rows, ",")}]"
-    }
-    if id == 0 {
-        let url = cdp_json(doc.url)
-        return "{$ids,\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"childNodeCount\":${children.len()},\"documentURL\":$url,\"baseURL\":${cdp_json(document_base(doc.tree, doc.url))},\"xmlVersion\":\"\"$below}"
-    }
-    "{$ids,\"nodeType\":1,\"nodeName\":${cdp_json(std.text.ascii_upper_str(node.tag))},\"localName\":${cdp_json(node.tag)},\"nodeValue\":\"\",\"childNodeCount\":${children.len()},\"attributes\":${cdp_attributes(node)}$below}"
-}
-
-priv fn cdp_attributes(node: html.Node) -> str {
-    let parts: Vec<str> = []
-    for attr in node.attrs {
-        parts.push(cdp_json(attr.name))
-        parts.push(cdp_json(attr.value))
-    }
-    "[${std.text.join(parts, ",")}]"
-}
-
-/// The tree index a command names, or `.None` for a node of another document.
-priv fn cdp_node_id(doc: BrowserDoc, params: std.json.Value) -> Option<u64> {
-    for key in ["nodeId", "backendNodeId"] {
-        if params.get_view(key) is .Some(value) {
-            let .Some(id) = value.as_u64() else { return .None }
-            let count = doc.tree.nodes().len()
-            if id < doc.base || id - doc.base >= count * 2 { return .None }
-            let index = id - doc.base
-            if index >= count && !cdp_children(doc.tree, index - count).contains(index) { return .None }
-            return .Some(index)
-        }
-    }
-    .None
-}
-
-priv fn cdp_depth(params: std.json.Value, fallback: u64) -> Option<u64> {
-    let .Some(value) = params.get_view("depth") else { return .Some(fallback) }
-    let .Some(n) = value.as_i64() else { return .None }
-    if n == -1 { return .Some(1024) }
-    if n < 0 { return .None }
-    .Some(n.to_u64())
-}
-
-priv fn cdp_dom(doc: BrowserDoc, method: str, params: std.json.Value, mut c: CdpClient, at: u64) -> Result<str, CdpError> {
-    if !(method is "DOM.getDocument" | "DOM.describeNode" | "DOM.requestChildNodes" | "DOM.querySelector" |
-        "DOM.querySelectorAll" | "DOM.getOuterHTML" | "DOM.getAttributes") {
-        return .Err(CdpError { code: -32601, message: "'$method' is not supported" })
-    }
-    let .Some(depth) = cdp_depth(params, if method == "DOM.getDocument" { 2 } else if method == "DOM.requestChildNodes" { 1 } else { 0 }) else {
-        return cdp_invalid("depth must be -1 or a non-negative integer")
-    }
-    if method == "DOM.getDocument" { return .Ok("{\"root\":${cdp_node(doc, 0, depth)}}") }
-    if params.get_view("objectId") is .Some(_) { return cdp_invalid("objectId is not supported, use nodeId or backendNodeId") }
-    let .Some(id) = cdp_node_id(doc, params) else { return cdp_fail("Could not find node with given id") }
-    let count = doc.tree.nodes().len()
-    let element = id < count && doc.tree.nodes()[id].kind is .Element
-    match method {
-        "DOM.describeNode" => .Ok("{\"node\":${cdp_node(doc, id, depth)}}"),
-        "DOM.requestChildNodes" => {
-            let rows: Vec<str> = []
-            for child in cdp_children(doc.tree, id) { rows.push(cdp_node(doc, child, if depth == 0 { 0 } else { depth - 1 })) }
-            let session = c.sessions[at].id.clone()
-            c.before.push(cdp_event(session, "DOM.setChildNodes", "{\"parentId\":${doc.base + id},\"nodes\":[${std.text.join(rows, ",")}]}"))
-            .Ok("{}")
-        },
-        "DOM.getOuterHTML" => {
-            let text = if id < count { browser_outer(doc, id) } else { escaped(doc.tree.nodes()[id - count].text) }
-            .Ok("{\"outerHTML\":${cdp_json(text)}}")
-        },
-        "DOM.getAttributes" => {
-            if !element { return cdp_fail("Node is not an Element") }
-            .Ok("{\"attributes\":${cdp_attributes(doc.tree.nodes()[id])}}")
-        },
-        _ => {
-            if id != 0 && !element { return cdp_fail("Node is not an Element") }
-            match browser_query(doc.tree, id, cdp_text(params, "selector")) {
-                .Err(reason) => cdp_fail(reason),
-                .Ok(found) => {
-                    if method == "DOM.querySelector" {
-                        return .Ok("{\"nodeId\":${if found.is_empty() { 0 } else { doc.base + found[0] }}}")
-                    }
-                    let ids = found.map(|n| "${doc.base + n}")
-                    .Ok("{\"nodeIds\":[${std.text.join(ids, ",")}]}")
-                },
-            }
-        },
     }
 }
 

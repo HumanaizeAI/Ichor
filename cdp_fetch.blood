@@ -1,0 +1,179 @@
+namespace ichor
+
+// Request interception. A paused document makes the command that opens it wait for its reply until the client
+// has decided. Requests of a trusted page's scripts wait inside the page, see live/cdp.js.
+
+/// A paused document request, and the command that is still waiting for its reply.
+priv struct CdpHeld {
+    id: str
+    /// The session that intercepts.
+    owner: str
+    /// The session and message that asked for the document.
+    session: str
+    message: i64
+    method: str
+    tab: str
+    url: str
+    how: BrowserMove
+}
+
+priv const CDP_FETCH_REASONS: [str; 14] = ["Failed", "Aborted", "TimedOut", "AccessDenied", "ConnectionClosed", "ConnectionReset", "ConnectionRefused",
+    "ConnectionAborted", "ConnectionFailed", "NameNotResolved", "InternetDisconnected", "AddressUnreachable", "BlockedByClient", "BlockedByResponse"]
+
+/// The network error name for a Fetch error reason, such as net::ERR_TIMED_OUT, or "" for an unknown one.
+priv fn cdp_net_error(reason: str) -> str {
+    if !CDP_FETCH_REASONS.any(|x| x == reason) { return "" }
+    let out = "net::ERR"
+    for i in 0..reason.len() {
+        if reason.byte(i) <= 'Z' { out.push("_") }
+        out.push(std.text.ascii_upper_str(reason[i..i + 1].clone()))
+    }
+    out
+}
+
+test "Fetch error reasons" {
+    assert cdp_net_error("TimedOut") == "net::ERR_TIMED_OUT" && cdp_net_error("Failed") == "net::ERR_FAILED"
+    assert cdp_net_error("failed").is_empty() && cdp_net_error("").is_empty()
+}
+
+/// Pauses a document request when a session of this client intercepts its URL.
+priv fn cdp_pause(mut c: CdpClient, at: u64, tab: str, url: str, how: BrowserMove, method: str) -> bool {
+    let owner: Option<str> = .None
+    for s in c.sessions {
+        if s.target == tab && s.pauses is .Some(patterns) && patterns.any(|p| (p.kind is "" | "Document") && cdp_wild(p.url, url)) {
+            owner = .Some(s.id.clone())
+            break
+        }
+    }
+    let .Some(id) = owner else { return false }
+    // A newer navigation replaces one that is still paused.
+    for held in cdp_take_held(mut c, |h| h.tab == tab) { c.after.push(cdp_reply(held.message, held.session, cdp_landed(tab, held.method, .Err("net::ERR_ABORTED")))) }
+    c.serial += 1
+    let request = "interception-job-${c.serial}.0"
+    c.held.push(CdpHeld { id: request.clone(), owner: id.clone(), session: c.sessions[at].id.clone(), message: c.message, method: method.clone(), tab: tab.clone(), url: url.clone(), how })
+    let cut = url.find("#") catch { NotFound => url.len() }
+    c.after.push(cdp_event(id, "Fetch.requestPaused", "{\"requestId\":\"$request\",\"frameId\":\"$tab\",\"resourceType\":\"Document\",\"request\":{\"url\":${cdp_json(url[0..cut].clone())},\"method\":\"GET\",\"headers\":{},\"initialPriority\":\"VeryHigh\",\"referrerPolicy\":\"strict-origin-when-cross-origin\"}}"))
+    c.silent = true
+    true
+}
+
+priv fn cdp_take_held(mut c: CdpClient, which: CdpHeld -> bool) -> Vec<CdpHeld> {
+    let taken = c.held.filter(|h| which(h))
+    c.held.retain(|h| !which(h))
+    taken
+}
+
+/// Sends the reply that a held command was waiting for, ahead of the events of its load.
+priv fn cdp_resume(mut c: CdpClient, held: CdpHeld, done: Result<str, str>) {
+    let events = std.mem.take(mut c.after)
+    c.after.push(cdp_reply(held.message, held.session, cdp_landed(held.tab, held.method, done)))
+    for event in events { c.after.push(event.clone()) }
+}
+
+priv fn cdp_fetch(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, method: str, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let own = c.sessions[at].id.clone()
+    match method {
+        "Fetch.enable" => {
+            if cdp_flag(params, "handleAuthRequests") { return cdp_invalid("handleAuthRequests is not supported") }
+            let patterns: Vec<CdpPattern> = []
+            if params.get_view("patterns") is .Some(list) {
+                if !list.is_array() { return cdp_invalid("patterns must be an array") }
+                for i in 0..list.len() {
+                    let .Some(one) = list.at_view(i) else { break }
+                    if cdp_text(one, "requestStage") == "Response" { return cdp_invalid("only the Request stage can be intercepted") }
+                    let url = if one.get_view("urlPattern") is .Some(_) { cdp_text(one, "urlPattern") } else { "*" }
+                    patterns.push(CdpPattern { url, kind: cdp_text(one, "resourceType") })
+                }
+                if list.len() == 0 { patterns.push(CdpPattern { url: "*", kind: "" }) }
+            } else {
+                patterns.push(CdpPattern { url: "*", kind: "" })
+            }
+            c.sessions[at].pauses = .Some(patterns)
+            cdp_apply(store, mut c, at, v)
+        },
+        "Fetch.disable" => {
+            c.sessions[at].pauses = .None
+            let _ = cdp_apply(store, mut c, at, v)?
+            for held in cdp_take_held(mut c, |h| h.owner == own) {
+                let earlier = std.mem.take(mut c.after)
+                let done = cdp_navigate(store, mut c, held.tab, held.url, held.how)
+                cdp_resume(mut c, held, done)
+                for event in std.mem.take(mut c.after) { earlier.push(event.clone()) }
+                c.after = earlier
+            }
+            .Ok("{}")
+        },
+        "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" | "Fetch.getResponseBody" | "Fetch.takeResponseBodyAsStream" => {
+            if c.sessions[at].pauses is .None { return cdp_fail("Fetch domain is not enabled") }
+            let id = cdp_text(params, "requestId")
+            let start = "${v.loader}."
+            let inner: u64 = if v.live && id.starts_with(start) { std.num.parse_u64(id[start.len()..id.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } } else { 0 }
+            let held = c.held.find_index(|h| h.id == id && h.owner == own)
+            if inner == 0 && held is .None { return cdp_invalid("Invalid InterceptionId.") }
+            let url = if held is .Some(i) { c.held[i].url.clone() } else { "" }
+            let page: Option<Page> = .None
+            let error = ""
+            match method {
+                "Fetch.continueRequest" => {
+                    for key in ["postData", "headers"] { if params.get_view(key) is .Some(_) { return cdp_invalid("$key cannot be changed") } }
+                    if !(cdp_text(params, "method") is "" | "GET") { return cdp_invalid("only GET requests are supported") }
+                    if cdp_flag(params, "interceptResponse") { return cdp_invalid("only the Request stage can be intercepted") }
+                    if !cdp_text(params, "url").is_empty() { url = cdp_text(params, "url") }
+                },
+                "Fetch.failRequest" => {
+                    error = cdp_net_error(cdp_text(params, "errorReason"))
+                    if error.is_empty() { return cdp_invalid("Unknown errorReason") }
+                },
+                "Fetch.fulfillRequest" => match cdp_fulfilled(params, url) {
+                    .Ok(made) => { page = .Some(made.clone()) },
+                    .Err(reason) => return cdp_invalid(reason),
+                },
+                _ => return cdp_fail("Can only get response body on requests captured after headers received."),
+            }
+            if inner != 0 {
+                let decision = if !error.is_empty() { "\"what\":\"fail\",\"ok\":false" } else if page is .Some(given) {
+                    let text = std.text.from_utf8_slice(given.body) catch { std.Malformed { .. } => return cdp_invalid("body must be UTF-8 text") }
+                    "\"what\":\"fulfill\",\"ok\":${given.status < 300},\"status\":${given.status},\"body\":${cdp_json(text)}"
+                } else { "\"what\":\"continue\",\"url\":${cdp_json(url)}" }
+                return cdp_ask(store, mut c, at, v.id, "{\"op\":\"decide\",\"id\":$inner,\"session\":${cdp_json(own)},$decision}", false)
+            }
+            for held in cdp_take_held(mut c, |h| h.id == id) {
+                let done: Result<str, str> = if !error.is_empty() { .Err(error.clone()) } else if page is .Some(given) {
+                    // An error status fails here as it does when a server sends it.
+                    if given.status >= 400 { .Err("HTTP status ${given.status}") } else {
+                        match move browser_doc(given, browser_id()) {
+                            .Ok(doc) => match move browser_start(move doc, given, cdp_policy(c, held.tab)) {
+                                .Ok(started) => cdp_arrived(store, mut c, held.tab, browser_put(store, held.tab, move started, held.how)),
+                                .Err(reason) => .Err(reason),
+                            },
+                            .Err(reason) => .Err(reason),
+                        }
+                    }
+                } else { cdp_navigate(store, mut c, held.tab, url, held.how) }
+                cdp_resume(mut c, held, done)
+            }
+            .Ok("{}")
+        },
+        _ => .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
+    }
+}
+
+/// The response that a client made up for a request.
+priv fn cdp_fulfilled(params: std.json.Value, url: str) -> Result<Page, str> {
+    let code: u64 = if params.get_view("responseCode") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+    if code < 200 || code > 599 { return .Err("responseCode must be from 200 to 599") }
+    if code >= 300 && code < 400 { return .Err("a redirect cannot be made up, use Fetch.continueRequest with a url") }
+    if params.get_view("binaryResponseHeaders") is .Some(_) { return .Err("binaryResponseHeaders are not supported, use responseHeaders") }
+    let kind = ""
+    if params.get_view("responseHeaders") is .Some(list) {
+        if !list.is_array() { return .Err("responseHeaders must be an array") }
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { break }
+            if std.text.eq_ignore_ascii_case(cdp_text(one, "name"), "content-type") { kind = cdp_text(one, "value") }
+        }
+    }
+    let body = std.enc.base64_decode_vec(std.bytes.of_str(cdp_text(params, "body")), .Standard) catch { std.Malformed { .. } => return .Err("body must be base64") }
+    if body.len() > MAX_PAGE_BYTES { return .Err("body exceeds 8 MiB") }
+    .Ok(Page { url: url.clone(), status: code.to_u16(), content_type: kind, body })
+}

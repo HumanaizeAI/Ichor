@@ -6,16 +6,20 @@ priv const MCP_MAX_BATCH: u64 = 64
 priv const MCP_MAX_HISTORY: u64 = 50
 priv const MCP_TIMEOUT: u64 = 30
 /// What `--slim` lists. Other tools still work by name, so this only saves client context.
-priv const MCP_SLIM: [str; 5] = ["browser_navigate", "browser_snapshot", "browser_markdown", "browser_close", "browser_screenshot"]
+priv const MCP_SLIM: [str; 9] = ["browser_navigate", "browser_snapshot", "browser_markdown", "browser_close", "browser_screenshot",
+    "browser_click", "browser_evaluate", "browser_fill", "browser_wait_for"]
 priv const MCP_NO_PAGE: str = "no page is open, call browser_navigate first"
 
-/// Only tools that work on a static page. Anything that needs JavaScript or input is left out.
-priv const MCP_TOOLS: str = r#"{"tools":[
-{"name":"browser_navigate","description":"Fetch an HTTP or HTTPS page and make it the current page. JavaScript does not run. A failed navigation keeps the current page.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"Absolute HTTP or HTTPS URL"}},"required":["url"]}},
+/// One tool per line. MCP_STORAGE_TOOLS and MCP_LIVE_TOOLS have the rest in the same form.
+priv const MCP_TOOLS: str = r#"{"name":"browser_navigate","description":"Fetch an HTTP or HTTPS page and make it the page of the active tab. A failed navigation keeps the page that was there.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"Absolute HTTP or HTTPS URL"},"waitUntil":{"type":"string","enum":["load","domcontentloaded","networkidle0"],"description":"Accepted for compatibility. The tool always returns after the load event"}},"required":["url"]}},
 {"name":"browser_back","description":"Fetch the previous page in the history again.","inputSchema":{"type":"object","properties":{}}},
 {"name":"browser_forward","description":"Fetch the next page in the history again.","inputSchema":{"type":"object","properties":{}}},
 {"name":"browser_reload","description":"Fetch the current page again.","inputSchema":{"type":"object","properties":{}}},
-{"name":"browser_close","description":"Close the current page and clear the history.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_close","description":"Close every tab.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_tab_list","description":"List the open tabs, one per line: tab ID, URL and title. The active tab starts with *.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_tab_new","description":"Open a tab and make it the active one. All other tools work on the active tab. Tabs share cookies, and each has its own page and history.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"Absolute HTTP or HTTPS URL (default about:blank)"}}}},
+{"name":"browser_tab_switch","description":"Make a tab the active one. Refs from an earlier listing stop working.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string","description":"ID from browser_tab_list, such as tab-1"}},"required":["tab_id"]}},
+{"name":"browser_tab_close","description":"Close a tab. The first remaining tab becomes active if the active one closes.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string","description":"ID from browser_tab_list (default the active tab)"}}}},
 {"name":"browser_snapshot","description":"Get the URL, title, controls with refs and readable text of the current page. Leaves out elements hidden by HTML, ARIA or an inline style, but does not apply stylesheets.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Characters shared by whole control lines, then page text (default 4000). URL and title are capped at 256 each"}}}},
 {"name":"browser_markdown","description":"Get the current page as Markdown. Link targets stay as written in the page.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters (default 4000)"}}}},
 {"name":"browser_links","description":"List the links on the current page, one JSON object per line: {text, href}, with absolute URLs.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Maximum links (default 100)"},"internal_only":{"type":"boolean","description":"Only links on the same origin as the page"}}}},
@@ -25,8 +29,8 @@ priv const MCP_TOOLS: str = r#"{"tools":[
 {"name":"browser_count","description":"Count the elements that match a CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]}},
 {"name":"browser_get_attribute","description":"Read an attribute, as written in the page, of the element with a ref or of the first match for a CSS selector. Empty when the attribute is missing.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"attribute":{"type":"string","description":"Attribute name, such as href or value"},"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters (default 4000)"}},"required":["attribute"]}},
 {"name":"browser_extract","description":"Extract one JSON object from a map of field name to CSS selector. A field holds the text of the first match, or null. End the selector with @attr to read an attribute, and the field name with [] to get every match.","inputSchema":{"type":"object","properties":{"schema":{"type":"object","description":"Map of field name to CSS selector, at most 100 fields","additionalProperties":{"type":"string"}}},"required":["schema"]}},
-{"name":"browser_screenshot","description":"Render the static page to a PNG image. JavaScript does not run.","inputSchema":{"type":"object","properties":{"width":{"type":"integer","minimum":1,"maximum":32768,"description":"Width in CSS pixels (default 1280)"},"height":{"type":"integer","minimum":1,"maximum":32768,"description":"Height in CSS pixels (default 720). The image can have at most 16777216 pixels"}}}}
-]}"#
+{"name":"browser_screenshot","description":"Render the page to a PNG image.","inputSchema":{"type":"object","properties":{"width":{"type":"integer","minimum":1,"maximum":32768,"description":"Width in CSS pixels (default 1280)"},"height":{"type":"integer","minimum":1,"maximum":32768,"description":"Height in CSS pixels (default 720). The image can have at most 16777216 pixels"}}}},
+{"name":"browser_pdf","description":"Print the page to a PDF. Sizes and margins are in inches.","inputSchema":{"type":"object","properties":{"landscape":{"type":"boolean"},"print_background":{"type":"boolean"},"scale":{"type":"number","minimum":0.1,"maximum":2},"paper_width":{"type":"number","exclusiveMinimum":0,"maximum":200},"paper_height":{"type":"number","exclusiveMinimum":0,"maximum":200},"margin_top":{"type":"number","minimum":0},"margin_bottom":{"type":"number","minimum":0},"margin_left":{"type":"number","minimum":0},"margin_right":{"type":"number","minimum":0}},"additionalProperties":false}}"#
 
 priv struct McpPage {
     url: str
@@ -39,18 +43,6 @@ priv struct McpPage {
 priv struct McpRefs {
     listing: u64 = 0
     nodes: Vec<(u64, u64)> = []
-}
-
-/// History keeps URLs only, so moving through it fetches again and memory stays at one page.
-/// `parsed` is that page's tree. It changes with the page, and an HTTP server may drop it.
-priv struct McpSession {
-    allow_private: bool
-    slim: bool = false
-    page: Option<McpPage> = .None
-    parsed: Option<McpView> = .None
-    history: Vec<str> = []
-    at: u64 = 0
-    refs: McpRefs = McpRefs {}
 }
 
 priv fn mcp_result(id: str, result: str) -> str {
@@ -140,45 +132,6 @@ priv fn mcp_parsed(move page: Page) -> Result<(McpPage, html.Tree), str> {
     let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
     let title = mcp_short((tree.title() ?? "").to_owned(), 4096)
     .Ok((McpPage { url: page.url.clone(), title, source }, move tree))
-}
-
-priv fn mcp_load(mut s: McpSession, url: str) -> Result<(), str>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let (page, tree) = match move fetch_url(url, s.allow_private, "ichor/0.1.0", MCP_TIMEOUT) {
-        .Ok(fetched) => match move mcp_parsed(move fetched) {
-            .Ok(ready) => ready,
-            .Err(reason) => return .Err(reason),
-        },
-        .Err(reason) => return .Err(reason),
-    }
-    s.page = .Some(move page)
-    s.parsed = .Some(mcp_view(move tree))
-    s.refs.nodes = []
-    .Ok(())
-}
-
-/// The final URL, and the title if asked, of the page that just loaded.
-priv fn mcp_loaded(s: McpSession, verb: str, with_title: bool) -> str {
-    let .Some(page) = s.page else { return "" }
-    if with_title { "$verb ${page.url} — \"${page.title}\"" } else { "$verb ${page.url}" }
-}
-
-priv fn mcp_navigate(mut s: McpSession, url: str) -> Result<str, str>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    mcp_load(mut s, url)?
-    if !s.history.is_empty() { s.history = s.history.slice(0, s.at + 1) }
-    if s.history.len() == MCP_MAX_HISTORY { s.history = s.history.slice(1, MCP_MAX_HISTORY) }
-    s.history.push(url.clone())
-    s.at = s.history.len() - 1
-    .Ok(mcp_loaded(s, "Navigated to", true))
-}
-
-priv fn mcp_revisit(mut s: McpSession, at: u64, verb: str) -> Result<str, str>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let url = s.history[at].clone()
-    mcp_load(mut s, url)?
-    s.at = at
-    .Ok(mcp_loaded(s, verb, false))
 }
 
 priv fn mcp_render(page: McpPage, mode: str) -> Result<str, str> {
@@ -275,7 +228,7 @@ priv fn mcp_search(text: str, query: str, case_sensitive: bool, limit: u64, cont
     "${rows.len()} match(es). ${std.text.join(rows, "\n")}"
 }
 
-/// Runs a tool that only reads the current page. A screenshot is Base64, everything else is text.
+/// Runs a tool that only reads the current page. A screenshot or PDF is Base64, everything else is text.
 priv fn mcp_read(page: McpPage, mut parsed: McpView, mut refs: McpRefs, name: str, args: std.json.Value) -> Result<str, str>
     needs { std.sys.Random } {
     if name == "browser_links" {
@@ -293,12 +246,23 @@ priv fn mcp_read(page: McpPage, mut parsed: McpView, mut refs: McpRefs, name: st
     }
     if name == "browser_interactive_elements" { return mcp_elements(parsed.tree, mut refs, mcp_uint(args, "limit", 100)?) }
     if name == "browser_detect_forms" { return mcp_forms(page, parsed.tree, refs) }
-    if name == "browser_count" { return mcp_count(mut parsed, mcp_text(args, "selector")?) }
+    if name == "browser_count" {
+        let selector = mcp_text(args, "selector")?
+        // An invalid selector matches nothing, as in the reference.
+        return .Ok(match mcp_count(mut parsed, selector) {
+            .Ok(count) => count.clone(),
+            .Err(_) => "0",
+        })
+    }
     if name == "browser_extract" {
         let .Some(schema) = args.get_view("schema") else { return .Err("Missing schema object") }
         return mcp_extract(mut parsed, schema)
     }
     if name == "browser_screenshot" { return mcp_screenshot(page, args) }
+    if name == "browser_pdf" {
+        let pdf = mcp_pdf_with(page.source, args)?
+        return .Ok(std.enc.base64_str(pdf, .Standard))
+    }
     let max = mcp_uint(args, "max_chars", 4000)?
     if name == "browser_get_attribute" {
         let attribute = mcp_text(args, "attribute")?
@@ -312,55 +276,68 @@ priv fn mcp_read(page: McpPage, mut parsed: McpView, mut refs: McpRefs, name: st
     .Ok(mcp_clip(mcp_render(page, "markdown")?, max))
 }
 
-/// Runs a reading tool with the page's tree, parsing again only if the tree was dropped.
-priv fn mcp_reuse(mut s: McpSession, name: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Random } {
-    let .Some(page) = s.page else { return .Err(MCP_NO_PAGE) }
-    let kept = std.mem.take(mut s.parsed)
-    let parsed = match move kept {
-        .Some(ready) => ready,
-        .None => mcp_view(mcp_tree(page)?),
-    }
-    let result = mcp_read(page, mut parsed, mut s.refs, name, args)
-    s.parsed = .Some(move parsed)
+/// Runs a reading tool on the active tab, as its scripts have left it.
+priv fn mcp_reuse(mut s: McpSession, name: str, args: std.json.Value) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if name is "browser_screenshot" | "browser_pdf" && s.tabs[s.active].page.url == "about:blank" { return .Err(MCP_NO_PAGE) }
+    mcp_live_refresh(mut s)?
+    mcp_look(mut s, name, args)
+}
+
+priv fn mcp_look(mut s: McpSession, name: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Random } {
+    let at = s.active
+    let parsed = mcp_take_view(mut s.tabs[at])?
+    let result = mcp_read(s.tabs[at].page, mut parsed, mut s.refs, name, args)
+    s.tabs[at].parsed = .Some(move parsed)
     result
+}
+
+/// Runs a cookie or storage tool, which needs no page. Pages first save the storage their scripts changed.
+priv fn mcp_stored(mut s: McpSession, name: str, args: std.json.Value) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if name is "browser_storage_state" | "browser_set_storage_state" { mcp_live_storage(mut s, false)? }
+    let answer = mcp_storage_tool(mut s.cookies, name, args)?
+    if name == "browser_set_storage_state" { mcp_live_storage(mut s, true)? }
+    .Ok(answer)
 }
 
 /// `.None` means the tool does not exist.
 priv fn mcp_tool(mut s: McpSession, name: str, args: std.json.Value) -> Option<Result<str, str>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     match name {
-        "browser_navigate" => match mcp_text(args, "url") {
-            .Ok(url) => .Some(mcp_navigate(mut s, url)),
-            .Err(reason) => .Some(.Err(reason.clone())),
-        },
-        "browser_back" => {
-            if s.at == 0 { return .Some(.Err("No previous page in history.")) }
-            let at = s.at - 1
-            .Some(mcp_revisit(mut s, at, "Back to"))
-        },
-        "browser_forward" => {
-            let at = s.at + 1
-            if at >= s.history.len() { return .Some(.Err("No forward page in history.")) }
-            .Some(mcp_revisit(mut s, at, "Forward to"))
-        },
-        "browser_reload" => {
-            if s.history.is_empty() { return .Some(.Err("Nothing to reload.")) }
-            let at = s.at
-            .Some(mcp_revisit(mut s, at, "Reloaded"))
-        },
+        "browser_navigate" => return .Some(match mcp_text(args, "url") {
+            .Ok(url) => {
+                if args.get_view("waitUntil") is .Some(until) {
+                    if !((until.as_str() ?? "") is "load" | "domcontentloaded" | "networkidle0") {
+                        return .Some(.Err("waitUntil must be load, domcontentloaded or networkidle0"))
+                    }
+                }
+                mcp_navigate(mut s, url)
+            },
+            .Err(reason) => .Err(reason.clone()),
+        }),
+        "browser_back" | "browser_forward" | "browser_reload" => return .Some(mcp_revisit(mut s, name)),
         "browser_close" => {
-            s.page = .None
-            s.parsed = .None
-            s.history = []
-            s.at = 0
-            s.refs.nodes = []
-            .Some(.Ok("All browser tabs closed."))
+            mcp_end(mut s)
+            return .Some(.Ok("All browser tabs closed."))
         },
+        "browser_tab_list" => return .Some(.Ok(mcp_tab_list(s))),
+        "browser_tab_new" => return .Some(mcp_tab_new(mut s, args)),
+        "browser_tab_switch" => return .Some(mcp_tab_switch(mut s, args)),
+        "browser_tab_close" => return .Some(mcp_tab_close(mut s, args)),
+        "browser_get_cookies" | "browser_set_cookie" | "browser_clear_cookies" | "browser_storage_state" | "browser_set_storage_state" =>
+            return .Some(mcp_stored(mut s, name, args)),
         "browser_snapshot" | "browser_markdown" | "browser_links" | "browser_search" |
         "browser_interactive_elements" | "browser_detect_forms" | "browser_count" | "browser_get_attribute" |
-        "browser_extract" | "browser_screenshot" => .Some(mcp_reuse(mut s, name, args)),
-        _ => .None,
+        "browser_extract" | "browser_screenshot" | "browser_pdf" => {},
+        _ => {
+            if name.is_empty() || !mcp_is_live_tool(name) { return .None }
+            if mcp_ready(mut s) is .Err(reason) { return .Some(.Err(reason.clone())) }
+            return .Some(mcp_live_tool(mut s, name, args))
+        },
     }
+    if mcp_ready(mut s) is .Err(reason) { return .Some(.Err(reason.clone())) }
+    .Some(mcp_reuse(mut s, name, args))
 }
 
 priv fn mcp_call(mut s: McpSession, id: str, params: std.json.Value) -> str
@@ -372,6 +349,8 @@ priv fn mcp_call(mut s: McpSession, id: str, params: std.json.Value) -> str
     match mcp_tool(mut s, name, args) {
         .Some(.Ok(data)) if name == "browser_screenshot" =>
             mcp_result(id, "{\"content\":[{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}],\"isError\":false}"),
+        .Some(.Ok(data)) if name == "browser_pdf" =>
+            mcp_result(id, "{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"ichor://capture/current-page.pdf\",\"mimeType\":\"application/pdf\",\"blob\":\"$data\"}}],\"isError\":false}"),
         .Some(.Ok(text)) =>
             mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":false}"),
         .Some(.Err(reason)) =>
@@ -380,15 +359,36 @@ priv fn mcp_call(mut s: McpSession, id: str, params: std.json.Value) -> str
     }
 }
 
-/// `MCP_TOOLS` holds one tool per line.
-priv fn mcp_tool_list(slim: bool) -> str {
-    if !slim { return MCP_TOOLS.replace("\n", "") }
+priv fn mcp_among(names: [str], name: str) -> bool {
+    for known in names { if known == name { return true } }
+    false
+}
+
+priv fn mcp_is_live_tool(name: str) -> bool {
+    for line in MCP_LIVE_TOOLS.lines() { if mcp_tool_name(line) == name { return true } }
+    false
+}
+
+priv fn mcp_tool_name(line: str) -> str {
+    let raw = line.strip_prefix("{\"name\":\"") catch { NotFound => return "" }
+    let end = raw.find("\"") catch { NotFound => return "" }
+    raw[0..end].clone()
+}
+
+/// Without scripts only the first MCP_LIVE_STATIC live tools are listed, because the others need them.
+priv fn mcp_tool_list(slim: bool, scripts: bool) -> str {
     let rows: Vec<str> = []
-    for line in MCP_TOOLS.lines() {
-        for name in MCP_SLIM {
-            if line.starts_with("{\"name\":\"$name\"") {
-                rows.push(if line.ends_with(",") { line[0..line.len() - 1].clone() } else { line.clone() })
+    let live: u64 = 0
+    for tools in [MCP_TOOLS, MCP_STORAGE_TOOLS, MCP_LIVE_TOOLS] {
+        for line in tools.lines() {
+            let name = mcp_tool_name(line)
+            if name.is_empty() { continue }
+            if tools == MCP_LIVE_TOOLS {
+                live += 1
+                if !scripts && live > MCP_LIVE_STATIC { continue }
             }
+            if slim && !mcp_among(MCP_SLIM[..], name) { continue }
+            rows.push(if line.ends_with(",") { line[0..line.len() - 1].clone() } else { line.clone() })
         }
     }
     "{\"tools\":[${std.text.join(rows, ",")}]}"
@@ -422,7 +422,7 @@ priv fn mcp_message(mut s: McpSession, message: std.json.Value) -> Option<str>
     .Some(match method {
         "initialize" => mcp_result(id, mcp_initialize(params)),
         "ping" => mcp_result(id, "{}"),
-        "tools/list" => mcp_result(id, mcp_tool_list(s.slim)),
+        "tools/list" => mcp_result(id, mcp_tool_list(s.slim, !s.policy.trusted.is_empty())),
         "tools/call" => mcp_call(mut s, id, params),
         _ => mcp_error(id, -32601, "method not found"),
     })
@@ -470,9 +470,22 @@ priv fn mcp_line(mut s: McpSession, line: [u8]) -> Option<str>
 
 /// Serves MCP over stdio, one JSON-RPC message per line, until stdin closes or the client goes away.
 /// Returns 1 when stdio fails or a message is too long to recover from.
-priv fn mcp_stdio(allow_private: bool, slim: bool) -> u8
+priv fn mcp_stdio(policy: BrowserPolicy, slim: bool) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let s = McpSession { allow_private, slim }
+    let s = match move mcp_session(policy, slim) {
+        .Ok(ready) => ready,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("ichor: $reason")
+            return 1
+        },
+    }
+    let code = mcp_serve_lines(mut s)
+    mcp_end(mut s)
+    code
+}
+
+priv fn mcp_serve_lines(mut s: McpSession) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let input = std.io.StdinLineReader.new(std.io.Options.bounded(MCP_MAX_LINE))
     try {
         while input.next_line_bytes()? is .Some(line) {
@@ -500,6 +513,11 @@ priv fn mcp_stdio(allow_private: bool, slim: bool) -> u8
 /// Runs `ichor mcp`: stdio by default, or HTTP on loopback with `--http`.
 pub fn mcp_start(o: Options) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if o.http { return mcp_http((o.port ?? 3000).to_u16(), o.allow_private_network, o.slim) }
-    mcp_stdio(o.allow_private_network, o.slim)
+    if o.trusted_origin is .Some(_) && !live_available() {
+        std.sys.Stdio.eprintln("ichor: --trusted-origin needs the opt-in V8 build, see scripts/build-live")
+        return 2
+    }
+    let policy = BrowserPolicy { allow_private: o.allow_private_network, trusted: o.trusted_origin.clone() ?? "" }
+    if o.http { return mcp_http((o.port ?? 3000).to_u16(), policy, o.slim) }
+    mcp_stdio(policy, o.slim)
 }

@@ -22,18 +22,13 @@ Options for add:
   --force             Replace the settings of an existing identity
 """
 
+/// The settings in one identity.json.
 @derive(std.Json)
 priv struct Identity {
-    name: str
     @std.Json(omit_empty)
     profile: Option<u64>
     @std.Json(omit_empty)
     user_agent: Option<str>
-}
-
-@derive(std.Json)
-priv struct IdentityFile {
-    identities: Vec<Identity>
 }
 
 /// What `identity show` prints.
@@ -44,6 +39,8 @@ priv struct IdentityView {
     @std.Json(omit_empty)
     user_agent: Option<str>
     config: str
+    storage_dir: str
+    has_cookies: bool
 }
 
 /// A profile is only a User-Agent value. Nothing else about a request changes.
@@ -71,7 +68,7 @@ priv fn identity_pad(text: str, width: u64) -> str {
     output
 }
 
-/// Names are keys in one JSON file and never become part of a path.
+/// A valid name is one folder name: no separators, and never `.` or `..`.
 priv fn identity_name_ok(name: str) -> bool {
     if name.is_empty() || name.len() > IDENTITY_MAX_NAME || name.starts_with(".") || name.ends_with(".") { return false }
     std.text.find_byte_from(name, 0, |b| !(is_token_byte(b) || b == '.')) is .None
@@ -83,96 +80,97 @@ priv fn identity_agent_ok(user_agent: str) -> bool {
     std.text.find_byte_from(user_agent, 0, |b| b < 32 || b > 126) is .None
 }
 
-priv fn identity_dir() -> Result<str, str> needs { std.sys.Env } {
+/// The Ichor folder in the user's config folder. A relative XDG_CONFIG_HOME is ignored, as its specification asks.
+priv fn identity_home() -> Result<str, str> needs { std.sys.Env } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.starts_with("/") { return .Ok("$config/ichor") }
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.starts_with("/") { return .Err("HOME must be an absolute path") }
-    .Ok("$home/.ichor")
+    .Ok("$home/.config/ichor")
 }
 
-/// A damaged file is an error, so a later write cannot replace it with an empty one.
-priv fn identity_load(dir: str) -> Result<Vec<Identity>, str> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text("$dir/identities.json")? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .Ok([]),
-        std.sys.IoError { kind, .. } => return .Err("could not read identities ($kind)"),
-        std.Malformed { .. } => return .Err("identities.json is damaged"),
+priv fn identity_config(home: str, name: str) -> str { "$home/identities/$name/identity.json" }
+
+priv fn identity_missing(home: str, name: str) -> str {
+    "No identity named \"$name\" (looked for ${identity_config(home, name)}). Create it with `ichor identity add $name`."
+}
+
+/// A damaged file is an error. Only `add --force` replaces it.
+priv fn identity_load(home: str, name: str) -> Result<Identity, str> needs { std.sys.Fs } {
+    let path = identity_config(home, name)
+    let damaged = "Invalid identity JSON in $path"
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Err(identity_missing(home, name)),
+        std.sys.IoError { kind, .. } => return .Err("could not read $path ($kind)"),
+        std.Malformed { .. } => return .Err(damaged),
     }
-    let file = std.json.decode<IdentityFile>(text) catch { _ => return .Err("identities.json is damaged") }
-    for entry in file.identities {
-        if !identity_name_ok(entry.name) || (entry.profile ?? 0) >= identity_profiles().len() ||
-            !identity_agent_ok(entry.user_agent ?? "-") {
-            return .Err("identities.json is damaged")
-        }
+    let entry = std.json.decode<Identity>(text) catch { _ => return .Err(damaged) }
+    if (entry.profile ?? 0) >= identity_profiles().len() || !identity_agent_ok(entry.user_agent ?? "-") {
+        return .Err(damaged)
     }
-    .Ok(move file.identities)
+    .Ok(move entry)
 }
 
-priv fn identity_missing(dir: str, name: str) -> str {
-    "No identity named \"$name\" (looked in $dir/identities.json). Create it with `ichor identity add $name`."
+/// Makes one private folder. An existing one keeps its mode.
+priv fn identity_make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 448) catch {
+        std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.make_dir_all(path)?, // Fails if it is not a directory.
+        _ => ?,
+    }
 }
 
-/// Saves `entry` under `name`, or removes `name` when there is no entry. Returns the message to print.
-priv fn identity_change(dir: str, name: str, entry: Option<Identity>, force: bool) -> Result<str, str>
+priv fn identity_save(home: str, name: str, entry: Identity, force: bool) -> Result<str, str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all = match move identity_load(dir) {
-        .Ok(found) => found,
-        .Err(reason) => return .Err(reason),
-    }
-    let known = all.find_index(|saved| saved.name == name) is .Some(_)
-    if entry is .None && !known { return .Err(identity_missing(dir, name)) }
-    if entry is .Some(_) && known && !force {
+    let path = identity_config(home, name)
+    if !force && std.sys.Fs.exists(path)? {
         return .Err("Identity \"$name\" already exists; pass --force to replace its settings")
     }
-    all.retain(|saved| saved.name != name)
-    let message = "Removed identity \"$name\"\n"
-    if entry is .Some(added) {
-        all.push(added.clone())
-        std.sort.sort_by_key(mut all, |saved| saved.name.clone())
-        message = "Saved identity \"$name\" to $dir/identities.json\n"
-    }
-    let text = std.json.encode(IdentityFile { identities: move all })
+    let text = std.json.format_pretty(std.json.encode(entry)) catch { _ => return .Err("could not format identity") }
+    identity_make_dir("$home/identities/$name")?
     // Fs.write syncs a private temporary file and renames it into place.
-    std.sys.Fs.write("$dir/identities.json", std.bytes.of_str("$text\n"))?
-    .Ok(message)
+    std.sys.Fs.write(path, std.bytes.of_str("$text\n"))?
+    .Ok("Saved identity \"$name\" to $path\n")
 }
 
-/// The lock keeps concurrent changes from losing entries.
-priv fn identity_update(name: str, entry: Option<Identity>, force: bool) -> Result<str, str>
-    needs { std.sys.Fs, std.sys.Env } {
-    let dir = match move identity_dir() {
+/// The lock keeps two adds of one name from both succeeding.
+priv fn identity_add(name: str, entry: Identity, force: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let home = match move identity_home() {
         .Ok(path) => path,
         .Err(reason) => return .Err(reason),
     }
     try {
-        try { std.sys.Fs.create_dir_mode(dir, 448)? } catch {
-            std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.make_dir_all(dir)?, // Fails if it is not a directory.
-            _ => ?,
-        }
-        std.sys.Fs.with_lock("$dir/identities.lock", .Exclusive, || identity_change(dir, name, entry, force)?)?
+        std.sys.Fs.make_dir_all(home[0..home.len() - "/ichor".len()].clone())?
+        identity_make_dir(home)?
+        identity_make_dir("$home/identities")?
+        std.sys.Fs.with_lock("$home/identities.lock", .Exclusive, || identity_save(home, name, entry, force)?)?
     } catch {
-        std.sys.IoError { kind, .. } => .Err("could not save identities ($kind)"),
+        std.sys.IoError { kind, .. } => .Err("could not save identity ($kind)"),
     }
 }
 
-priv fn identity_find(name: str) -> Result<Identity, str> needs { std.sys.Fs, std.sys.Env } {
-    let dir = match move identity_dir() {
+/// Deletes the identity's folder, with anything stored in it.
+priv fn identity_remove(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let home = match move identity_home() {
         .Ok(path) => path,
         .Err(reason) => return .Err(reason),
     }
-    match move identity_load(dir) {
-        .Ok(all) => {
-            for entry in all {
-                if entry.name == name { return .Ok(entry.clone()) }
-            }
-            .Err(identity_missing(dir, name))
-        },
-        .Err(reason) => .Err(reason),
+    try {
+        if !std.sys.Fs.exists(identity_config(home, name))? { return .Err(identity_missing(home, name)) }
+        std.sys.Fs.with_lock("$home/identities.lock", .Exclusive, || std.sys.Fs.remove_tree("$home/identities/$name")?)?
+        .Ok("Removed identity \"$name\"\n")
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not remove identity ($kind)"),
     }
 }
 
 /// The User-Agent to send as `name`: its own, then its profile's, then the default.
 pub fn identity_agent(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     if !identity_name_ok(name) { return .Err("Invalid identity name: $IDENTITY_NAME_RULE") }
-    match move identity_find(name) {
+    let home = match move identity_home() {
+        .Ok(path) => path,
+        .Err(reason) => return .Err(reason),
+    }
+    match move identity_load(home, name) {
         .Ok(entry) => {
             if entry.user_agent is .Some(agent) { return .Ok(agent.clone()) }
             if entry.profile is .Some(index) { return .Ok(identity_profiles()[index].user_agent.clone()) }
@@ -182,34 +180,57 @@ pub fn identity_agent(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys
     }
 }
 
-/// An empty list is a note on stderr, so stdout holds only identities.
+/// Sorted names of the folders that hold an identity.json.
+priv fn identity_names(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list("$home/identities") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        _ => ?,
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if identity_name_ok(entry.name) && (std.sys.Fs.exists(identity_config(home, entry.name)) ?? false) {
+            names.push(entry.name.clone())
+        }
+    }
+    std.sort.sort_by_key(mut names, |name| name.clone())
+    names
+}
+
+/// An empty list is a note on stderr, so stdout holds only identities. A damaged one is listed with its error.
 priv fn identity_list() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let dir = match move identity_dir() {
+    let home = match move identity_home() {
         .Ok(path) => path,
         .Err(reason) => return .Err(reason),
     }
-    match move identity_load(dir) {
-        .Ok(all) => {
-            if all.is_empty() { std.sys.Stdio.eprintln("No identities in $dir/identities.json") }
-            let output = ""
-            for entry in all {
-                let profile = if entry.profile is .Some(index) { "profile=$index" } else { "" }
-                output.push("${identity_pad(entry.name, 20)} $profile\n")
-            }
-            .Ok(output)
-        },
-        .Err(reason) => .Err(reason),
+    let names = identity_names(home) catch {
+        std.sys.IoError { kind, .. } => return .Err("could not read $home/identities ($kind)"),
     }
+    if names.is_empty() { std.sys.Stdio.eprintln("No identities in $home/identities") }
+    let output = ""
+    for name in names {
+        let note = match move identity_load(home, name) {
+            .Ok(entry) => if entry.profile is .Some(index) { "profile=$index" } else { "" },
+            .Err(reason) => "error: $reason",
+        }
+        output.push("${identity_pad(name, 20)} $note\n")
+    }
+    .Ok(output)
 }
 
 priv fn identity_show(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    let config = match move identity_dir() {
-        .Ok(dir) => "$dir/identities.json",
+    let home = match move identity_home() {
+        .Ok(path) => path,
         .Err(reason) => return .Err(reason),
     }
-    match move identity_find(name) {
+    match move identity_load(home, name) {
         .Ok(entry) => {
-            let view = IdentityView { profile: entry.profile, user_agent: entry.user_agent.clone(), config }
+            let storage_dir = "$home/identities/$name/storage"
+            // Nothing writes this file yet, so it is false until cookies are saved for identities.
+            let has_cookies = std.sys.Fs.exists("$storage_dir/cookies.json") ?? false
+            let view = IdentityView {
+                profile: entry.profile, user_agent: entry.user_agent.clone(),
+                config: identity_config(home, name), storage_dir, has_cookies,
+            }
             let text = std.json.format_pretty(std.json.encode(view)) catch { _ => return .Err("could not format identity") }
             .Ok("$text\n")
         },
@@ -248,13 +269,13 @@ priv fn identity_run(args: [str], user_agent: str, profile: Option<u64>, force: 
     let name = args[1]
     if !identity_name_ok(name) { return .Err("Invalid identity name ${std.json.encode(name)}: $IDENTITY_NAME_RULE") }
     if command == "show" { return identity_show(name) }
-    if command == "remove" { return identity_update(name, .None, false) }
+    if command == "remove" { return identity_remove(name) }
     let count = identity_profiles().len()
     if profile is .Some(index) {
         if index >= count { return .Err("profile $index is out of range (0-${count - 1})") }
     }
     let agent: Option<str> = if user_agent.is_empty() { .None } else { .Some(user_agent.clone()) }
-    identity_update(name, .Some(Identity { name: name.clone(), profile, user_agent: agent }), force)
+    identity_add(name, Identity { profile, user_agent: agent }, force)
 }
 
 /// Runs `ichor identity ARGS`. An empty `user_agent` means none was given.

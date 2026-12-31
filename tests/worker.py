@@ -15,7 +15,10 @@ import unittest
 
 import cli
 
+SCRIPT = "document.title='New';document.querySelector('p').textContent='changed';console.log('hello');"
 PAGES = {
+    "/mixed": "<body> A &amp; B<!--keep--><template>inert</template><p>end</p>\n</body>",
+    "/script": f"<title>Old</title><p>static</p><script>{SCRIPT}</script>",
     "/query": '<title>Query</title><ul id="list"><li class="item one" data-n="1">A\n <b>b</b></li>'
               '<li class="item">C &amp; "d"</li></ul><p class="item">é</p>',
     "/long-title": "<title>" + "t" * 300 + "</title>",
@@ -40,6 +43,8 @@ class Handler(cli.Handler):
         status, headers = STATUSES.get(self.path, (200, {}))
         if self.path in STATUSES:
             body = "<title>Status</title>"
+        if self.path == "/away":
+            status, headers, body = 302, {"Location": self.server.away + "/script"}, ""
         if body is None:
             return super().do_GET()
         data = body.encode()
@@ -92,7 +97,7 @@ class Client:
         self.home.cleanup()
 
 
-class WorkerTests(unittest.TestCase):
+class WorkerCase(unittest.TestCase):
     maxDiff = None
 
     @classmethod
@@ -105,9 +110,6 @@ class WorkerTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-
-    def setUp(self):
-        self.client = self.start("--allow-private-network")
 
     def start(self, *args):
         client = Client(*args)
@@ -128,14 +130,26 @@ class WorkerTests(unittest.TestCase):
     def fails(self, reason, cmd, client=None, **fields):
         self.rejects(reason, json.dumps({"cmd": cmd, **fields}).encode(), client)
 
+
+class WorkerTests(WorkerCase):
+    def setUp(self):
+        self.client = self.start("--allow-private-network")
+
     def test_navigate_and_dump(self):
         got = self.ok("navigate", url=self.base + "/redirect")
         self.assertEqual(got, {"title": "Café & tea", "url": self.base + "/docs/article", "status": 200})
         self.assertEqual(self.ok("title"), "Café & tea")
-        for mode in ("html", "text", "markdown", "links"):
+        self.assertEqual(self.ok("dump_html"), cli.ARTICLE.removeprefix("<!DOCTYPE html>\n"))
+        self.assertEqual(self.ok("dump_text"), "Site headerHome\nCafé & tea\nA bold and soft link.\n"
+                                               "OneTwoFirstQuoted\nKeyValue\nExample")
+        for mode in ("markdown", "links"):
             with self.subTest(mode=mode):
                 want = cli.EXPECTED[mode].replace("{base}", self.base)
                 self.assertEqual(self.ok("dump_" + mode) + "\n", want)
+
+        self.ok("navigate", url=self.base + "/mixed")
+        self.assertEqual(self.ok("dump_html"), "<html><head></head>" + PAGES["/mixed"] + "</html>")
+        self.assertEqual(self.ok("dump_text"), " A & Bend\n")
 
     def test_blank_page_before_navigation_and_after_close(self):
         def blank():
@@ -166,8 +180,15 @@ class WorkerTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.ok("navigate", url=self.base + path),
                                  {"title": "Status", "url": self.base + final, "status": status})
-        self.fails("HTTP status 404", "navigate", url=self.base + "/missing")
-        self.assertEqual(self.ok("title"), "Status")
+        self.assertEqual(self.ok("navigate", url=self.base + "/missing"),
+                         {"title": "", "url": self.base + "/missing", "status": 404})
+        self.assertEqual(self.ok("title"), "")
+        self.assertEqual(self.ok("dump_text"), "missing " + cli.SECRET)
+
+    def test_private_access_does_not_enable_scripts(self):
+        self.assertEqual(self.ok("navigate", url=self.base + "/script")["title"], "Old")
+        self.assertEqual(self.ok("dump_text"), "static" + SCRIPT)
+        self.fails("does not run JavaScript", "evaluate", expression="1+1")
 
     def test_query(self):
         self.ok("navigate", url=self.base + "/query")
@@ -245,6 +266,50 @@ class WorkerTests(unittest.TestCase):
         self.client.process.stdout.close()
         self.client.process.stdin.write(b'{"cmd":"title"}\n')
         self.assertEqual(self.client.process.wait(20), 0)
+
+
+class WorkerLiveTests(WorkerCase):
+    live = True
+
+    def setUp(self):
+        self.client = self.start("--allow-private-network", "--trusted-origin", self.base)
+
+    def test_evaluate_and_dump_share_the_page(self):
+        self.assertEqual(self.ok("navigate", url=self.base + "/script")["title"], "New")
+        self.assertEqual(self.ok("evaluate", expression="document.title"), "New")
+        self.assertEqual(self.ok("evaluate", expression="1+1"), 2)
+        self.assertEqual(self.ok("dump_text"), "changed" + SCRIPT)
+        self.fails("expression must be", "evaluate", expression=1)
+        self.fails("failed", "evaluate", expression=f"throw new Error('{cli.SECRET}')")
+        self.assertIsNone(self.ok("evaluate", expression="var n = 3"))
+        self.assertEqual(self.ok("evaluate", expression="document.title = 'Edited'; ++n"), 4)
+        self.assertEqual(self.ok("title"), "Edited")
+        self.assertIn("<title>Edited</title>", self.ok("dump_html"))
+        self.assertEqual(self.ok("query", selector="p")[0]["text"], "changed")
+        self.assertEqual(self.client.finish(), (0, b"", b""))
+
+    def test_only_final_origin_can_run_scripts(self):
+        other = cli.Server(("127.0.0.1", 0), Handler)
+        self.addCleanup(other.server_close)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.shutdown)
+        self.server.away = f"http://127.0.0.1:{other.server_port}"
+        other.away = self.base
+        self.assertEqual(self.ok("navigate", url=self.base + "/script")["title"], "New")
+        for url in (self.base + "/away", self.server.away + "/script"):
+            self.assertEqual(self.ok("navigate", url=url),
+                             {"title": "Old", "url": self.server.away + "/script", "status": 200})
+            self.assertEqual(self.ok("dump_text"), "static" + SCRIPT)
+            self.fails("does not run JavaScript", "evaluate", expression="1+1")
+        self.assertEqual(self.ok("navigate", url=self.server.away + "/away")["title"], "New")
+        self.fails("waitUntil", "navigate", url=self.base + "/away", waitUntil="bad")
+        self.assertEqual(self.ok("evaluate", expression="document.title"), "New")
+        self.ok("close")
+        self.fails("does not run JavaScript", "evaluate", expression="1+1")
+        for path in ("about:blank", self.base + "/plain"):
+            self.ok("navigate", url=self.base + "/script")
+            self.ok("navigate", url=path)
+            self.fails("does not run JavaScript", "evaluate", expression="1+1")
 
 
 def main():

@@ -34,10 +34,18 @@ class IdentityTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = pathlib.Path(folder.name)
-        self.file = self.home / ".ichor/identities.json"
+        self.folder = self.home / ".config/ichor/identities"
 
-    def run_cli(self, *args, home=None):
-        env = {"HOME": str(self.home) if home is None else home, "PATH": "/usr/bin:/bin"}
+    def config(self, name):
+        return self.folder / name / "identity.json"
+
+    def shown(self, name, **settings):
+        self.assertEqual(json.loads(self.ok("show", name)), {
+            **settings, "config": str(self.config(name)), "storage_dir": str(self.folder / name / "storage"),
+            "has_cookies": False})
+
+    def run_cli(self, *args, home=None, env=None):
+        env = {"HOME": str(self.home) if home is None else home, "PATH": "/usr/bin:/bin", **(env or {})}
         return subprocess.run([str(cli.BINARY), "identity", *args], capture_output=True, text=True,
                               cwd=self.home, env=env, timeout=60)
 
@@ -51,31 +59,38 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (code, ""))
         self.assertIn(reason, result.stderr)
 
+    def test_help_lists_each_identity_command(self):
+        usage = [line.strip() for line in self.ok("--help").splitlines()]
+        for command in ("add NAME", "show NAME", "remove NAME", "list", "profiles"):
+            with self.subTest(command=command):
+                self.assertTrue(any(line.startswith("ichor identity " + command) for line in usage))
+
     def test_identity_lifecycle(self):
         empty = self.run_cli("list")
-        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "", f"No identities in {self.file}\n"))
-        self.assertFalse(self.file.parent.exists(), "reading must not create files")
+        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "", f"No identities in {self.folder}\n"))
+        self.assertEqual(list(self.home.iterdir()), [], "reading must not create files")
         agent = 'Work/1 "x" \\'
-        self.assertEqual(self.ok("add", "work", "--user-agent", agent), f'Saved identity "work" to {self.file}\n')
+        self.assertEqual(self.ok("add", "work", "--user-agent", agent), f'Saved identity "work" to {self.config("work")}\n')
         self.ok("add", "home.2", "--user-agent", "Home/2")
         self.assertEqual(self.ok("list"), f"{'home.2':20} \n{'work':20} \n")
-        self.assertEqual(json.loads(self.ok("show", "work")), {"user_agent": agent, "config": str(self.file)})
+        self.shown("work", user_agent=agent)
         self.assertEqual(self.ok("remove", "work"), 'Removed identity "work"\n')
         self.assertEqual(self.ok("list"), f"{'home.2':20} \n")
+        self.assertFalse((self.folder / "work").exists())
         for command in ("show", "remove"):
             self.fails(1, 'No identity named "work"', command, "work")
 
     def test_identity_add_never_overwrites_without_force(self):
         self.ok("add", "foo", "--user-agent", "First/1")
         self.ok("add", "bar", "--user-agent", "Bar/1")
-        before = self.file.read_bytes()
+        before = self.config("foo").read_bytes()
         self.fails(1, "already exists; pass --force", "add", "foo", "--user-agent", "Second/2")
-        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(self.config("foo").read_bytes(), before)
         self.ok("add", "foo", "--force", "--user-agent", "Second/2")
-        self.assertEqual(json.loads(self.ok("show", "foo"))["user_agent"], "Second/2")
+        self.shown("foo", user_agent="Second/2")
         self.ok("add", "foo", "--force")
-        self.assertEqual(json.loads(self.ok("show", "foo")), {"config": str(self.file)})
-        self.assertEqual(json.loads(self.ok("show", "bar"))["user_agent"], "Bar/1")
+        self.shown("foo")
+        self.shown("bar", user_agent="Bar/1")
         self.ok("add", "new", "--force")
 
     def test_identity_profiles(self):
@@ -86,7 +101,7 @@ class IdentityTests(unittest.TestCase):
         self.ok("add", "both", "--profile", "7", "--user-agent", "Both/1")
         self.ok("add", "plain")
         self.assertEqual(self.ok("list"), f"{'both':20} profile=7\n{'mac':20} profile=4\n{'plain':20} \n")
-        self.assertEqual(json.loads(self.ok("show", "mac")), {"profile": 4, "config": str(self.file)})
+        self.shown("mac", profile=4)
         self.fails(1, "profile 8 is out of range (0-7)", "add", "bad", "--profile", "8")
         for value in ("x", "-1"):
             self.fails(2, "", "add", "bad", "--profile=" + value)
@@ -136,35 +151,68 @@ class IdentityTests(unittest.TestCase):
                 self.fails(1, "HOME", "add", "foo", home=home)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_identity_uses_an_absolute_xdg_config_home(self):
+        for value, folder in ((str(self.home / "xdg"), self.home / "xdg/ichor"), ("rel", self.home / ".config/ichor")):
+            with self.subTest(value=value):
+                result = self.run_cli("add", "foo", env={"XDG_CONFIG_HOME": value})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertTrue((folder / "identities/foo/identity.json").is_file())
+        self.assertFalse((self.home / "rel").exists())
+
     def test_identity_reports_a_blocked_folder(self):
-        self.file.parent.write_text("keep")
-        self.fails(1, "could not save identities", "add", "foo")
-        self.assertEqual(self.file.parent.read_text(), "keep")
+        self.folder.parent.mkdir(parents=True)
+        self.folder.write_text("keep")
+        self.fails(1, "could not save identity", "add", "foo")
+        self.assertEqual(self.folder.read_text(), "keep")
 
     def test_identity_files_are_private(self):
         self.ok("add", "foo")
-        self.assertEqual(self.file.parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
-        self.assertEqual({path.name for path in self.file.parent.iterdir()}, {"identities.json", "identities.lock"})
+        for path in (self.folder.parent, self.folder, self.folder / "foo"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700, path)
+        self.assertEqual(self.config("foo").stat().st_mode & 0o777, 0o600)
+        self.assertEqual([path.name for path in (self.folder / "foo").iterdir()], ["identity.json"])
 
-    def test_identity_keeps_a_damaged_file(self):
-        self.file.parent.mkdir()
-        for data in (b"{", b"", b"\xff", b'{"identities":[{"name":"../x","user_agent":"a"}]}',
-                     b'{"identities":[{"name":"x","user_agent":"a\\nb"}]}',
-                     b'{"identities":[{"name":"x","profile":8}]}'):
+    def test_identity_replaces_a_damaged_file_only_with_force(self):
+        self.ok("add", "x")
+        self.ok("add", "good")
+        for data in (b"{", b"", b"\xff", b'{"user_agent":"a\\nb"}', b'{"profile":8}'):
             with self.subTest(data=data):
-                self.file.write_bytes(data)
-                for args in (("list",), ("show", "x"), ("add", "foo"), ("remove", "x")):
-                    self.fails(1, "damaged", *args)
-                self.assertEqual(self.file.read_bytes(), data)
+                self.config("x").write_bytes(data)
+                rows = self.ok("list").splitlines()
+                self.assertEqual(rows[0].rstrip(), "good")
+                self.assertTrue(rows[1].startswith(f"{'x':20} error: Invalid identity JSON in "), rows)
+                self.fails(1, "Invalid identity JSON", "show", "x")
+                self.fails(1, "already exists", "add", "x")
+                self.assertEqual(self.config("x").read_bytes(), data)
+        self.ok("add", "x", "--force")
+        self.shown("x")
 
-    def test_identity_concurrent_adds_keep_every_entry(self):
-        names = [f"n{i:02}" for i in range(24)]
+    def test_identity_remove_stays_inside_its_folder(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "identity.json").write_text("{}")
+        self.ok("add", "keep")
+        self.ok("add", "gone")
+        (self.folder / "gone/storage").mkdir()
+        (self.folder / "gone/storage/cookies.json").write_text("[]")
+        self.assertTrue(json.loads(self.ok("show", "gone"))["has_cookies"])
+        (self.folder / "gone/storage/link").symlink_to(outside)
+        (self.folder / "linked").symlink_to(outside)
+        self.ok("remove", "gone")
+        self.run_cli("remove", "linked")
+        self.assertEqual((outside / "identity.json").read_text(), "{}")
+        self.assertFalse((self.folder / "gone").exists())
+        self.shown("keep")
+
+    def test_identity_concurrent_adds(self):
+        names = [f"n{i:02}" for i in range(16)]
         with ThreadPoolExecutor(12) as pool:
             list(pool.map(lambda name: self.ok("add", name, "--user-agent", name + "/1"), names))
-        self.assertEqual([line.rstrip() for line in self.ok("list").splitlines()], names)
-        saved = json.loads(self.file.read_text())["identities"]
-        self.assertEqual(saved, [{"name": name, "user_agent": name + "/1"} for name in names])
+            codes = list(pool.map(lambda _: self.run_cli("add", "same").returncode, range(12)))
+        self.assertEqual([line.rstrip() for line in self.ok("list").splitlines()], [*names, "same"])
+        self.assertEqual(sorted(codes), [0] + [1] * 11)
+        for name in names:
+            self.assertEqual(json.loads(self.config(name).read_text()), {"user_agent": name + "/1"})
 
 
 def main():

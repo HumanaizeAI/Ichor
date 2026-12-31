@@ -1,0 +1,6469 @@
+{
+  "pin": "2d7bc304fbb7ebefc44f770938192e3cede87dbd",
+  "runs": 11,
+  "sha256": {
+    "Ichor": "5422449f2802bddeee21a60b37e9f3ae704b9596a86826edbe69f4a38c3a0203",
+    "Obscura": "ac4e36617fdf7fb8c1377191d30b8dd650a883debc3acc965a6b3785ec008097",
+    "Lightpanda": "d8af7104d05d936bc60196b468a25fae9bc030f089bc12e2b5f25102c6ad4fec"
+  },
+  "node": "v22.23.3",
+  "cpu": "Apple M2 Max",
+  "platform": "darwin",
+  "method": "Fresh CLI through exit. One warmup per cell. Rotated rounds, sequential. Only original uses unchanged upstream HTML. Estimates are paired same-round differences, including noise and control overhead. Phase medians need not sum. Any failed cell suppresses estimates involving it.",
+  "phases": {
+    "baseline": "Page shell and inline marker, including startup, HTML fetch, parse, JS startup, dump and exit.",
+    "tiny": "Additional tiny external requests and execution with the original script count.",
+    "vendor": "Additional vendor bytes, compile and top-level execution over tiny. Lazy compilation may remain in render.",
+    "data": "JSON fetch, decode and verification over baseline.",
+    "original": "Actual application, queries and serialized DOM over the preceding control, including output and shutdown differences."
+  },
+  "rows": [
+    {
+      "task": "static",
+      "engine": "Ichor",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.257
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.274
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.669
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.473
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.974
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.947
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.74
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.462
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.494
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.55
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.364
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5,
+        "ms": 16.57
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.974,
+        "min": 11.669,
+        "max": 13.74
+      }
+    },
+    {
+      "task": "static",
+      "engine": "Ichor",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.908
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.441
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.498
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.162
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.979
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.914
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.332
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.181
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.04
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.793
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.959
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5,
+        "ms": 12.717
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.441,
+        "min": 11.908,
+        "max": 13.181
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": -0.311,
+        "min": -1.408,
+        "max": 0.967
+      }
+    },
+    {
+      "task": "static",
+      "engine": "Obscura",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.504
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.29
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.333
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.56
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.936
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.045
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.51
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.505
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.276
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.506
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.133
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5,
+        "ms": 11.483
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 11.133,
+        "min": 10.045,
+        "max": 12.506
+      }
+    },
+    {
+      "task": "static",
+      "engine": "Obscura",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.909
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.291
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.258
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.788
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.303
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.761
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.326
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.209
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.832
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.781
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 10.544
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5,
+        "ms": 10.56
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.781,
+        "min": 10.258,
+        "max": 11.326
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": -0.444,
+        "min": -1.725,
+        "max": 0.816
+      }
+    },
+    {
+      "task": "static",
+      "engine": "Lightpanda",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.677
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.306
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.233
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.28
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.164
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.719
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.651
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.942
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 14.133
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.998
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.731
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5,
+        "ms": 13.074
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.719,
+        "min": 12.164,
+        "max": 14.133
+      }
+    },
+    {
+      "task": "static",
+      "engine": "Lightpanda",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.879
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.838
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.095
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 11.969
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.943
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.318
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.355
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.383
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.434
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 13.915
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5,
+          "ms": 12.801
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5,
+        "ms": 12.868
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.801,
+        "min": 11.969,
+        "max": 13.915
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": -0.083,
+        "min": -1.699,
+        "max": 0.779
+      }
+    },
+    {
+      "task": "dom-build",
+      "engine": "Ichor",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.177
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.705
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.721
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.854
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.525
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.745
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.313
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.591
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.74
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.271
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.167
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.275
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.745,
+        "min": 12.271,
+        "max": 13.721
+      }
+    },
+    {
+      "task": "dom-build",
+      "engine": "Ichor",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 34.197
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 33.255
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 34.508
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 32.986
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 34.39
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 33.947
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 33.694
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 33.102
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 33.876
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 35.585
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 34.713
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5000,
+        "ms": 34.61
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 33.947,
+        "min": 32.986,
+        "max": 35.585
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 21.02,
+        "min": 20.132,
+        "max": 23.314
+      }
+    },
+    {
+      "task": "dom-build",
+      "engine": "Obscura",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.896
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.437
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.845
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.417
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.126
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.703
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.237
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.014
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.546
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.769
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.661
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 10.002
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.896,
+        "min": 10.417,
+        "max": 11.703
+      }
+    },
+    {
+      "task": "dom-build",
+      "engine": "Obscura",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 20.887
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 21.261
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 20.417
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 20.094
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 20.2
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 19.81
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 20.76
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 19.734
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 21.025
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 21.093
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 21.186
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5000,
+        "ms": 20.904
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 20.76,
+        "min": 19.734,
+        "max": 21.261
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 9.572,
+        "min": 8.107,
+        "max": 10.824
+      }
+    },
+    {
+      "task": "dom-build",
+      "engine": "Lightpanda",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.495
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.24
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.258
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.931
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.793
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.556
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.5
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.335
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.296
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.04
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.354
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 14.035
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.495,
+        "min": 12.04,
+        "max": 14.793
+      }
+    },
+    {
+      "task": "dom-build",
+      "engine": "Lightpanda",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 74.879
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 75.337
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 83.895
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 65.575
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 65.895
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 63.59
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 64.713
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 64.64
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 79.828
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 74.849
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 5000,
+          "ms": 63.184
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 5000,
+        "ms": 63.895
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 65.895,
+        "min": 63.184,
+        "max": 83.895
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 52.644,
+        "min": 48.83,
+        "max": 70.637
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Ichor",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.395
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.99
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.505
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.207
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.469
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.221
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.933
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.811
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.08
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.421
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.066
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.738
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.469,
+        "min": 11.933,
+        "max": 13.811
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Ichor",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.769
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.58
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.068
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.796
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.164
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.681
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.814
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.325
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.284
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.63
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.874
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 82,
+        "data": 0,
+        "nodes": 0,
+        "ms": 14.229
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.325,
+        "min": 12.58,
+        "max": 14.284
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.563,
+        "min": -0.486,
+        "max": 2.204
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Ichor",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.523
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.748
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.004
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.4
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.964
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.566
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.007
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.208
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.74
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.117
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.867
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 142586,
+        "data": 0,
+        "nodes": 0,
+        "ms": 17.879
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 18.208,
+        "min": 17.4,
+        "max": 18.964
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 4.936,
+        "min": 3.456,
+        "max": 6.168
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Ichor",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.152
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.317
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.254
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.919
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.129
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.296
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.806
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.398
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.599
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.728
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.286
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 142586,
+        "data": 0,
+        "nodes": 100,
+        "ms": 21.858
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 22.152,
+        "min": 21.129,
+        "max": 23.398
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 3.859,
+        "min": 2.165,
+        "max": 5.19
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Obscura",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.421
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.465
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.6
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 9.724
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.63
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.809
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.309
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.023
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.398
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.367
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.837
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.163
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.63,
+        "min": 9.724,
+        "max": 12.023
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Obscura",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.524
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.979
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.949
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.186
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.122
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.507
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.333
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.231
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.577
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.612
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.474
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 82,
+        "data": 0,
+        "nodes": 0,
+        "ms": 11.142
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.979,
+        "min": 10.474,
+        "max": 11.524
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.179,
+        "min": -0.792,
+        "max": 1.462
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Obscura",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.28
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.98
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.991
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.314
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.352
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.617
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.305
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.833
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.367
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.365
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.493
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 142586,
+        "data": 0,
+        "nodes": 0,
+        "ms": 15.553
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 15.98,
+        "min": 15.305,
+        "max": 17.28
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 5.001,
+        "min": 3.972,
+        "max": 6.11
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Obscura",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 18.872
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.561
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.241
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 18.697
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.808
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 18.48
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.037
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.498
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.188
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.737
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.17
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 142586,
+        "data": 0,
+        "nodes": 100,
+        "ms": 20.12
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 19.241,
+        "min": 18.48,
+        "max": 20.17
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 3.581,
+        "min": 1.592,
+        "max": 4.456
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Lightpanda",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.645
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.984
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.235
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.413
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.362
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.461
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.715
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.076
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.044
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.303
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.062
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 13.612
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.044,
+        "min": 12.413,
+        "max": 14.076
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Lightpanda",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.409
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.224
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.133
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.56
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.033
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.375
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.536
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.362
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.583
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.369
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 82,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.234
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 82,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.551
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.033,
+        "min": 12.133,
+        "max": 14.234
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": -0.179,
+        "min": -1.102,
+        "max": 1.172
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Lightpanda",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.674
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.469
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.544
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.609
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.445
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.152
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.482
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.3
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.799
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.653
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.725
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 142586,
+        "data": 0,
+        "nodes": 0,
+        "ms": 17.165
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 17.482,
+        "min": 16.152,
+        "max": 18.445
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 4.049,
+        "min": 3.216,
+        "max": 5.412
+      }
+    },
+    {
+      "task": "react",
+      "engine": "Lightpanda",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.408
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.88
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.932
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.313
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.313
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.171
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.881
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.052
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.121
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 20.5
+        },
+        {
+          "requests": 3,
+          "scripts": 2,
+          "script_bytes": 142586,
+          "data": 0,
+          "nodes": 100,
+          "ms": 19.635
+        }
+      ],
+      "warmup": {
+        "requests": 3,
+        "scripts": 2,
+        "script_bytes": 142586,
+        "data": 0,
+        "nodes": 100,
+        "ms": 20.562
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 20.313,
+        "min": 19.313,
+        "max": 23.052
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 3.322,
+        "min": 1.704,
+        "max": 5.752
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Ichor",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.083
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.436
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.802
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.573
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.866
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.934
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.364
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.578
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.043
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.874
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.499
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 11.93
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.578,
+        "min": 11.802,
+        "max": 13.364
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Ichor",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.737
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.45
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.823
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.175
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.724
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.313
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.459
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.461
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.04
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.422
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.245
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 41,
+        "data": 0,
+        "nodes": 0,
+        "ms": 13.1
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.175,
+        "min": 12.45,
+        "max": 13.724
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.548,
+        "min": -0.117,
+        "max": 1.021
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Ichor",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.685
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.185
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.811
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.472
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.237
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.412
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.484
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.438
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.218
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.258
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.849
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 11402,
+        "data": 0,
+        "nodes": 0,
+        "ms": 13.27
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 14.185,
+        "min": 13.258,
+        "max": 15.472
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 0.988,
+        "min": -0.164,
+        "max": 2.297
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Ichor",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 16.059
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.606
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.53
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 16.519
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.396
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 16.671
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.551
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.432
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 16.061
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.503
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.013
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 11402,
+        "data": 0,
+        "nodes": 100,
+        "ms": 15.427
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 15.53,
+        "min": 14.606,
+        "max": 16.671
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 1.719,
+        "min": 0.421,
+        "max": 2.374
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Obscura",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.657
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.627
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.178
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.486
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.691
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.061
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.443
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.705
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.883
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.044
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.135
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 10.758
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.627,
+        "min": 10.044,
+        "max": 11.061
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Obscura",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.829
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.804
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.612
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.281
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.031
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.284
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.052
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.898
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.724
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.274
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 41,
+        "data": 0,
+        "nodes": 0,
+        "ms": 11.098
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 11.031,
+        "min": 10.052,
+        "max": 12
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.59,
+        "min": -0.653,
+        "max": 1.514
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Obscura",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.141
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.988
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.432
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.792
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.195
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.575
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.978
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.895
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.012
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.913
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.824
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 11402,
+        "data": 0,
+        "nodes": 0,
+        "ms": 11.356
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 11.195,
+        "min": 10.895,
+        "max": 12.012
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 0.189,
+        "min": -0.306,
+        "max": 1.114
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Obscura",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 12.486
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.354
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.515
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 12.862
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.17
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.085
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.016
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.34
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.164
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.013
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 13.766
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 11402,
+        "data": 0,
+        "nodes": 100,
+        "ms": 13.211
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.17,
+        "min": 12.486,
+        "max": 14.354
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 2.038,
+        "min": 1.07,
+        "max": 3.366
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Lightpanda",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.805
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.992
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.23
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.432
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.578
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.868
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.391
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.017
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.938
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.662
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.519
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.992,
+        "min": 12.23,
+        "max": 14.432
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Lightpanda",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.14
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.235
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.737
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.532
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.789
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.682
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.17
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.764
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.169
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.129
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.686
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 41,
+        "data": 0,
+        "nodes": 0,
+        "ms": 13.227
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.789,
+        "min": 12.14,
+        "max": 13.686
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.152,
+        "min": -1.643,
+        "max": 0.507
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Lightpanda",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.947
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.582
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.343
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.825
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.891
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.146
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.257
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.891
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.812
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.731
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.527
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 11402,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.612
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.947,
+        "min": 12.343,
+        "max": 14.146
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 0.102,
+        "min": -1.159,
+        "max": 1.464
+      }
+    },
+    {
+      "task": "preact",
+      "engine": "Lightpanda",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.38
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.355
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.05
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.961
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.403
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.733
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 15.318
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.595
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.99
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.627
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 11402,
+          "data": 0,
+          "nodes": 100,
+          "ms": 14.475
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 11402,
+        "data": 0,
+        "nodes": 100,
+        "ms": 14.498
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 14.961,
+        "min": 14.355,
+        "max": 15.733
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 1.896,
+        "min": 0.704,
+        "max": 2.707
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Ichor",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.554
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.133
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.639
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.2
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.104
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.512
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.331
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.216
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.779
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.21
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.56
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.08
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.133,
+        "min": 12.21,
+        "max": 14.331
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Ichor",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.923
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.75
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.76
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.185
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.116
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.544
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.929
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.763
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.219
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.982
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.115
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 41,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.893
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.219,
+        "min": 12.75,
+        "max": 14.185
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.369,
+        "min": -0.402,
+        "max": 0.985
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Ichor",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 19.152
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.139
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 21.015
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 19.589
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.885
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.289
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 19.612
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 19.192
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.499
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.828
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 19.551
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 164217,
+        "data": 0,
+        "nodes": 0,
+        "ms": 18.782
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 19.152,
+        "min": 18.139,
+        "max": 21.015
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 5.683,
+        "min": 4.745,
+        "max": 7.255
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Ichor",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.787
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.749
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 25.349
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.809
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 25.24
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.947
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 25.177
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 25.619
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.735
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 25.237
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.418
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 164217,
+        "data": 0,
+        "nodes": 100,
+        "ms": 23.497
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 24.947,
+        "min": 24.418,
+        "max": 25.619
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 6.236,
+        "min": 4.334,
+        "max": 6.658
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Obscura",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.288
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.742
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.464
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.622
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.457
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.852
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.032
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.694
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.869
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.637
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.56
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 10.796
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.694,
+        "min": 10.288,
+        "max": 11.464
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Obscura",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.487
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.568
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.653
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.335
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.879
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.63
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.104
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.899
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.16
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.828
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.156
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 41,
+        "data": 0,
+        "nodes": 0,
+        "ms": 10.538
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.879,
+        "min": 10.487,
+        "max": 12.104
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.205,
+        "min": -0.811,
+        "max": 1.072
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Obscura",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.844
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.97
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.469
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.976
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.081
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.208
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.285
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.002
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.917
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.838
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 15.729
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 164217,
+        "data": 0,
+        "nodes": 0,
+        "ms": 16.885
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 16.917,
+        "min": 15.729,
+        "max": 18.469
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 6.01,
+        "min": 4.573,
+        "max": 7.816
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Obscura",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.453
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.848
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.856
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.48
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.243
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.365
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.351
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.66
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.876
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 21.766
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.045
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 164217,
+        "data": 0,
+        "nodes": 100,
+        "ms": 22.376
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 22.243,
+        "min": 21.453,
+        "max": 22.856
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 4.928,
+        "min": 4.387,
+        "max": 6.316
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Lightpanda",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.231
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.009
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.814
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.861
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.944
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.154
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.175
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.723
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.165
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.66
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.185
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 13.405
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.154,
+        "min": 12.231,
+        "max": 14.185
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Lightpanda",
+      "stage": "tiny",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.361
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.083
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.221
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.329
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.276
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.62
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.457
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 14.015
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.474
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.735
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 41,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.624
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 41,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.154
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.221,
+        "min": 12.361,
+        "max": 14.015
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.075,
+        "min": -0.926,
+        "max": 1.292
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Lightpanda",
+      "stage": "vendor",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.08
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.563
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.788
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.666
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.718
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.575
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.445
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.234
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 16.924
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 18.326
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 0,
+          "ms": 17.416
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 164217,
+        "data": 0,
+        "nodes": 0,
+        "ms": 16.862
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 18.08,
+        "min": 16.718,
+        "max": 18.788
+      },
+      "minus": "tiny",
+      "estimate_ms": {
+        "median": 4.955,
+        "min": 3.442,
+        "max": 5.988
+      }
+    },
+    {
+      "task": "vue",
+      "engine": "Lightpanda",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.728
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.727
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 24.158
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.741
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.346
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 25.242
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.903
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.457
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.514
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 23.106
+        },
+        {
+          "requests": 2,
+          "scripts": 1,
+          "script_bytes": 164217,
+          "data": 0,
+          "nodes": 100,
+          "ms": 22.641
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 1,
+        "script_bytes": 164217,
+        "data": 0,
+        "nodes": 100,
+        "ms": 24.109
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 23.727,
+        "min": 22.641,
+        "max": 25.242
+      },
+      "minus": "vendor",
+      "estimate_ms": {
+        "median": 5.458,
+        "min": 4.78,
+        "max": 7.667
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Ichor",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.152
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.265
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.279
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.872
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.57
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.148
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.257
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.707
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.414
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.376
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.712
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.133
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.57,
+        "min": 11.707,
+        "max": 13.279
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Ichor",
+      "stage": "data",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.568
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.63
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.748
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.445
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.143
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.871
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.935
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.817
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.729
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.065
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 14.037
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 1,
+        "nodes": 0,
+        "ms": 13.703
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.065,
+        "min": 12.568,
+        "max": 14.037
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.678,
+        "min": -0.635,
+        "max": 1.325
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Ichor",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.389
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.285
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 14.788
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.524
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 14.138
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.13
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.767
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.392
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.919
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.872
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.142
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 1,
+        "nodes": 5,
+        "ms": 12.748
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.285,
+        "min": 12.767,
+        "max": 14.788
+      },
+      "minus": "data",
+      "estimate_ms": {
+        "median": 0.259,
+        "min": -0.895,
+        "max": 1.04
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Obscura",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.541
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.264
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.073
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.401
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.695
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.253
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.382
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.232
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.262
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 10.063
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.111
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 10.406
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 10.401,
+        "min": 10.063,
+        "max": 11.541
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Obscura",
+      "stage": "data",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 11.987
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 11.096
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 10.515
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 11.201
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 11.388
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 10.896
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 11.035
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 10.882
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 10.981
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 10.896
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 11.99
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 1,
+        "nodes": 0,
+        "ms": 10.569
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 11.035,
+        "min": 10.515,
+        "max": 11.99
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.653,
+        "min": -0.558,
+        "max": 0.879
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Obscura",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 11.725
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.263
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 11.827
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 11.213
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 11.453
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.044
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 10.993
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 10.585
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 11.651
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 10.488
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 11.052
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 1,
+        "nodes": 5,
+        "ms": 10.836
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 11.453,
+        "min": 10.488,
+        "max": 12.263
+      },
+      "minus": "data",
+      "estimate_ms": {
+        "median": 0.012,
+        "min": -0.938,
+        "max": 1.312
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Lightpanda",
+      "stage": "baseline",
+      "samples": [
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.246
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.614
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.804
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.649
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 13.903
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.896
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.087
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.465
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.886
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 12.248
+        },
+        {
+          "requests": 1,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 0,
+          "nodes": 0,
+          "ms": 11.686
+        }
+      ],
+      "warmup": {
+        "requests": 1,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 0,
+        "nodes": 0,
+        "ms": 12.757
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 12.614,
+        "min": 11.686,
+        "max": 13.903
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Lightpanda",
+      "stage": "data",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.299
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.747
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.926
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.503
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.97
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.271
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.536
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.15
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.512
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 12.318
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 0,
+          "ms": 13.437
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 1,
+        "nodes": 0,
+        "ms": 12.48
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.15,
+        "min": 12.271,
+        "max": 13.747
+      },
+      "minus": "baseline",
+      "estimate_ms": {
+        "median": 0.685,
+        "min": -0.947,
+        "max": 1.751
+      }
+    },
+    {
+      "task": "async-render",
+      "engine": "Lightpanda",
+      "stage": "original",
+      "samples": [
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 14.136
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.45
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.33
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.191
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.211
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.532
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.907
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.263
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 13.075
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.804
+        },
+        {
+          "requests": 2,
+          "scripts": 0,
+          "script_bytes": 0,
+          "data": 1,
+          "nodes": 5,
+          "ms": 12.881
+        }
+      ],
+      "warmup": {
+        "requests": 2,
+        "scripts": 0,
+        "script_bytes": 0,
+        "data": 1,
+        "nodes": 5,
+        "ms": 13.028
+      },
+      "passed": 11,
+      "total_ms": {
+        "median": 13.191,
+        "min": 12.263,
+        "max": 14.136
+      },
+      "minus": "data",
+      "estimate_ms": {
+        "median": 0.241,
+        "min": -0.887,
+        "max": 1.837
+      }
+    }
+  ]
+}

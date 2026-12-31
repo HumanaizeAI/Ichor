@@ -10,20 +10,30 @@ priv fn url_list(text: str) -> Vec<str> {
     urls
 }
 
-/// `index` counts listed URLs from 0. The URL itself may hold secrets, so it is not printed.
-priv fn status_line(index: u64, result: Result<str, str>) -> str {
+/// The caller supplied the URL and asked for it back on stdout. Nothing on stderr repeats it.
+priv fn status_line(url: str, result: Result<str, str>, ms: u64) -> str {
     match result {
-        .Ok(fields) => "{\"index\":$index,\"ok\":true,$fields}\n",
-        .Err(reason) => "{\"index\":$index,\"ok\":false,\"error\":${std.json.encode(reason)}}\n",
+        .Ok(fields) => "{\"url\":${std.json.encode(url)},$fields,\"elapsed_ms\":$ms}\n",
+        .Err(reason) => "{\"url\":${std.json.encode(url)},\"ok\":false,\"error\":${std.json.encode(reason)},\"elapsed_ms\":$ms}\n",
     }
 }
 
-/// Dropping the body here means only one window of pages is ever in memory.
+/// Dropping the body here means only the pages being fetched are ever in memory.
 priv fn page_status(result: Result<Page, str>) -> Result<str, str> {
     match result {
-        .Ok(page) => .Ok("\"content_type\":${std.json.encode(page.content_type)},\"bytes\":${page.body.len()}"),
+        .Ok(page) => {
+            let ok = page.status >= 200 && page.status < 300
+            .Ok("\"ok\":$ok,\"status\":${page.status},\"content_type\":${std.json.encode(page.content_type)},\"bytes\":${page.body.len()}")
+        },
         .Err(reason) => .Err(reason.clone()),
     }
+}
+
+priv fn file_line(url: str, o: Options) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let began = std.sys.Clock.now()
+    let status = page_status(request(url, o))
+    status_line(url, status, (std.sys.Clock.now() - began) / 1_000_000)
 }
 
 priv fn read_list(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -38,7 +48,7 @@ priv fn read_list(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sy
     .Ok(move urls)
 }
 
-/// Returns 1 when the list is unusable or any URL fails.
+/// Returns 1 only when the list is unusable. Each line says whether its URL worked.
 pub fn fetch_file(path: str, o: Options) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
     fails { std.sys.IoError } {
@@ -49,28 +59,164 @@ pub fn fetch_file(path: str, o: Options) -> u8
             return 1
         },
     }
-    let exit: u8 = 0
+    let saved: Vec<str> = []
     let done: u64 = 0
     while done < urls.len() {
         let start = done
         let count = std.num.min(o.concurrency, urls.len() - start)
         if !o.quiet { std.sys.Stdio.eprintln("Fetching ${start + 1} to ${start + count} of ${urls.len()}...") }
-        let results = std.tasks.for_n_bounded(count, o.concurrency, |i| page_status(request(urls[start + i], o)))
-        for i in 0..count {
-            if results[i] is .Err(_) { exit = 1 }
-            std.sys.Stdio.write_out(status_line(start + i, results[i]))?
+        let lines = std.tasks.for_n_bounded(count, o.concurrency, |i| file_line(urls[start + i], o))
+        for line in lines {
+            if o.output is .Some(_) { saved.push(line.clone()) } else { std.sys.Stdio.write_out(line)? }
         }
         done = start + count
     }
-    exit
+    if o.output is .Some(to) { std.sys.Fs.write_atomic(to, std.text.join(saved, ""))? }
+    0
+}
+
+/// One entry of the scrape report. `value` is raw JSON, and a non-empty `error` replaces both results.
+priv struct Scraped {
+    title: str = ""
+    value: str = "null"
+    error: str = ""
+    ms: u64
+}
+
+/// The report keeps the names and order of Obscura's, so the same readers work.
+priv fn report_json(urls: [str], pages: [Scraped], concurrency: u64, total: u64) -> str {
+    let average = float_text(std.json.encode(total.to_f64() / urls.len().to_f64()))
+    let results: Vec<str> = []
+    for i in 0..urls.len() {
+        let page = pages[i]
+        let url = std.json.encode(urls[i])
+        results.push(if page.error.is_empty() {
+            "{\"url\":$url,\"title\":${std.json.encode(page.title)},\"eval\":${float_text(page.value)},\"time_ms\":${page.ms},\"worker\":$i}"
+        } else {
+            "{\"url\":$url,\"error\":${std.json.encode(page.error)},\"time_ms\":${page.ms}}"
+        })
+    }
+    pretty_json("{\"total_urls\":${urls.len()},\"concurrency\":$concurrency,\"total_time_ms\":$total,\"avg_time_ms\":$average,\"results\":[${std.text.join(results, ",")}]}")
+}
+
+/// Time, URL, and the value of --eval or else the title. A failed page has an empty last field.
+priv fn report_line(url: str, page: Scraped) -> str {
+    "${page.ms}ms\t$url\t${if page.value == "null" { page.title } else { float_text(page.value) }}\n"
+}
+
+/// Returns 0 even when pages failed. Their entries say so.
+pub fn scrape_report(o: Options) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError } {
+    if !o.quiet { std.sys.Stdio.eprintln("Scraping ${o.urls.len()} URLs, up to ${o.concurrency} at once...") }
+    let began = std.sys.Clock.now()
+    let pages = std.tasks.for_n_bounded(o.urls.len(), o.concurrency, |i| scrape_page(o.urls[i], o))
+    let total = (std.sys.Clock.now() - began) / 1_000_000
+    if (o.format ?? "json") == "json" {
+        std.sys.Stdio.write_out("${report_json(o.urls, pages, o.concurrency, total)}\n")?
+        return 0
+    }
+    for i in 0..pages.len() {
+        if !pages[i].error.is_empty() { std.sys.Stdio.eprintln("ichor: URL ${i + 1} failed: ${pages[i].error}") }
+        std.sys.Stdio.write_out(report_line(o.urls[i], pages[i]))?
+    }
+    0
+}
+
+/// Writes a JSON number as a float with the shortest digits, such as 2.0 or 1e+16. Other JSON is unchanged.
+/// JavaScript prints whole numbers without a fraction, and uses exponents later than most JSON writers.
+priv fn float_text(raw: str) -> str {
+    let negative = raw.starts_with("-")
+    let digits = if negative { raw[1..raw.len()].clone() } else { raw.clone() }
+    if digits.is_empty() || !std.bytes.of_str("0123456789").contains(std.bytes.of_str(digits)[0]) || digits.contains("e") { return raw.clone() }
+    let sign = if negative { "-" } else { "" }
+    if digits.starts_with("0.00000") { return "$sign${scientific(digits[7..digits.len()])}e-6" }
+    if digits.contains(".") { return raw.clone() }
+    if digits.len() <= 16 { return "$raw.0" }
+    "$sign${scientific(digits)}e+${digits.len() - 1}"
+}
+
+/// Puts the point after the first digit and drops zeros at the end.
+priv fn scientific(digits: str) -> str {
+    let end = digits.len()
+    while end > 1 && digits[end - 1..end] == "0" { end -= 1 }
+    if end == 1 { digits[0..1].clone() } else { "${digits[0..1]}.${digits[1..end]}" }
+}
+
+/// The text fetch --eval prints: strings without quotes, undefined as null, anything else as JSON.
+priv fn eval_text(raw: str) -> str {
+    if raw.is_empty() { return "null" }
+    if !raw.starts_with("\"") { return float_text(raw) }
+    let value = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return raw.clone() }
+    match value.as_str() {
+        .Some(text) => text.clone(),
+        .None => raw.clone(),
+    }
+}
+
+/// Indents compact JSON by two spaces. Numbers and strings keep their exact text.
+priv fn pretty_json(compact: str) -> str {
+    let source = std.bytes.of_str(compact)
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..source.len() {
+        let b = source[i]
+        if quoted {
+            out.push(b)
+            if escaped { escaped = false } else if b == 92 { escaped = true } else if b == 34 { quoted = false }
+            continue
+        }
+        let closes = b == 125 || b == 93
+        let empty = closes && (source[i - 1] == 123 || source[i - 1] == 91)
+        if closes && !empty {
+            depth -= 1
+            new_line(mut out, depth)
+        }
+        out.push(b)
+        if b == 34 { quoted = true }
+        if b == 58 { out.push(32) }
+        if b == 44 { new_line(mut out, depth) }
+        if (b == 123 || b == 91) && source[i + 1] != 125 && source[i + 1] != 93 {
+            depth += 1
+            new_line(mut out, depth)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn new_line(mut out: Vec<u8>, depth: u64) {
+    out.push(10)
+    for _ in 0..depth * 2 { out.push(32) }
 }
 
 test "URL lists skip blanks and comments" {
     assert url_list("# list\n\n https://a.test/ \r\nhttps://b.test/#x\n") == ["https://a.test/", "https://b.test/#x"]
 }
 
-test "status lines report the size or the error but never the URL" {
-    let page = Page { url: "https://a.test/?token=secret", content_type: "text/html", body: [97, 98] }
-    assert status_line(0, page_status(.Ok(move page))) == "{\"index\":0,\"ok\":true,\"content_type\":\"text/html\",\"bytes\":2}\n"
-    assert status_line(1, page_status(.Err("offline"))) == "{\"index\":1,\"ok\":false,\"error\":\"offline\"}\n"
+test "status lines name the URL and report the status, the size or the error" {
+    let page = Page { url: "https://a.test/final", status: 200, content_type: "text/html", body: [97, 98] }
+    assert status_line("https://a.test/\"", page_status(.Ok(page.clone())), 3) == "{\"url\":\"https://a.test/\\\"\",\"ok\":true,\"status\":200,\"content_type\":\"text/html\",\"bytes\":2,\"elapsed_ms\":3}\n"
+    page.status = 404
+    assert page_status(.Ok(page)) == .Ok("\"ok\":false,\"status\":404,\"content_type\":\"text/html\",\"bytes\":2")
+    assert status_line("u", page_status(.Err("offline")), 0) == "{\"url\":\"u\",\"ok\":false,\"error\":\"offline\",\"elapsed_ms\":0}\n"
+}
+
+test "evaluated values print as text and numbers as floats" {
+    for (raw, want) in [("2", "2.0"), ("-7", "-7.0"), ("1.5", "1.5"), ("0", "0.0"), ("1000000000000000", "1000000000000000.0"), ("10000000000000000", "1e+16"), ("123456789012345680", "1.2345678901234568e+17"), ("0.000001", "1e-6"), ("-0.0000012", "-1.2e-6"), ("1e-7", "1e-7"), ("1e+21", "1e+21"), ("\"a\\\"b\"", "a\"b"), ("\"\"", ""), ("", "null"), ("null", "null"), ("true", "true"), ("[1,2.5]", "[1,2.5]")] {
+        assert eval_text(raw) == want
+    }
+}
+
+test "JSON is indented without changing strings or empty containers" {
+    assert pretty_json("{\"a\":[],\"b\":{},\"c\":[1,[2]],\"d\":\"{,:\\\"é\"}") == "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": [\n    1,\n    [\n      2\n    ]\n  ],\n  \"d\": \"{,:\\\"é\"\n}"
+}
+
+test "the scrape report holds results and errors in input order" {
+    let pages: Vec<Scraped> = [Scraped { title: "Two", value: "2", ms: 3 }, Scraped { error: "timeout", ms: 4 }]
+    assert report_json(["a", "b"], pages, 10, 5) == "{\n  \"total_urls\": 2,\n  \"concurrency\": 10,\n  \"total_time_ms\": 5,\n  \"avg_time_ms\": 2.5,\n  \"results\": [\n    {\n      \"url\": \"a\",\n      \"title\": \"Two\",\n      \"eval\": 2.0,\n      \"time_ms\": 3,\n      \"worker\": 0\n    },\n    {\n      \"url\": \"b\",\n      \"error\": \"timeout\",\n      \"time_ms\": 4\n    }\n  ]\n}"
+    assert report_line("a", pages[0]) == "3ms\ta\t2.0\n"
+    assert report_line("a", Scraped { title: "Two", ms: 3 }) == "3ms\ta\tTwo\n"
+    assert report_line("b", pages[1]) == "4ms\tb\t\n"
 }

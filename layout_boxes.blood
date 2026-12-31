@@ -1,0 +1,303 @@
+/// Shared element border-box layout for CDP and WebDriver.
+/// Runs the renderer's full CSS cascade and layout engine and maps laid-out boxes back to the
+/// `html.parse(source)` node indices without re-serializing or mutating the page.
+namespace ichor
+
+/// Border box of a laid-out element in CSS page coordinates, keyed by `html.parse(source)` node id.
+@derive(Copy, Show)
+pub struct LayoutBox {
+    pub node: u64
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy)
+priv struct BoxRect { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+priv fn BoxRect.join(a: BoxRect, b: BoxRect) -> BoxRect {
+    BoxRect {
+        x0: std.f64.min(a.x0, b.x0),
+        y0: std.f64.min(a.y0, b.y0),
+        x1: std.f64.max(a.x1, b.x1),
+        y1: std.f64.max(a.y1, b.y1),
+    }
+}
+
+/// Border boxes of every laid-out element in `source` for a `width` by `height` viewport, in
+/// document order (`LayoutBox.node` is the element's index in `html.parse(source).nodes()`).
+/// Undisplayed elements (such as `display:none`, `hidden`, `<head>`, `<script>`, `<template>`,
+/// and empty inline spans) are omitted.
+pub fn layout_boxes(source: str, width: u64, height: u64) -> Result<Vec<LayoutBox>, str> {
+    if width == 0 || height == 0 || width > RENDER_MAX_SIDE || height > RENDER_MAX_SIDE ||
+        width * height > RENDER_MAX_PIXELS {
+        return .Err("layout size must be 1 to $RENDER_MAX_SIDE pixels per side and at most $RENDER_MAX_PIXELS pixels")
+    }
+    let orig = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    if orig.nodes().len() <= 1 { return .Ok([]) }
+    let has_body = orig.find_first(0, "body") is .Some(_)
+    let node_map: Vec<u64> = []
+    let layout_tree = if has_body {
+        move orig
+    } else {
+        // Match page_layout's implied <html><body> wrapping without injecting attributes into HTML.
+        let wrapped = html.parse(with_body(source)) catch {
+            html.ParseError.DepthLimit { .. } => {
+                let l = layout_run_tree(move orig, width, height)?
+                return .Ok(layout_extract_boxes(l, node_map))
+            },
+            e => return .Err("HTML parse failed: $e"),
+        }
+        node_map = layout_map_nodes(orig, wrapped)
+        move wrapped
+    }
+    let l = layout_run_tree(move layout_tree, width, height)?
+    .Ok(layout_extract_boxes(l, node_map))
+}
+
+/// Runs cascade + layout on an already-parsed tree, matching `page_layout` in `render.blood`.
+priv fn layout_run_tree(move tree: html.Tree, width: u64, height: u64) -> Result<Layout, str> {
+    let faces = match faces_new() { .Some(f) => f, .None => return .Err("embedded fonts are damaged") }
+    let d = doc_new(move tree)
+    let view = View { width: width.to_f64(), height: height.to_f64() }
+    let sheet = Sheet { rules: [], blocks: [], vars: Map.new<str, str>(), texts: [""], view }
+    for id in 0..d.tree.nodes().len() {
+        if d.tree.nodes()[id].tag != "style" { continue }
+        if d.tree.attr(id, "media") is .Some(media) && !css_media(css_lower(media.to_owned()), view) { continue }
+        sheet.add(css_uncomment(d.tree.nodes()[id].text.replace("<!--", "").replace("-->", "")), 0)
+    }
+    let styles = styles_of(d, mut sheet)
+    if sheet.steps > CSS_MAX_STEPS { return .Err("page styles are too complex to render") }
+    let body = d.tree.find_first(0, "body")
+    let inset = if body is .None { 8.0 } else { 0.0 }
+    let pictures = pictures_of(d)
+    let count = d.tree.nodes().len()
+    let l = Layout {
+        d, styles, texts: std.mem.take(mut sheet.texts), faces, pictures, view: sheet.view,
+        extents: Vec.filled(count, .None), numbers: Map.new<u64, (u64, i64)>(),
+    }
+    let _ = l.flow(0, inset, inset, std.f64.max(view.width - 2.0 * inset, 0.0), view.height, false)
+    l.place_pending(0, 0.0, 0.0, view.width, view.height)
+    if l.stopped() { return .Err("page layout is too complex to render") }
+    .Ok(l)
+}
+
+@inline
+priv fn layout_same_node(a: html.Node, b: html.Node) -> bool {
+    a.kind == b.kind && a.tag == b.tag
+}
+
+priv fn layout_same_attrs(a: html.Node, b: html.Node) -> bool {
+    if a.attrs.len() != b.attrs.len() { return false }
+    for i in 0..a.attrs.len() {
+        if a.attrs[i].name != b.attrs[i].name || a.attrs[i].value != b.attrs[i].value { return false }
+    }
+    true
+}
+
+/// Maps each node id in `wrapped` back to its node id in `orig`, or `NO_ITEM` for synthetic
+/// `<html>`/`<body>` wrappers inserted by `with_body`. Returns an empty Vec for identity mapping.
+priv fn layout_map_nodes(orig: html.Tree, wrapped: html.Tree) -> Vec<u64> {
+    let on: [html.Node] = orig.nodes()
+    let wn: [html.Node] = wrapped.nodes()
+    let n = on.len
+    let m = wn.len
+    // Case 1: identical node count (e.g., `with_body` left markup unchanged or touched raw text).
+    if m == n {
+        let same = for k in 1..n {
+            if !layout_same_node(on[k], wn[k]) { break false }
+        } else { true }
+        if same { return [] }
+    }
+    // Case 2: prepended `<html><body>` (most fragments without `<html>`).
+    if m == n + 2 && wn[1].kind is .Element && wn[1].tag == "html" &&
+        wn[2].kind is .Element && wn[2].tag == "body" {
+        let shifted = for k in 1..n {
+            if !layout_same_node(on[k], wn[k + 2]) { break false }
+        } else { true }
+        if shifted {
+            let map = Vec.filled(m, NO_ITEM)
+            for k in 1..n { map[k + 2] = k }
+            return map
+        }
+    }
+    // Case 3: single inserted `<body>` after `</head>` or `<html>`.
+    if m == n + 1 {
+        let ins = for k in 1..n {
+            if !layout_same_node(on[k], wn[k]) { break k }
+        } else { n }
+        if wn[ins].kind is .Element && wn[ins].tag == "body" {
+            let tail_ok = for k in ins..n {
+                if !layout_same_node(on[k], wn[k + 1]) { break false }
+            } else { true }
+            if tail_ok {
+                let map = Vec.filled(m, NO_ITEM)
+                for k in 1..ins { map[k] = k }
+                for k in ins..n { map[k + 1] = k }
+                return map
+            }
+        }
+    }
+    // Fallback: two-pointer element alignment in document order, skipping synthetic wrappers.
+    let map = Vec.filled(m, NO_ITEM)
+    let oi: u64 = 1
+    let wi: u64 = 1
+    while oi < n && wi < m {
+        if !(on[oi].kind is .Element) { oi += 1; continue }
+        if !(wn[wi].kind is .Element) { wi += 1; continue }
+        if on[oi].tag == wn[wi].tag && layout_same_attrs(on[oi], wn[wi]) {
+            map[wi] = oi
+            oi += 1
+            wi += 1
+            continue
+        }
+        if wn[wi].tag is "html" | "body" && wn[wi].attrs.is_empty() {
+            wi += 1
+            continue
+        }
+        // Look ahead briefly in `wrapped` for the matching original element.
+        let found = for look in (wi + 1)..std.num.min(wi + 8, m) {
+            if wn[look].kind is .Element && on[oi].tag == wn[look].tag && layout_same_attrs(on[oi], wn[look]) {
+                break look
+            }
+        } else { NO_ITEM }
+        if found != NO_ITEM {
+            map[found] = oi
+            oi += 1
+            wi = found + 1
+        } else {
+            oi += 1
+        }
+    }
+    map
+}
+
+@inline
+priv fn layout_on_line(l: Layout, item: Item) -> bool {
+    item.kind is .Slot || (item.kind is .Text && !l.d.is_element(item.node))
+}
+
+@inline
+priv fn layout_inline_parent(l: Layout, id: u64, blocks: [bool]) -> u64 {
+    let up = l.d.parent[id]
+    if up == 0 || blocks[up] || !(l.styles[up].level is .Inline) { NO_ITEM } else { up }
+}
+
+@inline
+priv fn layout_clean_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+@inline
+priv fn layout_finite_box(x: f64, y: f64, w: f64, h: f64) -> bool {
+    std.f64.abs(x) < 1_000_000_000.0 && std.f64.abs(y) < 1_000_000_000.0 &&
+        std.f64.abs(w) < 1_000_000_000.0 && std.f64.abs(h) < 1_000_000_000.0
+}
+
+/// Computes border boxes for every laid-out element, mirroring `live/geometry.blood` semantics
+/// (blocks, positioned, floats, flex, grid, tables + row groups, and inline runs with padding/border).
+priv fn layout_extract_boxes(l: Layout, node_map: Vec<u64>) -> Vec<LayoutBox> {
+    let nodes: [html.Node] = l.d.tree.nodes()
+    let count = nodes.len
+    let boxes: Vec<Option<BoxRect>> = Vec.filled(count, .None)
+    let blocks: Vec<bool> = Vec.filled(count, false)
+    let has_rows = false
+    for i in 0..l.items.len() {
+        let item: view Item = l.items[i]
+        if !(item.kind is .Edge) { continue }
+        let x0 = std.f64.min(item.x, item.x + item.w)
+        let x1 = std.f64.max(item.x, item.x + item.w)
+        let y0 = std.f64.min(item.y, item.y + item.h)
+        let y1 = std.f64.max(item.y, item.y + item.h)
+        boxes[item.node] = .Some(BoxRect { x0, y0, x1, y1 })
+        blocks[item.node] = true
+        if l.styles[item.node].inside is .Row { has_rows = true }
+    }
+    // Row groups (`thead`, `tbody`, `tfoot`) have no `.Edge` item of their own.
+    if has_rows {
+        for id in 1..count {
+            if !blocks[id] || !(l.styles[id].inside is .Row) { continue }
+            let up = l.d.parent[id]
+            if up != 0 && !blocks[up] && boxes[id] is .Some(row) {
+                boxes[up] = .Some(if boxes[up] is .Some(have) { have.join(row) } else { row })
+            }
+        }
+    }
+    // Inline elements cover their text/slot pieces plus their own padding and border.
+    let blocks_view: [bool] = blocks.view_of()
+    let any_inline = for i in 0..l.items.len() {
+        let item: view Item = l.items[i]
+        if layout_on_line(l, item) && layout_inline_parent(l, item.node, blocks_view) != NO_ITEM {
+            break true
+        }
+    } else { false }
+    if any_inline {
+        let first: Vec<u64> = Vec.filled(count, NO_ITEM)
+        let last: Vec<u64> = Vec.filled(count, NO_ITEM)
+        for i in 0..l.items.len() {
+            let item: view Item = l.items[i]
+            if !layout_on_line(l, item) { continue }
+            let at = layout_inline_parent(l, item.node, blocks_view)
+            while at != NO_ITEM {
+                if first[at] == NO_ITEM { first[at] = i }
+                last[at] = i
+                at = layout_inline_parent(l, at, blocks_view)
+            }
+        }
+        let cached_parent: u64 = NO_ITEM
+        let cached_base: f64 = l.view.width
+        for i in 0..l.items.len() {
+            let item: view Item = l.items[i]
+            if !layout_on_line(l, item) { continue }
+            let at = layout_inline_parent(l, item.node, blocks_view)
+            if at == NO_ITEM { continue }
+            let (x0, x1) = (item.x, item.x + item.w)
+            let line = item.y + l.styles[item.node].raise
+            let base = if l.d.parent[at] == cached_parent {
+                cached_base
+            } else {
+                let block = l.d.parent[at]
+                while block != 0 && !blocks[block] { block = l.d.parent[block] }
+                let outer = l.d.parent[block]
+                let around = if boxes[outer] is .Some(b) { b.x1 - b.x0 } else { l.view.width }
+                let computed = if boxes[block] is .Some(b) { b.x1 - b.x0 - l.styles[block].edges_x(around) } else { l.view.width }
+                cached_parent = l.d.parent[at]
+                cached_base = computed
+                computed
+            }
+            while at != NO_ITEM {
+                let s = l.styles[at]
+                let (ascent, descent) = l.faces.extent(s)
+                if first[at] == i { x0 -= s.border[3] + s.pad(3, base) }
+                if last[at] == i { x1 += s.border[1] + s.pad(1, base) }
+                // Strongly negative letter spacing draws text backwards.
+                let piece = BoxRect {
+                    x0: std.f64.min(x0, x1),
+                    y0: line - s.raise - ascent - s.pad(0, 0.0) - s.border[0],
+                    x1: std.f64.max(x0, x1),
+                    y1: line - s.raise + descent + s.pad(2, 0.0) + s.border[2],
+                }
+                boxes[at] = .Some(if boxes[at] is .Some(have) { have.join(piece) } else { piece })
+                if first[at] == i { x0 -= s.margin[3].of(base) }
+                if last[at] == i { x1 += s.margin[1].of(base) }
+                at = layout_inline_parent(l, at, blocks_view)
+            }
+        }
+    }
+    let use_map = !node_map.is_empty()
+    let out: Vec<LayoutBox> = []
+    for id in 1..count {
+        if !(nodes[id].kind is .Element) { continue }
+        let .Some(b) = boxes[id] else { continue }
+        let target = if use_map { node_map[id] } else { id }
+        if target == NO_ITEM { continue }
+        let x = layout_clean_zero(b.x0)
+        let y = layout_clean_zero(b.y0)
+        let w = layout_clean_zero(b.x1 - b.x0)
+        let h = layout_clean_zero(b.y1 - b.y0)
+        if !layout_finite_box(x, y, w, h) { continue }
+        out.push(LayoutBox { node: target, x, y, width: w, height: h })
+    }
+    out
+}

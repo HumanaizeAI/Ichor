@@ -1,0 +1,185 @@
+namespace ichor
+
+priv fn storage_call(mut c: Cookies, name: str, args: str) -> str needs { std.sys.Clock } {
+    let value = std.json.Value.parse(args) catch { std.json.Bad { .. } => return "bad test JSON" }
+    match mcp_storage_tool(mut c, name, value) {
+        .Ok(text) => text.clone(),
+        .Err(reason) => "error: $reason",
+    }
+}
+
+priv fn test_cookies() -> Cookies {
+    Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) }
+}
+
+test "storage tool list is valid JSON with one entry per tool" {
+    let tools = std.json.Value.parse("[$MCP_STORAGE_TOOLS]")?
+    assert tools.len() == 5
+}
+
+test "storage tools set, filter and clear the cookies of one session" {
+    provide { std.sys.Clock.Fixed } {
+        let one = test_cookies()
+        let two = test_cookies()
+        assert storage_call(mut one, "browser_get_cookies", "{}") == "No cookies."
+        assert storage_call(mut one, "browser_set_cookie", r#"{"name":"a","value":"b","domain":".Example.org","path":"/x","secure":true,"http_only":true}"#) == "Set cookie a on .Example.org/x"
+        assert storage_call(mut one, "browser_set_cookie", r#"{"name":"c","value":"","domain":"sub.example.org"}"#) == "Set cookie c on sub.example.org/"
+        let first = r#"{"name":"a","value":"b","domain":"example.org","path":"/x","secure":true,"http_only":true}"#
+        let second = r#"{"name":"c","value":"","domain":"sub.example.org","path":"/","secure":false,"http_only":false}"#
+        assert storage_call(mut one, "browser_get_cookies", "{}") == "$first\n$second"
+        assert storage_call(mut one, "browser_get_cookies", r#"{"domain":".example.org"}"#) == first
+        assert storage_call(mut one, "browser_get_cookies", r#"{"domain":"org"}"#) == "No cookies."
+        assert storage_call(mut two, "browser_get_cookies", "{}") == "No cookies."
+        assert cookie_header(one, std.url.parse("https://example.org/x/y")?, 0) == .Some("a=b")
+        for url in ["http://example.org/x", "https://example.org/", "https://sub.example.org/x?a"] {
+            assert !(cookie_header(one, std.url.parse(url)?, 0) ?? "").contains("a=b")
+        }
+        assert storage_call(mut one, "browser_clear_cookies", "{}") == "Cleared all cookies."
+        assert storage_call(mut one, "browser_get_cookies", "{}") == "No cookies."
+    }
+}
+
+test "storage tools refuse cookies that are incomplete or smuggle attributes" {
+    provide { std.sys.Clock.Fixed } {
+        let c = test_cookies()
+        for pair in [
+            (r#"{}"#, "Missing name parameter"),
+            (r#"{"name":"a","value":5}"#, "Missing value parameter"),
+            (r#"{"name":"a","value":"b"}"#, "Missing domain parameter"),
+            (r#"{"name":"a;b","value":"b","domain":"x.test"}"#, "invalid cookie name"),
+            (r#"{"name":"a=b","value":"b","domain":"x.test"}"#, "invalid cookie name"),
+            (r#"{"name":"","value":"b","domain":"x.test"}"#, "invalid cookie"),
+            (r#"{"name":"a","value":"b; Domain=y.test","domain":"x.test"}"#, "invalid cookie value"),
+            (r#"{"name":"a","value":"b\r\nX: y","domain":"x.test"}"#, "invalid cookie"),
+            (r#"{"name":"a","value":"b","domain":"x.test","path":"nope"}"#, "path must start with / and have no query"),
+            (r#"{"name":"a","value":"b","domain":"x.test","path":"/;Secure"}"#, "path must start with / and have no query"),
+            (r#"{"name":"a","value":"b","domain":"http://x.test/"}"#, "domain must be a host name or address"),
+            (r#"{"name":"a","value":"b","domain":"x.test:443"}"#, "domain must be a host name or address"),
+            (r#"{"name":"a","value":"b","domain":"u@x.test"}"#, "domain must be a host name or address"),
+            (r#"{"name":"a","value":"b","domain":""}"#, "domain must be a host name or address"),
+            (r#"{"name":"__Host-a","value":"b","domain":"x.test"}"#, "invalid cookie"),
+            (r#"{"name":"a","value":"b","domain":"x.test","secure":"yes"}"#, "secure must be true or false"),
+        ] {
+            assert storage_call(mut c, "browser_set_cookie", pair.0) == "error: ${pair.1}"
+        }
+        assert c.hosts.is_empty()
+    }
+}
+
+test "storage state exports what it restores and merges by key" {
+    provide { std.sys.Clock.Fixed } {
+        let c = test_cookies()
+        assert storage_call(mut c, "browser_storage_state", "{}") == "{\n  \"cookies\": [],\n  \"origins\": []\n}"
+        let state = r#"{"cookies":[{"name":"p","value":"w","domain":"127.0.0.1","path":"/","secure":true,"httpOnly":true,"sameSite":"Strict","expires":4000000000.5},{"name":"q","value":"\"é","domain":"127.0.0.1","expires":-1}],"origins":[{"origin":"http://127.0.0.1:8080","localStorage":[["k","v"],["l","1"]],"sessionStorage":[["s","t"]]}]}"#
+        assert storage_call(mut c, "browser_set_storage_state", "{\"state\":$state}") == "Restored 3 web storage entries; processed 2 cookie entries."
+        let want = r#"{"cookies":[{"name":"p","value":"w","domain":"127.0.0.1","path":"/","secure":true,"http_only":true,"same_site":"Strict","expires":4000000000},{"name":"q","value":"\"é","domain":"127.0.0.1","path":"/","secure":false,"http_only":false,"same_site":"Lax","expires":null}],"origins":[{"origin":"http://127.0.0.1:8080","localStorage":[["k","v"],["l","1"]],"sessionStorage":[["s","t"]]}]}"#
+        let saved = storage_call(mut c, "browser_storage_state", "{}")
+        assert saved == std.json.format_pretty(want)?
+        let copy = test_cookies()
+        let _ = storage_call(mut copy, "browser_set_storage_state", "{\"state\":$saved}")
+        assert storage_call(mut copy, "browser_storage_state", "{}") == saved
+        let more = r#"{"state":{"origins":[{"origin":"http://127.0.0.1:8080","localStorage":[["k","2"],["m","3"]]}]}}"#
+        assert storage_call(mut c, "browser_set_storage_state", more) == "Restored 2 web storage entries; processed 0 cookie entries."
+        assert pairs_json(c.storage[0].local) == r#"[["k","2"],["l","1"],["m","3"]]"#
+        let _ = storage_call(mut c, "browser_clear_cookies", "{}")
+        assert c.storage.len() == 1
+    }
+}
+
+test "an invalid storage state changes nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let c = test_cookies()
+        let good = r#"{"name":"a","value":"b","domain":"x.test"}"#
+        for pair in [
+            ("{}", "Missing state object"), (r#"{"state":5}"#, "Missing state object"),
+            (r#"{"state":{"cookies":5}}"#, "cookies must be an array"),
+            ("{\"state\":{\"cookies\":[$good,{\"name\":\"bad\"}]}}", "Each cookie requires string name, value and domain fields"),
+            ("{\"state\":{\"cookies\":[$good,{\"name\":\"n\",\"value\":\"v\",\"domain\":\"x.test\",\"same_site\":\"None\"}]}}", "cookie 2: invalid cookie"),
+            ("{\"state\":{\"cookies\":[$good],\"origins\":5}}", "Invalid storage origins: expected an array"),
+            ("{\"state\":{\"cookies\":[$good],\"origins\":[{}]}}", "Invalid storage origins: missing field `origin`"),
+            (r#"{"state":{"origins":[{"origin":"http://a.test","localStorage":[["k","v"]]},{"origin":"http://a.test/"}]}}"#, BAD_ORIGIN),
+            (r#"{"state":{"origins":[{"origin":"http://a.test","localStorage":[{"name":"k","value":"v"}]}]}}"#, "Invalid storage origins: localStorage must be a list of [name, value] string pairs"),
+        ] {
+            assert storage_call(mut c, "browser_set_storage_state", pair.0) == "error: ${pair.1}"
+        }
+        assert c.hosts.is_empty() && c.storage.is_empty()
+    }
+}
+
+test "a session bounds its hosts, cookies, paths and web storage" {
+    let c = test_cookies()
+    let keep = std.url.parse("https://keep.test/")?
+    assert store_cookie(mut c, keep, "k=1", 0)
+    for i in 0..MAX_COOKIE_HOSTS + 5 {
+        touch_host(mut c, "keep.test")
+        assert store_cookie(mut c, std.url.parse("https://h$i.test/")?, "a=1", 0)
+        assert !store_cookie(mut c, std.url.parse("https://refused$i.test/")?, "a", 0)
+    }
+    assert c.hosts.len() == MAX_COOKIE_HOSTS
+    assert cookie_header(c, keep, 0) == .Some("k=1")
+    assert cookie_header(c, std.url.parse("https://h0.test/")?, 0) is .None
+    for i in 0..600 { assert store_cookie(mut c, std.url.parse("https://keep.test/d$i/x")?, "n$i=1", 0) }
+    let at = host_index(c, "keep.test") ?? 0
+    assert host_cookies(c.hosts[at], 0).len() == MAX_HOST_COOKIES
+    assert c.hosts[at].paths.len() <= 4 * MAX_HOST_COOKIES
+    let big = Vec.filled<u8>(MAX_WEB_STORAGE - 1000, 97).into_str_lossy()
+    assert merge_storage(mut c, OriginStorage { origin: "http://a.test", local: [("k", big)] }) is .Ok(_)
+    assert merge_storage(mut c, OriginStorage { origin: "http://b.test", local: [("k", Vec.filled<u8>(1000, 97).into_str_lossy())] }) is .Err(_)
+    assert c.storage.len() == 1
+}
+
+test "deleting cookies matches the name, exact host and optional path" {
+    let c = test_cookies()
+    let url = std.url.parse("https://a.test/")?
+    for header in ["x=1; Path=/", "x=2; Path=/d", "y=4; Secure; HttpOnly"] { assert store_cookie(mut c, url, header, 0) }
+    // A Domain equal to the host names the same cookie, so this replaces x=2.
+    assert store_cookie(mut c, url, "x=3; Path=/d; Domain=a.test", 0)
+    delete_cookies(mut c, "x", "b.test", .None, 0)
+    assert host_cookies(c.hosts[0], 0).len() == 3
+    delete_cookies(mut c, "x", "a.test", .Some("/d"), 0)
+    assert cookie_header(c, std.url.parse("https://a.test/d")?, 0) == .Some("x=1; y=4")
+    delete_cookies(mut c, "x", "a.test", .None, 0)
+    delete_cookies(mut c, "y", "a.test", .None, 0)
+    assert dump_cookies(c, 0) == "[]"
+    let sub = std.url.parse("https://sub.a.test/")?
+    for header in ["z=1", "z=2; Domain=a.test"] { assert store_cookie(mut c, sub, header, 0) }
+    delete_cookies(mut c, "z", "a.test", .None, 0)
+    assert cookie_header(c, sub, 0) is .Some(_)
+    delete_cookies(mut c, "z", "sub.a.test", .None, 0)
+    assert cookie_header(c, sub, 0) is .None
+}
+
+test "a session sends its cookies on later fetches and only fetch_page accepts an error status" {
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("https://a.test/login#", 302, [("Location", "/home"), ("Set-Cookie", "sid=1; Path=/; HttpOnly")], "")?,
+            reply("https://a.test/home#sid=1", 200, [], "ok")?,
+            reply("https://a.test/again#sid=1", 200, [("Set-Cookie", "sid=; Max-Age=0; Path=/")], "ok")?,
+            reply("https://a.test/again#", 404, [], "missing")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), CookieInUrl } {
+        let c = test_cookies()
+        let s = Session { user_agent: "test", began: 0, timeout: 1 }
+        assert outcome(follow("https://a.test/login", s, mut c, false)) == "https://a.test/home"
+        assert outcome(follow("https://a.test/again", s, mut c, false)) == "https://a.test/again"
+        assert outcome(follow("https://a.test/again", s, mut c, false)) == "error: HTTP status 404"
+        let any = Session { any_status: true, ..s }
+        match follow("https://a.test/again", any, mut c, false) {
+            .Ok(page) => { assert page.status == 404 && page.body == std.bytes.of_str("missing") },
+            .Err(reason) => { assert reason == "" },
+        }
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, tls.Disabled } {
+        let c = test_cookies()
+        assert outcome(fetch_with_cookies("http://127.0.0.1/", false, "test", 1, mut c)).contains("private network blocked")
+        assert outcome(fetch_page("http://127.0.0.1/", false, "test", 1, false)).contains("private network blocked")
+    }
+}
+
+test "an origin without web storage is left out of the storage state" {
+    let c = test_cookies()
+    c.storage.push(OriginStorage { origin: "https://a.test" })
+    let state = std.json.Value.parse(match storage_state(c, 0) { .Ok(text) => text, .Err(reason) => reason })?
+    assert state.get("origins")?.encode() == "[]"
+}

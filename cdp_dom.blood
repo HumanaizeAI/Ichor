@@ -1,0 +1,446 @@
+namespace ichor
+
+// The DOM domain. Reads and edits use the document's parsed markup. On a trusted page an edit goes through
+// its scripts instead, which name an element by its position in document order.
+
+priv const CDP_NO_NODE: str = "Could not find node with given id"
+priv const CDP_MAX_SEARCHES: u64 = 32
+
+priv struct CdpSearch {
+    id: str
+    nodes: Vec<u64>
+}
+
+/// Which node a command is about: a node id, or an element's position among `count`.
+@derive(Copy)
+priv enum CdpWhere { Node { id: u64 }, Order { order: u64, count: u64 } }
+
+/// The parser keeps some text, such as a title's, on the element itself. Those get a text node of
+/// their own at `count + id`, so clients see an ordinary tree.
+priv fn cdp_children(tree: html.Tree, id: u64) -> Vec<u64> {
+    let count = tree.nodes().len()
+    let out: Vec<u64> = []
+    if id >= count { return out }
+    if tree.nodes()[id].kind is .Element && !tree.nodes()[id].text.is_empty() { out.push(count + id) }
+    for child in tree.children(id) {
+        if id != 0 || tree.nodes()[child].kind is .Element { out.push(child) }
+    }
+    out
+}
+
+/// `depth` counts the levels of children to include. The parser bounds nesting, and so this recursion.
+priv fn cdp_node(doc: BrowserDoc, id: u64, depth: u64) -> str {
+    let count = doc.tree.nodes().len()
+    let ids = "\"nodeId\":${doc.base + id},\"backendNodeId\":${doc.base + id}"
+    let node: view html.Node = doc.tree.nodes()[if id < count { id } else { id - count }]
+    if id >= count || node.kind is .Text {
+        return "{$ids,\"nodeType\":3,\"nodeName\":\"#text\",\"localName\":\"\",\"nodeValue\":${cdp_json(node.text)}}"
+    }
+    let children = cdp_children(doc.tree, id)
+    let below = ""
+    if depth > 0 {
+        let rows: Vec<str> = []
+        for child in children { rows.push(cdp_node(doc, child, depth - 1)) }
+        below = ",\"children\":[${std.text.join(rows, ",")}]"
+    }
+    if id == 0 {
+        let url = cdp_json(doc.url)
+        return "{$ids,\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"childNodeCount\":${children.len()},\"documentURL\":$url,\"baseURL\":${cdp_json(document_base(doc.tree, doc.url))},\"xmlVersion\":\"\"$below}"
+    }
+    "{$ids,\"nodeType\":1,\"nodeName\":${cdp_json(std.text.ascii_upper_str(node.tag))},\"localName\":${cdp_json(node.tag)},\"nodeValue\":\"\",\"childNodeCount\":${children.len()},\"attributes\":${cdp_attributes(node)}$below}"
+}
+
+priv fn cdp_attributes(node: html.Node) -> str {
+    let parts: Vec<str> = []
+    for attr in node.attrs {
+        parts.push(cdp_json(attr.name))
+        parts.push(cdp_json(attr.value))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// The tree index of a node id, or `.None` for a node of another document.
+priv fn cdp_index(doc: BrowserDoc, id: u64) -> Option<u64> {
+    let count = doc.tree.nodes().len()
+    if id < doc.base || id - doc.base >= count * 2 { return .None }
+    let index = id - doc.base
+    if index >= count && !cdp_children(doc.tree, index - count).contains(index) { return .None }
+    .Some(index)
+}
+
+priv fn cdp_depth(params: std.json.Value, fallback: u64) -> Option<u64> {
+    let .Some(value) = params.get_view("depth") else { return .Some(fallback) }
+    let .Some(n) = value.as_i64() else { return .None }
+    if n == -1 { return .Some(1024) }
+    if n < 0 { return .None }
+    .Some(n.to_u64())
+}
+
+/// Parsers disagree on whether these hold markup or text, so positions leave out what is inside them.
+priv fn cdp_opaque(tag: str) -> bool { tag is "template" | "noscript" | "iframe" | "noembed" | "noframes" | "xmp" }
+
+/// The elements that positions count, in document order. live/cdp.js counts the same ones.
+priv fn cdp_ordered(tree: html.Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while !stack.is_empty() {
+        let id = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let node: view html.Node = tree.nodes()[id]
+        if node.kind is .Element { out.push(id) }
+        if cdp_opaque(node.tag) { continue }
+        let below = tree.children(id)
+        for i in 0..below.len { stack.push(below[below.len - 1 - i]) }
+    }
+    out
+}
+
+/// What must stay the same for node ids to keep naming the same nodes.
+priv fn cdp_shape(tree: html.Tree) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for id in 0..tree.nodes().len() { out.push((tree.nodes()[id].tag.clone(), tree.children(id).len)) }
+    out
+}
+
+/// The tree index that `where` names now.
+priv fn cdp_locate(doc: BrowserDoc, where: CdpWhere) -> Option<u64> {
+    match where {
+        .Node { id } => cdp_index(doc, id),
+        .Order { order, count } => {
+            let list = cdp_ordered(doc.tree)
+            if list.len() != count || order >= count { return .None }
+            .Some(list[order])
+        },
+    }
+}
+
+/// An element's position as members for live/cdp.js. The document has no position.
+priv fn cdp_position(doc: BrowserDoc, id: u64) -> Option<str> {
+    if id == 0 { return .Some("\"order\":null") }
+    let list = cdp_ordered(doc.tree)
+    let .Some(order) = list.find_index(|x| x == id) else { return .None }
+    .Some("\"order\":$order,\"count\":${list.len()},\"tag\":${cdp_json(doc.tree.nodes()[id].tag)}")
+}
+
+/// The node that a command names by nodeId, backendNodeId or objectId.
+priv fn cdp_named(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, params: std.json.Value) -> Result<CdpWhere, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    for key in ["nodeId", "backendNodeId"] {
+        if params.get_view(key) is .Some(value) { return .Ok(.Node { id: value.as_u64() ?? 0 }) }
+    }
+    let object = cdp_text(params, "objectId")
+    if object.is_empty() { return .Err(CdpError { code: -32602, message: "Either nodeId, backendNodeId or objectId must be specified" }) }
+    if !v.live {
+        let .Some(i) = c.sessions[at].objects.find_index(|o| o.id == object) else { return .Err(CdpError { code: -32000, message: CDP_NO_OBJECT.clone() }) }
+        return .Ok(.Node { id: c.sessions[at].objects[i].node })
+    }
+    let raw = cdp_ask(store, mut c, at, v.id, "{\"op\":\"place\",\"id\":${cdp_json(object)}}", false)?
+    let place = std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
+    let count = if place.get_view("count") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+    let order: Option<u64> = if place.get_view("order") is .Some(n) { n.as_u64() } else { .None }
+    if order is .Some(n) { return .Ok(.Order { order: n, count }) }
+    let base: Option<u64> = browser_read(store, v.id, |mut doc| doc.base)
+    .Ok(.Node { id: base ?? 0 })
+}
+
+priv fn cdp_dom(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, method: str, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let gone: Result<str, CdpError> = cdp_fail(BROWSER_NO_PAGE)
+    let (width, height) = (c.sessions[at].width, c.sessions[at].height)
+    match method {
+        "DOM.getDocument" => {
+            let .Some(depth) = cdp_depth(params, 2) else { return cdp_invalid("depth must be -1 or a non-negative integer") }
+            let answer: Option<str> = browser_read(store, v.id, |mut doc| cdp_node(doc, 0, depth))
+            return match answer { .Some(text) => .Ok("{\"root\":$text}"), .None => gone }
+        },
+        "DOM.getNodeForLocation" => {
+            let (.Some(x), .Some(y)) = (cdp_number(params, "x", -1.0), cdp_number(params, "y", -1.0)) else { return cdp_invalid("x and y must be numbers") }
+            let answer: Option<Result<str, str>> = browser_read(store, v.id, |mut doc| cdp_node_at(doc, v.id, x, y, width, height))
+            return match answer ?? .Err(BROWSER_NO_PAGE) { .Ok(text) => .Ok(text), .Err(reason) => cdp_fail(reason) }
+        },
+        "DOM.getFrameOwner" => return cdp_fail("Frame with the given id does not belong to the target."),
+        "DOM.performSearch" => {
+            let query = cdp_text(params, "query")
+            if query.trim().is_empty() { return cdp_invalid("query must be a non-empty string") }
+            if query.trim().starts_with("/") || query.trim().starts_with("(/") { return cdp_invalid("XPath queries are not supported") }
+            if c.sessions[at].searches.len() >= CDP_MAX_SEARCHES { return cdp_fail("too many searches, discard some") }
+            let found: Option<Vec<u64>> = browser_read(store, v.id, |mut doc| cdp_search(doc, query))
+            let .Some(nodes) = found else { return gone }
+            c.serial += 1
+            let id = "${v.loader}.${c.serial}"
+            let count = nodes.len()
+            c.sessions[at].searches.push(CdpSearch { id: id.clone(), nodes: nodes.clone() })
+            return .Ok("{\"searchId\":\"$id\",\"resultCount\":$count}")
+        },
+        "DOM.getSearchResults" | "DOM.discardSearchResults" => {
+            let id = cdp_text(params, "searchId")
+            let .Some(i) = c.sessions[at].searches.find_index(|s| s.id == id) else { return cdp_fail("No search session with given id found") }
+            if method == "DOM.discardSearchResults" {
+                c.sessions[at].searches.retain(|s| s.id != id)
+                return .Ok("{}")
+            }
+            let from: Option<u64> = if params.get_view("fromIndex") is .Some(n) { n.as_u64() } else { .None }
+            let to: Option<u64> = if params.get_view("toIndex") is .Some(n) { n.as_u64() } else { .None }
+            let nodes: view Vec<u64> = c.sessions[at].searches[i].nodes
+            let (.Some(first), .Some(last)) = (from, to) else { return cdp_invalid("fromIndex and toIndex must be non-negative integers") }
+            if first >= last || last > nodes.len() { return cdp_fail("Invalid search result range") }
+            let ids: Vec<str> = []
+            for k in first..last { ids.push("${nodes[k]}") }
+            return .Ok("{\"nodeIds\":[${std.text.join(ids, ",")}]}")
+        },
+        "DOM.describeNode" | "DOM.requestChildNodes" | "DOM.querySelector" | "DOM.querySelectorAll" | "DOM.getOuterHTML" | "DOM.getAttributes" |
+            "DOM.requestNode" | "DOM.resolveNode" | "DOM.focus" | "DOM.setAttributeValue" | "DOM.removeAttribute" | "DOM.removeNode" |
+            "DOM.getBoxModel" | "DOM.getContentQuads" | "DOM.scrollIntoViewIfNeeded" => {},
+        _ => return .Err(CdpError { code: -32601, message: "'$method' is not supported" }),
+    }
+    let where = cdp_named(store, mut c, at, v, params)?
+    match method {
+        "DOM.resolveNode" => {
+            let fault = cdp_context_fault(c.sessions[at], v, params, "executionContextId")
+            if !fault.is_empty() { return cdp_fail(fault) }
+            let group = cdp_text(params, "objectGroup")
+            if v.live {
+                let spot: Option<Option<str>> = browser_read(store, v.id, |mut doc| if cdp_locate(doc, where) is .Some(id) { cdp_position(doc, id) } else { .None })
+                let .Some(place) = spot ?? .None else { return cdp_fail("only elements and the document can be resolved, and only while they exist") }
+                return cdp_ask(store, mut c, at, v.id, "{\"op\":\"resolve\",$place,${cdp_keep(c.sessions[at], v, group)}}", false)
+            }
+            let found: Option<Option<(u64, str)>> = browser_read(store, v.id, |mut doc| if cdp_locate(doc, where) is .Some(id) { .Some((doc.base + id, cdp_remote(doc, id))) } else { .None })
+            let .Some((node, body)) = found ?? .None else { return cdp_fail("No node with given id found") }
+            let object = cdp_hold(mut c, at, v.loader, group, node)?
+            .Ok("{\"object\":{$body,\"objectId\":\"$object\"}}")
+        },
+        "DOM.focus" | "DOM.setAttributeValue" | "DOM.removeAttribute" | "DOM.removeNode" => cdp_edit(store, mut c, at, v, where, method, params),
+        "DOM.getBoxModel" | "DOM.getContentQuads" | "DOM.scrollIntoViewIfNeeded" => {
+            let answer: Option<Result<str, str>> = browser_read(store, v.id, |mut doc| match cdp_locate(doc, where) {
+                .Some(id) => cdp_geometry(doc, id, method, width, height),
+                .None => .Err(CDP_NO_NODE),
+            })
+            match answer ?? .Err(BROWSER_NO_PAGE) { .Ok(text) => .Ok(text), .Err(reason) => cdp_fail(reason) }
+        },
+        _ => {
+            let answer: Option<Result<str, CdpError>> = browser_read(store, v.id, |mut doc| match cdp_locate(doc, where) {
+                .Some(id) => cdp_dom_read(doc, id, method, params, mut c, at),
+                .None => cdp_fail(CDP_NO_NODE),
+            })
+            answer ?? gone
+        },
+    }
+}
+
+priv fn cdp_dom_read(doc: BrowserDoc, id: u64, method: str, params: std.json.Value, mut c: CdpClient, at: u64) -> Result<str, CdpError> {
+    let .Some(depth) = cdp_depth(params, if method == "DOM.requestChildNodes" { 1 } else { 0 }) else {
+        return cdp_invalid("depth must be -1 or a non-negative integer")
+    }
+    let count = doc.tree.nodes().len()
+    let element = id < count && doc.tree.nodes()[id].kind is .Element
+    match method {
+        "DOM.describeNode" => .Ok("{\"node\":${cdp_node(doc, id, depth)}}"),
+        "DOM.requestNode" => .Ok("{\"nodeId\":${doc.base + id}}"),
+        "DOM.requestChildNodes" => {
+            let rows: Vec<str> = []
+            for child in cdp_children(doc.tree, id) { rows.push(cdp_node(doc, child, if depth == 0 { 0 } else { depth - 1 })) }
+            let session = c.sessions[at].id.clone()
+            c.before.push(cdp_event(session, "DOM.setChildNodes", "{\"parentId\":${doc.base + id},\"nodes\":[${std.text.join(rows, ",")}]}"))
+            .Ok("{}")
+        },
+        "DOM.getOuterHTML" => {
+            let text = if id < count { browser_outer(doc, id) } else { escaped(doc.tree.nodes()[id - count].text) }
+            .Ok("{\"outerHTML\":${cdp_json(text)}}")
+        },
+        "DOM.getAttributes" => {
+            if !element { return cdp_fail("Node is not an Element") }
+            .Ok("{\"attributes\":${cdp_attributes(doc.tree.nodes()[id])}}")
+        },
+        _ => {
+            if id != 0 && !element { return cdp_fail("Node is not an Element") }
+            match browser_query(doc.tree, id, cdp_text(params, "selector")) {
+                .Err(reason) => cdp_fail(reason),
+                .Ok(found) => {
+                    if method == "DOM.querySelector" {
+                        return .Ok("{\"nodeId\":${if found.is_empty() { 0 } else { doc.base + found[0] }}}")
+                    }
+                    let ids = found.map(|n| "${doc.base + n}")
+                    .Ok("{\"nodeIds\":[${std.text.join(ids, ",")}]}")
+                },
+            }
+        },
+    }
+}
+
+/// Elements that take focus without a script making them focusable.
+priv fn cdp_focusable(tree: html.Tree, id: u64) -> bool {
+    if tree.has_attr(id, "disabled") && tree.nodes()[id].tag is "button" | "input" | "select" | "textarea" { return false }
+    if tree.has_attr(id, "tabindex") { return true }
+    match tree.nodes()[id].tag {
+        "a" | "area" => tree.has_attr(id, "href"),
+        "button" | "select" | "textarea" | "iframe" | "summary" => true,
+        "input" => mcp_kind(tree, id) != "hidden",
+        _ => tree.has_attr(id, "contenteditable") && mcp_attr(tree, id, "contenteditable") != "false",
+    }
+}
+
+priv fn cdp_attribute_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b == 127 || b == '"' || b == '\'' || b == '>' || b == '/' || b == '=' || b == '<' { return false }
+    }
+    true
+}
+
+/// Focuses or changes one element.
+priv fn cdp_edit(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, where: CdpWhere, method: str, params: std.json.Value) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let name = cdp_text(params, "name")
+    let value = cdp_text(params, "value")
+    let names = method is "DOM.setAttributeValue" | "DOM.removeAttribute"
+    if names && !cdp_attribute_ok(name) { return cdp_invalid("name must be a valid attribute name") }
+    if method == "DOM.setAttributeValue" && !(params.get_view("value") is .Some(given) && given.is_str()) { return cdp_invalid("value must be a string") }
+    let spot: Option<Option<(u64, u64, str)>> = browser_read(store, v.id, |mut doc| {
+        let .Some(id) = cdp_locate(doc, where) else { return .None }
+        .Some((id, doc.base + id, if id < doc.tree.nodes().len() && doc.tree.nodes()[id].kind is .Element { cdp_position(doc, id) ?? "" } else { "" }))
+    })
+    let .Some((index, node, place)) = spot ?? .None else { return cdp_fail(CDP_NO_NODE) }
+    if place.is_empty() { return cdp_fail("Node is not an Element") }
+    if v.live {
+        let what = match method { "DOM.focus" => "focus", "DOM.setAttributeValue" => "set", "DOM.removeAttribute" => "unset", _ => "remove" }
+        let _ = cdp_ask(store, mut c, at, v.id, "{\"op\":\"edit\",\"what\":\"$what\",$place,\"name\":${cdp_json(name)},\"value\":${cdp_json(value)}}", method != "DOM.removeNode")?
+    } else {
+        let done: Option<Result<(), str>> = browser_read(store, v.id, |mut doc| {
+            // Another client may have changed the page since the node was found.
+            if cdp_index(doc, node) is .None { return .Err(CDP_NO_NODE) }
+            if method == "DOM.focus" {
+                if !cdp_focusable(doc.tree, index) { return .Err("Element is not focusable") }
+                doc.focus = .Some(index)
+                return .Ok(())
+            }
+            cdp_rewrite(mut doc, index, method, std.text.ascii_lower_str(name), value)
+        })
+        let ended: Result<(), str> = done ?? .Err(BROWSER_NO_PAGE)
+        if ended is .Err(reason) { return cdp_fail(reason) }
+    }
+    for i in 0..c.sessions.len() {
+        if c.sessions[i].target != v.id { continue }
+        let id = c.sessions[i].id.clone()
+        if method == "DOM.setAttributeValue" { c.after.push(cdp_event(id, "DOM.attributeModified", "{\"nodeId\":$node,\"name\":${cdp_json(name)},\"value\":${cdp_json(value)}}")) }
+        if method == "DOM.removeAttribute" { c.after.push(cdp_event(id, "DOM.attributeRemoved", "{\"nodeId\":$node,\"name\":${cdp_json(name)}}")) }
+        if method == "DOM.removeNode" && !v.live { c.after.push(cdp_event(id, "DOM.documentUpdated", "{}")) }
+    }
+    if method != "DOM.focus" { cdp_frames(store, mut c, v.id) }
+    .Ok("{}")
+}
+
+priv fn cdp_unlink(mut tree: HtmlTree, id: u64) {
+    let (parent, prev, next) = (tree.nodes[id].parent, tree.nodes[id].prev, tree.nodes[id].next)
+    if prev == 0 { tree.nodes[parent].first = next } else { tree.nodes[prev].next = next }
+    if next == 0 { tree.nodes[parent].last = prev } else { tree.nodes[next].prev = prev }
+}
+
+/// Changes one element of a static page and takes over the new markup. Node ids stay valid unless a node was removed.
+priv fn cdp_rewrite(mut doc: BrowserDoc, index: u64, method: str, name: str, value: str) -> Result<(), str> {
+    let list = cdp_ordered(doc.tree)
+    let .Some(order) = list.find_index(|x| x == index) else { return .Err("nodes inside this element cannot be changed") }
+    if method == "DOM.removeNode" && doc.tree.nodes()[index].tag is "html" | "head" | "body" { return .Err("the html, head and body elements cannot be removed") }
+    let tree = parse_html(doc.html) catch { e => return .Err("HTML parse failed: $e") }
+    // The other parser's tree keeps comments and spacing, so the edit is made there.
+    let found: Vec<u64> = []
+    let id = tree.html
+    while id != 0 {
+        if tree.is_element(id) { found.push(id) }
+        id = tree.following(id, 0, !(tree.nodes[id].kind == .Html && cdp_opaque(tree.nodes[id].tag)))
+    }
+    if found.len() != list.len() || tree.nodes[found[order]].tag != doc.tree.nodes()[index].tag { return .Err("the page structure cannot be matched to its markup") }
+    let target = found[order]
+    if method == "DOM.removeNode" {
+        cdp_unlink(mut tree, target)
+    } else {
+        let at = tree.nodes[target].attrs.find_index(|a| a.name == name)
+        if method == "DOM.removeAttribute" {
+            tree.nodes[target].attrs.retain(|a| a.name != name)
+        } else if at is .Some(i) {
+            tree.nodes[target].attrs[i].value = value.clone()
+        } else {
+            tree.nodes[target].attrs.push(HtmlAttr { name: name.clone(), value: value.clone() })
+        }
+    }
+    let output = "<!DOCTYPE html>\n"
+    write_html(mut output, tree, tree.html)
+    let (base, focus, shape) = (doc.base, doc.focus, cdp_shape(doc.tree))
+    browser_refresh(mut doc, output)?
+    if method != "DOM.removeNode" && cdp_shape(doc.tree) == shape {
+        doc.base = base
+        doc.focus = focus
+    }
+    .Ok(())
+}
+
+/// The first element that a test's selector finds, or the document.
+priv fn cdp_first(doc: BrowserDoc, selector: str) -> u64 {
+    match browser_query(doc.tree, 0, selector) { .Ok(found) => if found.is_empty() { 0 } else { found[0] }, .Err(_) => 0 }
+}
+
+test "edits change one element and keep the other node ids" {
+    let page = Page { url: "http://a.test/", content_type: "text/html", body: std.bytes.of_str("<title>T</title><div id=a class=x>one<!--c--></div><template><i></i></template><p id=b>two</p>") }
+    let doc = match browser_doc(page, "L") { .Ok(d) => d.clone(), .Err(_) => return }
+    doc.base = 100
+    let b = cdp_first(doc, "#b")
+    assert cdp_rewrite(mut doc, b, "DOM.setAttributeValue", "title", "a\"<b") is .Ok(_)
+    assert doc.base == 100 && doc.tree.attr(cdp_first(doc, "#b"), "title") == .Some("a\"<b") && cdp_first(doc, "#b") == b
+    assert cdp_rewrite(mut doc, cdp_first(doc, "#a"), "DOM.removeAttribute", "class", "") is .Ok(_)
+    assert browser_outer(doc, cdp_first(doc, "#a")) == "<div id=\"a\">one</div>"
+    assert cdp_rewrite(mut doc, cdp_first(doc, "#a"), "DOM.removeNode", "", "") is .Ok(_)
+    assert doc.base == 0 && !doc.html.contains("one") && doc.html.contains("two")
+    assert cdp_rewrite(mut doc, cdp_first(doc, "body"), "DOM.removeNode", "", "") is .Err(_)
+}
+
+priv fn cdp_has(text: str, wanted: str) -> bool { std.text.ascii_lower_str(text).contains(wanted) }
+
+/// The nodes that `query` selects. When there are none, those whose name, attributes or text contain it, in document order.
+priv fn cdp_search(doc: BrowserDoc, query: str) -> Vec<u64> {
+    let selected: Vec<u64> = match browser_query(doc.tree, 0, query) { .Ok(found) => found.clone(), .Err(_) => [] }
+    if !selected.is_empty() { return selected.map(|id| doc.base + id) }
+    let wanted = std.text.ascii_lower_str(query)
+    let count = doc.tree.nodes().len()
+    let out: Vec<u64> = []
+    doc.tree.walk(0) { id =>
+        let node: view html.Node = doc.tree.nodes()[id]
+        if node.kind is .Element {
+            let hit = cdp_has(node.tag, wanted) || "<${node.tag}>" == wanted
+            for attr in node.attrs { hit = hit || cdp_has(attr.name, wanted) || cdp_has(attr.value, wanted) }
+            if hit { out.push(doc.base + id) }
+            if !node.text.is_empty() && cdp_has(node.text, wanted) { out.push(doc.base + count + id) }
+        } else if id != 0 && cdp_has(node.text, wanted) {
+            out.push(doc.base + id)
+        }
+    }
+    out
+}
+
+/// A static node as a remote object, without its id and braces.
+priv fn cdp_remote(doc: BrowserDoc, id: u64) -> str {
+    let count = doc.tree.nodes().len()
+    let (class, text) = if id == 0 { ("HTMLDocument", "#document") } else if id >= count || doc.tree.nodes()[id].kind is .Text { ("Text", "#text") } else {
+        let label = doc.tree.nodes()[id].tag.clone()
+        let name = mcp_attr(doc.tree, id, "id")
+        if !name.is_empty() { label.push("#$name") }
+        for word in std.text.split_whitespace(mcp_attr(doc.tree, id, "class")) { label.push(".$word") }
+        (cdp_interface(doc.tree.nodes()[id].tag), label)
+    }
+    "\"type\":\"object\",\"subtype\":\"node\",\"className\":\"$class\",\"description\":${cdp_json(text)}"
+}
+
+/// The DOM interface of an HTML element.
+priv fn cdp_interface(tag: str) -> str {
+    let name = match tag {
+        "a" => "Anchor", "p" => "Paragraph", "br" => "BR", "hr" => "HR", "ul" => "UList", "ol" => "OList", "li" => "LI", "dl" => "DList",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "Heading", "img" => "Image", "iframe" => "IFrame", "textarea" => "TextArea",
+        "tr" => "TableRow", "td" | "th" => "TableCell", "thead" | "tbody" | "tfoot" => "TableSection", "caption" => "TableCaption", "col" | "colgroup" => "TableCol",
+        "blockquote" | "q" => "Quote", "ins" | "del" => "Mod", "fieldset" => "FieldSet", "optgroup" => "OptGroup", "datalist" => "DataList",
+        "html" | "head" | "body" | "title" | "meta" | "link" | "style" | "script" | "base" | "div" | "span" | "form" | "input" | "button" | "select" |
+            "option" | "label" | "legend" | "table" | "template" | "canvas" | "video" | "audio" | "source" | "track" | "embed" | "object" | "param" |
+            "map" | "area" | "pre" | "details" | "dialog" | "menu" | "meter" | "progress" | "output" | "picture" | "slot" | "time" | "data" =>
+            "${std.text.ascii_upper_str(tag[0..1].clone())}${tag[1..tag.len()]}",
+        _ => "",
+    }
+    "HTML${name}Element"
+}

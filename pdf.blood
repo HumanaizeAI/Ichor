@@ -1,0 +1,573 @@
+/// PDF export: the renderer's layout, written as vector shapes and selectable text.
+/// Like the page on screen it is laid out at the viewport width, then scaled to fit the paper.
+namespace ichor
+
+priv const PDF_MAX_PAGES: u64 = 1000
+/// Bounds drawing commands and pixels, both before compression.
+priv const PDF_MAX_BYTES: u64 = 128 * 1024 * 1024
+priv const PDF_MAX_DRAWS: u64 = 4_000_000
+
+/// Sizes are in inches. Margins go clockwise from the top.
+priv struct PdfOptions {
+    landscape: bool = false
+    background: bool = false
+    scale: f64 = 1.0
+    width: f64 = 8.5
+    height: f64 = 11.0
+    margin: [f64; 4] = [0.4; 4]
+    ranges: Vec<(u64, u64)> = [] // First and last page of each, counted from 1. Empty selects all.
+}
+
+/// Drawing commands of one page in layout pixels, with what the whole document has used so far.
+priv struct PdfPen {
+    out: str = ""
+    size: u64 = 0
+    glyphs: [Map<u64, u32>; 3] // For each face, the glyphs drawn and a character each stands for.
+    alphas: Map<u64, bool>
+    pictures: Map<u64, Option<PdfPicture>>
+}
+
+@derive(Copy)
+priv struct PdfPicture { object: u64 }
+
+/// Objects by number, starting at 1. Reserved ones are filled in later.
+priv struct PdfFile { objects: Vec<Vec<u8>> = [], size: u64 = 0 }
+
+fn PdfFile.add(mut f: PdfFile, move body: Vec<u8>) -> u64 {
+    f.size += body.len()
+    f.objects.push(move body)
+    f.objects.len()
+}
+
+/// Adds a compressed stream. `head` holds further dictionary entries.
+fn PdfFile.stream(mut f: PdfFile, head: str, data: [u8]) -> u64 {
+    let packed = std.compress.deflate.deflate_zlib(data)
+    let body = std.bytes.of_str("<< $head /Filter /FlateDecode /Length ${packed.len()} >>\nstream\n")
+    body.append_move(move packed)
+    body.append_move(std.bytes.of_str("\nendstream"))
+    f.add(move body)
+}
+
+fn PdfFile.finish(f: PdfFile, trailer: str) -> Vec<u8> {
+    // The four high bytes mark the file as binary for tools that guess.
+    let out: Vec<u8> = Vec.with_capacity(f.size + f.objects.len() * 48 + 256)
+    for c in b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n" { out.push(c) }
+    let table = "0000000000 65535 f \n"
+    for i in 0..f.objects.len() {
+        let at = "${out.len()}"
+        table.push("${"0".repeat(10 - at.len())}$at 00000 n \n")
+        out.append_move(std.bytes.of_str("${i + 1} 0 obj\n"))
+        out.append_copy(f.objects[i])
+        out.append_move(std.bytes.of_str("\nendobj\n"))
+    }
+    let start = out.len()
+    let count = f.objects.len() + 1
+    out.append_move(std.bytes.of_str("xref\n0 $count\n${table}trailer\n<< /Size $count $trailer >>\nstartxref\n$start\n%%EOF\n"))
+    out
+}
+
+/// Prints `source` laid out in a `width` by `height` viewport. Print styles apply. Boxes with a fixed
+/// position repeat on every page, and a page ends early rather than cut a line of text.
+priv fn page_pdf(source: str, width: u64, height: u64, o: PdfOptions) -> Result<Vec<u8>, str> {
+    if !(o.scale >= 0.1 && o.scale <= 2.0) { return .Err("PDF scale must be between 0.1 and 2") }
+    let (paper_w, paper_h): (f64, f64) = if o.landscape { (o.height, o.width) } else { (o.width, o.height) }
+    if !(paper_w > 0.0 && paper_w <= 200.0 && paper_h > 0.0 && paper_h <= 200.0) { return .Err("PDF paper sides must be more than 0 and at most 200 inches") }
+    for side in o.margin { if !(side >= 0.0) { return .Err("PDF margins must not be negative") } }
+    let room_w = paper_w - o.margin[1] - o.margin[3]
+    let room_h = paper_h - o.margin[0] - o.margin[2]
+    if !(room_w >= 0.01 && room_h >= 0.01) { return .Err("PDF margins leave no room on the paper") }
+
+    let LaidOut { l, backdrop } = page_layout(pdf_media(source), width, height)?
+    let fixed: Vec<bool> = []
+    for id in 0..l.styles.len() { fixed.push(l.styles[id].position is .Fixed || (id > 0 && fixed[l.d.parent[id]])) }
+    let (content_w, content_h) = l.pdf_size(fixed)
+    // PDF points for each layout pixel.
+    let unit = room_w * 72.0 / content_w * o.scale
+    let starts = l.pdf_breaks(fixed, content_h, room_h * 72.0 / unit)?
+    let total = starts.len() - 1
+    let chosen: Vec<bool> = Vec.filled(total, o.ranges.is_empty())
+    for range in o.ranges { for i in range.0 - 1..std.num.min(range.1, total) { chosen[i] = true } }
+    let wanted: u64 = 0
+    for one in chosen { if one { wanted += 1 } }
+    if wanted == 0 { return .Err("page ranges select none of the $total pages") }
+
+    // Paint order holds within each page.
+    let parts: Vec<Vec<u64>> = []
+    for _ in 0..total { parts.push([]) }
+    let draws: u64 = 0
+    for i in 0..l.items.len() {
+        let item: view Item = l.items[i]
+        let .Some((top, bottom)) = l.pdf_span(item) else { continue }
+        let (from, to) = if fixed[item.node] { (0u64, total) } else { (pdf_page_at(starts, top), pdf_page_at(starts, bottom) + 1) }
+        for page in from..to {
+            if !chosen[page] { continue }
+            parts[page].push(i)
+            draws += 1
+        }
+        if draws > PDF_MAX_DRAWS { return .Err("page is too complex to print") }
+    }
+
+    let file = PdfFile {}
+    // Catalog, page tree, shared resources and information come first and are filled in at the end.
+    for _ in 0..4u64 { let _ = file.add([]) }
+    let pen = PdfPen { glyphs: [Map.new<u64, u32>(), Map.new<u64, u32>(), Map.new<u64, u32>()], alphas: Map.new<u64, bool>(), pictures: Map.new<u64, Option<PdfPicture>>() }
+    let kids = ""
+    for page in 0..total {
+        if !chosen[page] { continue }
+        let (y0, y1) = (starts[page], starts[page + 1])
+        // Layout has y pointing down. Content may run into the right margin at large scales, but no further.
+        let (left, top) = (o.margin[3] * 72.0, (paper_h - o.margin[0]) * 72.0)
+        pen.numbers([unit, 0.0, 0.0, -unit, left, top], "cm")
+        pen.rect(0.0, 0.0, (paper_w * 72.0 - left) / unit, y1 - y0, 0.0)
+        pen.out.push("W n\n")
+        if o.background { pen.fill_rect(0.0, 0.0, content_w, y1 - y0, 0.0, backdrop, 1.0) }
+        let shifted = false
+        for i in parts[page] {
+            let item: view Item = l.items[i]
+            if fixed[item.node] == shifted {
+                pen.out.push(if shifted { "Q\n" } else { "q\n" })
+                shifted = !shifted
+                if shifted { pen.numbers([1.0, 0.0, 0.0, 1.0, 0.0, -y0], "cm") }
+            }
+            pen.item(mut file, l, item, o.background)
+            if pen.size + pen.out.len() + file.size > PDF_MAX_BYTES { return .Err("page is too large to print") }
+        }
+        if shifted { pen.out.push("Q\n") }
+        pen.size += pen.out.len()
+        let content = file.stream("", std.bytes.of_str(std.mem.take(mut pen.out)))
+        let id = file.add(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pdf_text_number(paper_w * 72.0)} ${pdf_text_number(paper_h * 72.0)}] /Resources 3 0 R /Contents $content 0 R >>"))
+        kids.push("$id 0 R ")
+    }
+
+    let fonts = ""
+    for face in 0..3u64 {
+        if pen.glyphs[face].is_empty() { continue }
+        let .Some(id) = pdf_font(mut file, l.faces, face, pen.glyphs[face]) else { return .Err("embedded fonts are damaged") }
+        fonts.push("/F$face $id 0 R ")
+    }
+    let states = ""
+    for key in pen.alphas.keys() { states.push("/A$key << /ca ${pdf_text_number(key.to_f64() / 255.0)} >> ") }
+    let images = ""
+    for key in pen.pictures.keys() { if pen.pictures.get_cloned(key) is .Some(.Some(found)) { images.push("/P$key ${found.object} 0 R ") } }
+    let title = if l.d.tree.find_first(0, "title") is .Some(id) { l.d.tree.text_content(id).trim().clone() } else { "" }
+    file.objects[0] = std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>")
+    file.objects[1] = std.bytes.of_str("<< /Type /Pages /Count $wanted /Kids [$kids] >>")
+    file.objects[2] = std.bytes.of_str("<< /Font << $fonts>> /ExtGState << $states>> /XObject << $images>> >>")
+    file.objects[3] = std.bytes.of_str("<< /Producer (Ichor)${if title.is_empty() { "" } else { " /Title <FEFF${pdf_utf16(title)}>" }} >>")
+    .Ok(file.finish("/Root 1 0 R /Info 4 0 R"))
+}
+
+/// Swaps the media types in a page's style sheets, because the renderer always lays out for a screen.
+priv fn pdf_media(source: str) -> str {
+    let lower = std.text.ascii_lower_str(source)
+    let out = ""
+    let done: u64 = 0
+    while done < source.len() {
+        let open = lower.find_from("<style", done) catch { NotFound { .. } => break }
+        let body = css_find(lower, open, ">")
+        let end = lower.find_from("</style", body) catch { NotFound { .. } => source.len() }
+        // The media attribute of the element itself, then each @media rule inside it.
+        let marks: Vec<(u64, u64)> = []
+        let own = lower.find_from("media", open) catch { NotFound { .. } => body }
+        if own < body { marks.push((own, body)) }
+        let at = body
+        while at < end {
+            let rule = lower.find_from("@media", at) catch { NotFound { .. } => break }
+            if rule >= end { break }
+            at = std.num.min(css_find(lower, rule, "{"), end)
+            marks.push((rule + 6, at))
+        }
+        for mark in marks {
+            out.push(source[done..mark.0])
+            out.push(pdf_swap(lower[mark.0..mark.1]))
+            done = mark.1
+        }
+        out.push(source[done..end])
+        done = end
+        if end == open { break }
+    }
+    out.push(source[done..source.len()])
+    out
+}
+
+/// "print" becomes "all", which always matches, and "screen" becomes "print", which never does.
+priv fn pdf_swap(query: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let end = at
+        while end < query.len() && query.byte(end) >= 'a' && query.byte(end) <= 'z' { end += 1 }
+        if end == at {
+            // Any other byte belongs to this piece up to the next letter, so characters stay whole.
+            while end < query.len() && !(query.byte(end) >= 'a' && query.byte(end) <= 'z') { end += 1 }
+            out.push(query[at..end])
+        } else {
+            let word = query[at..end]
+            out.push(match word { "print" => "all", "screen" => "print", _ => word.clone() })
+        }
+        at = end
+    }
+    out.replace("not print", "all")
+}
+
+fn Layout.pdf_shows(l: Layout, item: Item) -> bool {
+    let s = l.styles[item.node]
+    if s.hidden || s.alpha <= 0.0 { return false }
+    match item.kind {
+        .Box => item.w > 0.0 && item.h > 0.0 && (s.background.a > 0 || s.border[0] + s.border[1] + s.border[2] + s.border[3] > 0.0),
+        .Text | .Picture(_) | .Dot(_) => true,
+        .Edge | .Slot => false,
+    }
+}
+
+/// Top and bottom of an item that can show, or .None for one that cannot or that lies outside any real page.
+fn Layout.pdf_span(l: Layout, item: Item) -> Option<(f64, f64)> {
+    if !l.pdf_shows(item) || !(std.f64.abs(item.x) + std.f64.abs(item.y) + item.w + item.h < 1e9) { return .None }
+    let (top, bottom): (f64, f64) = if item.kind is .Text {
+        let (up, down) = l.faces.extent(l.styles[item.node])
+        (item.y - up, item.y + down)
+    } else { (item.y, item.y + item.h) }
+    if bottom <= 0.0 { .None } else { .Some((top, bottom)) }
+}
+
+/// The size of the whole document: at least the viewport's width, and wide enough for what overflows it.
+fn Layout.pdf_size(l: Layout, fixed: [bool]) -> (f64, f64) {
+    let w = l.view.width
+    let h = 1.0
+    for item in l.items {
+        if fixed[item.node] { continue }
+        let tag: view str = l.d.tree.nodes()[item.node].tag
+        if item.kind is .Edge && (tag == "html" || tag == "body") && item.y + item.h < 1e9 { h = std.f64.max(h, item.y + item.h) }
+        let .Some((_, bottom)) = l.pdf_span(item) else { continue }
+        h = std.f64.max(h, bottom)
+        // Rounding in text widths must not shrink a page that fits.
+        if item.x + item.w > w + 0.5 { w = item.x + item.w }
+    }
+    (std.f64.min(w, RENDER_MAX_SIDE.to_f64()), h)
+}
+
+/// Where each page starts, and where the last one ends.
+fn Layout.pdf_breaks(l: Layout, fixed: [bool], h: f64, page: f64) -> Result<Vec<f64>, str> {
+    // Text and pictures that fit on one page should not be cut in two.
+    let whole: Vec<(i64, f64, f64)> = []
+    for item in l.items {
+        if fixed[item.node] || item.kind is .Box { continue }
+        if l.pdf_span(item) is .Some((top, bottom)) && bottom - top <= page { whole.push(((top * 64.0).to_i64(), top, bottom)) }
+    }
+    std.sort.sort_by_key(mut whole, |one| one.0)
+    let starts: Vec<f64> = [0.0]
+    let start = 0.0
+    let next: u64 = 0
+    while start + page < h - 0.5 {
+        if starts.len() == PDF_MAX_PAGES { return .Err("PDF would have more than $PDF_MAX_PAGES pages") }
+        let limit = start + page
+        while next < whole.len() && whole[next].1 < limit { next += 1 }
+        // From the lowest item up, move the break above each item it would cut.
+        let cut = limit
+        let i = next
+        while i > 0 && whole[i - 1].1 > start {
+            i -= 1
+            if whole[i].2 > cut { cut = whole[i].1 }
+        }
+        // Items that overlap in a long chain cannot all stay whole.
+        start = if cut < start + page / 4.0 { limit } else { cut }
+        starts.push(start)
+        // The next search starts below items already passed, except those the break moved down.
+        while next > 0 && whole[next - 1].1 >= start { next -= 1 }
+    }
+    starts.push(start + page)
+    .Ok(starts)
+}
+
+/// The page that holds this height.
+priv fn pdf_page_at(starts: [f64], y: f64) -> u64 {
+    let (low, high) = (0u64, starts.len() - 1)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if starts[middle] <= y { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// A number with at most four decimals, which PDF wants without an exponent.
+priv fn pdf_text_number(v: f64) -> str {
+    if !(std.f64.abs(v) < 1e9) { return "0" }
+    let units = std.f64.floor(std.f64.abs(v) * 10_000.0 + 0.5).to_u64()
+    let out = if v < 0.0 && units > 0 { "-" } else { "" }
+    std.text.push_u64(mut out, units / 10_000)
+    let rest = units % 10_000
+    if rest == 0 { return out }
+    out.push(".")
+    let place: u64 = 1000
+    while rest > 0 {
+        std.text.push_u64(mut out, rest / place)
+        rest = rest % place
+        place /= 10
+    }
+    out
+}
+
+priv fn pdf_push_hex(mut out: str, value: u64) {
+    let digits = "0123456789ABCDEF"
+    for shift in [12u64, 8, 4, 0] {
+        let at = (value >> shift) & 15
+        out.push(digits[at..at + 1])
+    }
+}
+
+/// UTF-16 in hexadecimal, as PDF text strings use it.
+priv fn pdf_utf16(text: str) -> str {
+    let out = ""
+    for ch in text.chars() { let c: u32 = ch; pdf_push_char(mut out, c) }
+    out
+}
+
+priv fn pdf_push_char(mut out: str, c: u32) {
+    let code = c.to_u64()
+    if code < 0x10000 { pdf_push_hex(mut out, code); return }
+    pdf_push_hex(mut out, 0xD800 + ((code - 0x10000) >> 10))
+    pdf_push_hex(mut out, 0xDC00 + ((code - 0x10000) & 0x3FF))
+}
+
+fn PdfPen.numbers(mut p: PdfPen, values: [f64], operator: str) {
+    for v in values { p.out.push(pdf_text_number(v)); p.out.push(" ") }
+    p.out.push(operator)
+    p.out.push("\n")
+}
+
+/// Starts a rectangle, with elliptical corners when `radius` is above zero.
+fn PdfPen.rect(mut p: PdfPen, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = std.f64.min(std.f64.max(radius, 0.0), std.f64.min(w, h) / 2.0)
+    if r <= 0.0 { p.numbers([x, y, w, h], "re"); return }
+    // The usual distance of the control points that makes a curve follow a quarter circle.
+    let c = r * 0.447715
+    let (right, bottom) = (x + w, y + h)
+    p.numbers([x + r, y], "m")
+    p.numbers([right - r, y], "l")
+    p.numbers([right - c, y, right, y + c, right, y + r], "c")
+    p.numbers([right, bottom - r], "l")
+    p.numbers([right, bottom - c, right - c, bottom, right - r, bottom], "c")
+    p.numbers([x + r, bottom], "l")
+    p.numbers([x + c, bottom, x, bottom - c, x, bottom - r], "c")
+    p.numbers([x, y + r], "l")
+    p.numbers([x, y + c, x + c, y, x + r, y], "c")
+    p.out.push("h\n")
+}
+
+/// Sets the fill color. A see-through one opens a graphics state that `done` closes.
+fn PdfPen.ink(mut p: PdfPen, color: svg.Rgba8, alpha: f64) -> bool {
+    let level = std.f64.floor(color.a.to_f64() * std.f64.clamp(alpha, 0.0, 1.0) + 0.5).to_u64()
+    if level < 255 {
+        p.alphas.insert(level, true)
+        p.out.push("q /A$level gs ")
+    }
+    p.numbers([color.r.to_f64() / 255.0, color.g.to_f64() / 255.0, color.b.to_f64() / 255.0], "rg")
+    level < 255
+}
+
+fn PdfPen.done(mut p: PdfPen, opened: bool) { if opened { p.out.push("Q\n") } }
+
+fn PdfPen.fill_rect(mut p: PdfPen, x: f64, y: f64, w: f64, h: f64, radius: f64, color: svg.Rgba8, alpha: f64) {
+    if color.a == 0 || !(w > 0.0 && h > 0.0) { return }
+    let opened = p.ink(color, alpha)
+    p.rect(x, y, w, h, radius)
+    p.out.push("f\n")
+    p.done(opened)
+}
+
+/// Fills the space between a rectangle and the same one made smaller by `edge` on each side.
+fn PdfPen.ring(mut p: PdfPen, x: f64, y: f64, w: f64, h: f64, radius: f64, edge: f64, color: svg.Rgba8, alpha: f64) {
+    if color.a == 0 || !(w > 0.0 && h > 0.0) { return }
+    let opened = p.ink(color, alpha)
+    p.rect(x, y, w, h, radius)
+    if w > 2.0 * edge && h > 2.0 * edge { p.rect(x + edge, y + edge, w - 2.0 * edge, h - 2.0 * edge, radius - edge) }
+    p.out.push("f*\n")
+    p.done(opened)
+}
+
+fn PdfPen.item(mut p: PdfPen, mut file: PdfFile, l: Layout, item: Item, background: bool) {
+    let s = l.styles[item.node]
+    match item.kind {
+        .Box => p.frame(s, item, background),
+        .Text => {
+            let tag: view str = l.d.tree.nodes()[item.node].tag
+            if tag is "input" | "textarea" && !l.has_value(item.node) { s.color = svg.rgba(117, 117, 117, 255) }
+            p.text(l, s, item.x, item.y, item.w, item.text)
+        },
+        .Dot(marker) => {
+            let round = if marker is .Square { 0.0 } else { item.w / 2.0 }
+            if marker is .Circle { p.ring(item.x, item.y, item.w, item.h, round, 1.0, s.color, s.alpha) }
+            else { p.fill_rect(item.x, item.y, item.w, item.h, round, s.color, s.alpha) }
+        },
+        .Picture(id) => p.picture(mut file, l, s, item, id),
+        .Edge | .Slot => return,
+    }
+}
+
+fn PdfPen.frame(mut p: PdfPen, s: Style, item: Item, background: bool) {
+    let (x, y, w, h) = (item.x, item.y, item.w, item.h)
+    let radius = s.radius.of(w)
+    if background { p.fill_rect(x, y, w, h, radius, s.background, s.alpha) }
+    let (b, e) = (s.border, s.edge)
+    if b[0] > 0.0 && b[0] == b[1] && b[0] == b[2] && b[0] == b[3] && e[0] == e[1] && e[0] == e[2] && e[0] == e[3] {
+        p.ring(x, y, w, h, radius, b[0], e[0], s.alpha)
+        return
+    }
+    p.fill_rect(x, y, w, std.f64.min(b[0], h), 0.0, e[0], s.alpha)
+    p.fill_rect(x, y + h - std.f64.min(b[2], h), w, std.f64.min(b[2], h), 0.0, e[2], s.alpha)
+    p.fill_rect(x, y, std.f64.min(b[3], w), h, 0.0, e[3], s.alpha)
+    p.fill_rect(x + w - std.f64.min(b[1], w), y, std.f64.min(b[1], w), h, 0.0, e[1], s.alpha)
+}
+
+fn PdfPen.text(mut p: PdfPen, l: Layout, s: Style, x: f64, y: f64, w: f64, text: str) {
+    if s.size <= 0.0 { return }
+    let opened = p.ink(s.color, s.alpha)
+    let run = ""
+    let (face, from) = (0u64, x)
+    let cursor = x
+    for ch in text.chars() {
+        let c: u32 = ch
+        if cursor > RENDER_MAX_SIDE.to_f64() { break }
+        if is_invisible(c) { continue }
+        let step = l.faces.advance(s, c)
+        if l.faces.glyph(s.face(), c) is .Some(found) {
+            if found.0 != face && !run.is_empty() { p.show(s, face, from, y, std.mem.take(mut run)) }
+            if run.is_empty() { face = found.0; from = cursor }
+            let glyph = found.1.to_u32().to_u64()
+            if !p.glyphs[face].contains(glyph) { p.glyphs[face].insert(glyph, c) }
+            pdf_push_hex(mut run, glyph)
+        } else {
+            if !run.is_empty() { p.show(s, face, from, y, std.mem.take(mut run)) }
+            // A hollow box marks a character that the embedded fonts lack. Copying it still gives the character.
+            if c > 32 && c != 0xA0 {
+                let line = std.f64.max(s.size / 16.0, 1.0)
+                p.rect(cursor + line, y - s.size * 0.72, step - 2.0 * line, s.size * 0.72, 0.0)
+                p.rect(cursor + 2.0 * line, y - s.size * 0.72 + line, step - 4.0 * line, s.size * 0.72 - 2.0 * line, 0.0)
+                p.out.push("f*\n")
+            }
+            p.out.push("/Span << /ActualText <FEFF")
+            pdf_push_char(mut p.out, c)
+            p.out.push("> >> BDC q 3 Tr\n")
+            p.glyphs[0].insert(0, 0xFFFD)
+            p.show(s, 0, cursor, y, "0000")
+            p.out.push("Q EMC\n")
+        }
+        cursor += step
+    }
+    if !run.is_empty() { p.show(s, face, from, y, run) }
+    let thick = std.f64.max(s.size / 14.0, 0.5)
+    for (on, top) in [(s.underline, y + s.size * 0.1), (s.strike, y - s.size * 0.28)] {
+        if !on { continue }
+        p.rect(x, top, std.f64.max(w, 0.0), thick, 0.0)
+        p.out.push("f\n")
+    }
+    p.done(opened)
+}
+
+/// Shows glyphs of one face. The font is one unit high, and the matrix sizes it and turns y back up.
+fn PdfPen.show(mut p: PdfPen, s: Style, face: u64, x: f64, y: f64, glyphs: str) {
+    p.out.push("BT /F$face 1 Tf ")
+    p.numbers([s.spacing / s.size], "Tc")
+    p.numbers([s.size, 0.0, if s.italic { s.size * 0.2 } else { 0.0 }, -s.size, x, y], "Tm")
+    p.out.push("<$glyphs> Tj ET\n")
+}
+
+fn PdfPen.picture(mut p: PdfPen, mut file: PdfFile, l: Layout, s: Style, item: Item, id: u64) {
+    let (x, y, w, h) = (item.x, item.y, item.w, item.h)
+    if !(w > 0.0 && h > 0.0) { return }
+    if !p.pictures.contains(id) {
+        let made: Option<PdfPicture> = if l.d.tree.nodes()[id].tag == "svg" {
+            if pdf_drawing(l, s, id, w, h) is .Some(drawn) { .Some(PdfPicture { object: pdf_image(mut file, drawn) }) } else { .None }
+        } else if l.pictures.get_view(id) is .Some(found) { .Some(PdfPicture { object: pdf_image(mut file, found) }) } else { .None }
+        p.pictures.insert(id, made)
+    }
+    if p.pictures.get_cloned(id) is .Some(.Some(_)) {
+        let level = std.f64.floor(std.f64.clamp(s.alpha, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+        p.out.push("q ")
+        if level < 255 { p.alphas.insert(level, true); p.out.push("/A$level gs ") }
+        // An image fills the unit square with its first row on top.
+        p.numbers([w, 0.0, 0.0, -h, x, y + h], "cm")
+        p.out.push("/P$id Do Q\n")
+        return
+    }
+    if l.d.tree.nodes()[id].tag == "svg" { return }
+    // Remote media is not fetched. Show its alternative text, framed when the page gave it a size.
+    let alt = (l.d.tree.attr(id, "alt") ?? "").to_owned()
+    let framed = l.d.tree.nodes()[id].tag != "img" || h > 20.0
+    if framed { p.ring(x, y, w, h, 0.0, 1.0, svg.rgba(192, 192, 192, 255), s.alpha) }
+    if alt.is_empty() { return }
+    let (up, _) = l.faces.extent(s)
+    let pad = if h > 20.0 { 4.0 } else { 0.0 }
+    p.text(l, s, x + pad, y + up + pad, l.faces.width(alt, s), alt)
+}
+
+/// An inline drawing as pixels, at twice its size so that it stays sharp on paper.
+priv fn pdf_drawing(l: Layout, s: Style, id: u64, w: f64, h: f64) -> Option<image.Image> {
+    let source = ""
+    write_node(mut source, l.d.tree, id)
+    // HTML lowercases names that SVG spells in camel case.
+    for name in ["viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "spreadMethod", "linearGradient"] {
+        source = source.replace(css_lower(name), name)
+    }
+    let c = s.color
+    source = source.replace("currentColor", "rgb(${c.r},${c.g},${c.b})").replace("currentcolor", "rgb(${c.r},${c.g},${c.b})")
+    let grow = std.f64.min(2.0, std.f64.sqrt(4_000_000.0 / (w * h)))
+    svg_picture(std.bytes.of_str(source), std.num.clamp((w * grow).to_u64(), 1, 8192), std.num.clamp((h * grow).to_u64(), 1, 8192))
+}
+
+/// Adds the pixels, and their transparency as a second image when they have any.
+priv fn pdf_image(mut file: PdfFile, source: view image.Image) -> u64 {
+    let count = source.w.to_u64() * source.h.to_u64()
+    let color: Vec<u8> = Vec.with_capacity(count * 3)
+    let alpha: Vec<u8> = Vec.with_capacity(count)
+    let clear = false
+    for i in 0..count {
+        for c in 0..3u64 { color.push(source.pixels[i * 4 + c]) }
+        let a = source.pixels[i * 4 + 3]
+        clear = clear || a < 255
+        alpha.push(a)
+    }
+    let head = "/Type /XObject /Subtype /Image /Width ${source.w} /Height ${source.h} /BitsPerComponent 8"
+    let mask = if clear { " /SMask ${file.stream("$head /ColorSpace /DeviceGray", alpha)} 0 R" } else { "" }
+    let id = file.stream("$head /ColorSpace /DeviceRGB$mask", color)
+    // Pixels count in full, however well they compress.
+    file.size += count * 4
+    id
+}
+
+/// Embeds one of the renderer's faces with the widths and characters of the glyphs that were drawn.
+priv fn pdf_font(mut file: PdfFile, faces: Faces, face: u64, glyphs: Map<u64, u32>) -> Option<u64> {
+    let encoded: view str = match face { 0 => RENDER_FONT_SANS, 1 => RENDER_FONT_BOLD, _ => RENDER_FONT_MONO }
+    let name = match face { 0 => "IchorSans", 1 => "IchorSans-Bold", _ => "IchorMono" }
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch { std.Malformed { .. } => return .None }
+    let .Some(have) = faces.store.face(faces.ids[face]) else { return .None }
+    let m = have.metrics()
+    let em = 1000.0 / m.units_per_em.to_f64()
+    let ids = glyphs.keys()
+    std.sort.sort_by_key(mut ids, |id| id)
+    let widths = ""
+    let names = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Ichor def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    for i in 0..ids.len() {
+        let .Some(glyph) = text.font.GlyphId.from_u32(ids[i].to_u32()) else { return .None }
+        widths.push("${ids[i]} [${pdf_text_number(have.advance_width(glyph).to_f64() * em)}] ")
+        // Each list holds at most 100 entries.
+        if i % 100 == 0 { names.push("${std.num.min(ids.len() - i, 100)} beginbfchar\n") }
+        names.push("<")
+        pdf_push_hex(mut names, ids[i])
+        names.push("> <")
+        pdf_push_char(mut names, glyphs.lookup(ids[i]) ?? 0xFFFD)
+        names.push(">\n")
+        if i % 100 == 99 || i + 1 == ids.len() { names.push("endbfchar\n") }
+    }
+    names.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    let program = file.stream("/Length1 ${data.len()}", data)
+    let map = file.stream("", std.bytes.of_str(names))
+    let b = have.bounds()
+    let up = pdf_text_number(m.ascent.to_f64() * em)
+    // Bit 6 says the font has ordinary letters, and bit 1 that all widths are equal.
+    let flags: u64 = if face == 2 { 33 } else { 32 }
+    let stem: u64 = if face == 1 { 140 } else { 80 }
+    let descriptor = file.add(std.bytes.of_str("<< /Type /FontDescriptor /FontName /$name /Flags $flags /FontBBox [${pdf_text_number(b.x_min.to_f64() * em)} ${pdf_text_number(b.y_min.to_f64() * em)} ${pdf_text_number(b.x_max.to_f64() * em)} ${pdf_text_number(b.y_max.to_f64() * em)}] /ItalicAngle 0 /Ascent $up /Descent ${pdf_text_number(m.descent.to_f64() * em)} /CapHeight $up /StemV $stem /FontFile2 $program 0 R >>"))
+    let inner = file.add(std.bytes.of_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /$name /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor $descriptor 0 R /DW 1000 /W [$widths] /CIDToGIDMap /Identity >>"))
+    .Some(file.add(std.bytes.of_str("<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [$inner 0 R] /ToUnicode $map 0 R >>")))
+}

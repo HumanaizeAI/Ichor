@@ -1,6 +1,6 @@
 # Automation benchmarks
 
-These compare Ichor with Obscura 0.3.0 and nothing else. They need Node 22 or later and use only its
+The six suites below compare Ichor with Obscura 0.3.0. See [loss profiles](profiling.md) for the separate Chrome, Lightpanda and Playwright comparisons. They need Node 22 or later and use only its
 built-in modules, so there is nothing to install with npm.
 
 | Script | Ichor build it times |
@@ -54,7 +54,7 @@ node benchmarks/queries.cjs --runs 7 --json benchmarks/results/queries.json
 `browser.cjs --live` uses the V8 build's server, which runs page JavaScript only for an origin you name:
 
 ```sh
-.tools/ichor-live serve --trusted-origin http://127.0.0.1:PORT
+.tools/ichor-live serve --allow-private-network --trusted-origin http://127.0.0.1:PORT
 ```
 
 The origin must be on loopback, and scripts from any other origin do not run. The benchmark authorizes only

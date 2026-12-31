@@ -4,8 +4,8 @@
 
 **The blood of the gods, put to work on the web.**
 
-Ichor fetches web pages, extracts their content and serves static pages to scripts and agents. It
-is written in [Blood](https://github.com/anomalyco/blood).
+Ichor is a headless browser written in [Blood](https://github.com/anomalyco/blood).
+Use it to extract content, inspect documents and automate pages through a JSON worker, MCP, CDP or WebDriver.
 
 Ichor is the blood of the gods. In [*Iliad* 5](https://www.theoi.com/Text/HomerIliad5.html)
 it flows when Diomedes wounds Aphrodite. The mark is a drop of it, cut into a Greek helmet.
@@ -40,10 +40,10 @@ make build
 | Command | What it does |
 | --- | --- |
 | `fetch` | Loads one page, or HTML from stdin |
-| `scrape` | Loads several pages at once and prints JSON Lines |
+| `scrape` | Loads URLs concurrently and prints a report or JSON Lines |
 | `identity` | Saves named user agents |
 | `worker` | Answers JSON commands on stdin, one per line |
-| `mcp` | Serves static page tools over stdio or loopback HTTP |
+| `mcp` | Serves the Model Context Protocol over stdio or loopback HTTP |
 | `serve` | Serves a subset of the Chrome DevTools Protocol (CDP) on loopback |
 | `webdriver` | Serves a subset of WebDriver on loopback |
 
@@ -54,11 +54,16 @@ Run `./ichor --help` for all options.
 ```sh
 ./ichor fetch --dump links https://example.com
 ./ichor fetch --dump links --base-url https://example.com - < page.html
+./ichor scrape --format text https://example.com https://example.org
 ./ichor scrape --dump text https://example.com https://example.org
 ```
 
-`--base-url` makes relative links absolute when HTML comes from stdin. `scrape` prints results in the
-order given.
+Use `--base-url` to resolve relative links in HTML from stdin. A single `fetch` prints the page even on an
+HTTP error such as 404. It warns on stderr unless you pass `-q`.
+
+By default, `scrape` prints a JSON report with a result for each URL in input order. Check each result for
+an `error`. Use `--format text` for a tab-separated report. Use `--dump` instead of `--format` to extract
+content as JSON Lines. In this mode, a non-2xx response produces an error row and a failing exit status.
 
 | `--dump` | Output |
 | --- | --- |
@@ -79,29 +84,36 @@ printf '<h1>Hello</h1>' | ./ichor fetch --selector h1 --dump text -
 ./ichor fetch --screenshot page.png --width 1280 --height 720 https://example.com
 ```
 
-- `--obey-robots` follows `robots.txt` on every redirect. It also works with `scrape`.
-- `--selector` fails unless a CSS selector matches. It does not wait or filter the output.
-- `--file` fetches each listed URL and prints a status line for each, without the page.
-- `--screenshot` writes a PNG using the page's own `<style>` and `style` attributes. It draws
-  images embedded as `data:` URLs, but does not load linked stylesheets, images or fonts.
+- `--obey-robots` checks `robots.txt` on every redirect. It also works with `scrape`.
+- On a static page, `--selector` fails if no element matches. It leaves the output intact.
+- `--file` reads one URL per line. Use `--file -` for a list on stdin. It prints one JSON status record
+  per URL and never runs page scripts. Both the status records and scrape reports include the input URLs.
+  Keep them private if the URLs contain sensitive data.
+- `--concurrency` sets how many URLs `scrape` or `fetch --file` can load at once.
+- `--screenshot` writes a PNG using the page's own `<style>`, `style` attributes and `data:` images.
   Add `--dump` or `--output` to get the page's content too.
-- `--wait` pauses for 0 to 300 seconds after the page loads. `--wait-until` accepts `load`,
-  `domcontentloaded` or `networkidle`, which a static page reaches as soon as it is parsed. Neither one
-  makes scripts run.
-
-Cookies last for one fetch and return only to the exact host that set them.
+- `--wait` delays output by up to 300 seconds. `--wait-until` accepts `load`, `domcontentloaded` and
+  `networkidle`. Static pages reach all three on parsing. For content added by scripts, use a
+  [trusted page](#run-trusted-scripts) and wait for a selector.
 
 ### Save a user agent
 
 ```sh
+./ichor identity profiles
 ./ichor identity add work --user-agent "ExampleBot/1.0"
+./ichor identity show work
 ./ichor fetch --identity work https://example.com
 ```
 
-An identity is only a name and a `User-Agent` value, stored in `~/.ichor/identities.json`. It does not
-save cookies or logins, or change anything else that a site can see.
+Use `identity add NAME --profile N` to choose a listed profile's user agent. An explicit `--user-agent`
+takes precedence. Replacing a name requires `--force`. Settings live in
+`~/.config/ichor/identities/NAME/identity.json`. An absolute `XDG_CONFIG_HOME` replaces `~/.config`.
+An identity does not restore logins or reproduce a browser's network fingerprint.
 
 ### Connect other programs
+
+The HTTP servers bind to `127.0.0.1` without access tokens. Any local program can connect, including
+when you allow private requests or enable trusted scripts. Use them only on a machine you control.
 
 ```sh
 printf '%s\n' '{"cmd":"navigate","url":"https://example.com"}' '{"cmd":"title"}' | ./ichor worker
@@ -111,15 +123,18 @@ printf '%s\n' '{"cmd":"navigate","url":"https://example.com"}' '{"cmd":"title"}'
 ./ichor webdriver --port 4444
 ```
 
-MCP over HTTP is at `http://127.0.0.1:3000/mcp`. All of these commands work on static pages. The CDP
-and WebDriver servers can load pages, read their elements and take PNG screenshots. They cannot run
-page scripts or send input, except on [trusted pages in the opt-in build](#keep-a-page-live-over-cdp).
+Run each service separately. The default build works with static documents.
 
-Playwright can connect with `connectOverCDP`, open a page and go to `http:` and `data:` URLs.
-`page.title()` and other calls that run scripts in the page do not work.
+| Interface | How to use it |
+| --- | --- |
+| [Worker](tests/worker.py) | Send one JSON command per line. `navigate` returns the final URL, title and status, including 404. `dump_html` returns the root element without a doctype. `dump_text` returns body text, including whitespace and script source. Use `close` to reset the page or `shutdown` to exit. |
+| [MCP](tests/mcp.py) | Connect over stdio or at `http://127.0.0.1:3000/mcp`. Use `tools/list` to see the available tools. `--slim` shortens that list. Navigate tabs, inspect forms, extract content, take screenshots or call `browser_pdf`. |
+| [CDP](tests/server.py) | Discover targets at `http://127.0.0.1:9222/json/list` and commands at `/json/protocol`. Inspect or edit the DOM, read layout and accessibility data, capture PNGs or call `Page.printToPDF`. Both builds support selected network controls and request interception. |
+| [WebDriver](tests/webdriver.py) | Create a session at `POST /session` on port 4444. Each session controls one page. Navigate, find elements, read properties and CSS, inspect bounds or take a screenshot. |
 
-The servers listen only on `127.0.0.1` and do not use access tokens, so other programs on the same
-machine can reach them.
+MCP tabs in one session share cookies. Separate clients have separate sessions. Use `browser_storage_state`
+and `browser_set_storage_state` to transfer cookies and origin storage explicitly. Protect that JSON like
+a login credential. CDP cookies belong to a browser context.
 
 ### Run trusted scripts
 
@@ -139,7 +154,7 @@ make live
 This needs Homebrew's `node` on macOS (`brew install node`). The build script also accepts `libnode-dev` on
 Linux, but that is untested.
 
-On a Mac with Apple Silicon, you can link a pinned V8 into an optimized build instead:
+On Apple Silicon, use this command for an optimized build with a pinned copy of V8.
 
 ```sh
 make live LIVE_FLAGS="--release --static-v8"
@@ -160,96 +175,111 @@ result in `.tools/`.
 Without `--eval`, it prints the changed page. Only inline scripts run here, and nothing is loaded over the
 network. The heap limit is 512 MiB.
 
-#### Keep a page live over CDP
+#### Run a trusted local page
 
-Serve your page on `127.0.0.1`, then name that exact address:
+Use only an HTTP server you control. The live build requires both `--allow-private-network` and
+`--trusted-origin http://127.0.0.1:PORT`. The origin has no path or trailing slash. Ichor rejects
+`localhost`, HTTPS and wildcards. It checks the final URL after redirects. A page on another port
+can load as a static document, but it cannot run scripts or accept `evaluate`.
+
+For a local example, start a server in one terminal.
 
 ```sh
-python3 -m http.server 8000 --bind 127.0.0.1 --directory site
+site=$(mktemp -d)
+printf '%s\n' '<title>Before</title><p>Hello</p><script>document.title="After"</script>' > "$site/index.html"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$site"
 ```
+
+In another terminal, run these commands from the repository root. `fetch` prints `After`.
+The worker returns the changed title, then `Hello` and `bye` in separate JSON replies.
 
 ```sh
-# In another terminal
-.tools/ichor-live serve --port 9222 --allow-private-network --trusted-origin http://127.0.0.1:8000
+origin=http://127.0.0.1:8000
+.tools/ichor-live fetch --allow-private-network --trusted-origin "$origin" --eval document.title "$origin/"
+printf '%s\n' '{"cmd":"navigate","url":"http://127.0.0.1:8000/"}' \
+  '{"cmd":"evaluate","expression":"document.querySelector(\"p\").textContent"}' \
+  '{"cmd":"shutdown"}' | .tools/ichor-live worker --allow-private-network --trusted-origin "$origin"
 ```
 
-Connect a CDP client to port 9222 and open `http://127.0.0.1:8000/`. The page keeps its scripts, variables and
-DOM between commands until it navigates, reloads or closes. You can:
+On trusted HTML, `fetch --selector` waits for a match and warns if it times out. Set the limit with
+`--wait` in seconds. The default selector limit is five seconds. Without a selector, `--wait` lets
+timers run for the requested interval. `scrape --eval` records each result in its report.
+`--file`, `--dump original` and `--dump cookies` skip page scripts.
 
-- run code with `Runtime.evaluate`, and see its changes in later DOM reads and screenshots
-- wait for a promise by setting `awaitPromise` in `Runtime.evaluate`
-- send mouse moves, clicks and wheel events with `Input.dispatchMouseEvent`
-- send keys with `Input.dispatchKeyEvent`, or insert text into the focused field with `Input.insertText`
+#### Keep a page live over CDP, WebDriver or MCP
 
-Wheel events reach the page's listeners but do not scroll. Keys fire their events, and text, Enter, Tab,
-Backspace and Delete also act on the focused element. Arrow keys do not move the caret.
+With the same local server running, start one of these services. Point your client at the service
+port and navigate to `http://127.0.0.1:8000/`.
 
-**What is trusted.** `--trusted-origin` accepts only `http://127.0.0.1:PORT`, and it needs
-`--allow-private-network`. `localhost`, HTTPS and other addresses are rejected. Pages from any other origin,
-including one reached by a redirect, still load as static pages. While the server runs, any program on your
-machine can connect and run code in a trusted page.
+```sh
+.tools/ichor-live serve --port 9222 --allow-private-network --trusted-origin "$origin"
+.tools/ichor-live webdriver --port 4444 --allow-private-network --trusted-origin "$origin"
+.tools/ichor-live mcp --http --port 3000 --allow-private-network --trusted-origin "$origin"
+```
 
-**What a page can load.** Classic external scripts and `fetch()` use GET, on the page's own origin only.
-Redirects, other methods and cookies are not supported. Each file must be UTF-8 text of at most 8 MiB.
+The page keeps its variables and DOM between commands. Navigation, reload or closing the page ends
+that script session. Stop the services and the example HTTP server with Ctrl+C when you finish.
 
-**What does not work yet:**
+- **CDP** supports `Runtime.evaluate`, `awaitPromise`, `Runtime.callFunctionOn`, object handles and
+  property inspection on live pages. An awaited promise has a ten-second time limit. Use mouse and key events or `Input.insertText` for input.
+  Look up nodes again if a change invalidates their IDs. On trusted pages, interception, URL blocking, extra headers
+  and user-agent overrides also apply to script requests. Scripts stay on their original loopback origin.
+- **WebDriver** adds synchronous script execution, clicks, typing, clearing fields, implicit waits
+  and shadow-root queries on trusted pages.
+- **MCP** adds clicks, form filling, keys, scrolling, evaluation, waits for page changes and console
+  messages. Inspect requests with `browser_network_requests`. Omit `--http --port 3000` for stdio.
 
-- Module scripts, `XMLHttpRequest`, and form submission with POST
-- Scrolling, and editing `commands` such as `selectAll` in key events
-- Running functions with `Runtime.callFunctionOn`, and running scripts in isolated worlds
-- Objects and arrays from `Runtime.evaluate`, unless you set `returnByValue`
-- Timers between commands. Those that are due run with the next command, or while a promise is awaited.
+Classic external scripts and page `fetch()` calls use same-origin GET requests without cookies or
+redirects. Each response must be UTF-8 text within the page size limit. Timers advance when Ichor
+processes commands or waits for work. They do not run continuously in the background.
 
-Each command, including its downloads, has 10 seconds. An awaited promise that has not settled after
-10 seconds returns an error. Other clients can use the page while it waits. A page's heap limit is 128 MiB, and up to 64 pages can
-be open. When a script changes the page, DOM node IDs change, so look elements up again.
-
-Both modes turn off V8's TurboFan compiler so that time limits can stop endless loops. This can make long
-scripts slower.
+The V8 heap limit is 128 MiB per live page. Both script modes disable TurboFan so deadlines can
+interrupt loops. Neither mode isolates page code from the Ichor process. The
+[macOS process isolation experiment](experiments/isolation/README.md) runs separately.
 
 ## Limits
 
-Keep using Obscura when you need any of these:
-
-- JavaScript on public web pages, or waiting for content that a script adds.
-- Clicking, typing or submitting forms on any page other than a [trusted local one](#keep-a-page-live-over-cdp).
-- Screenshots that match a browser, or PDF.
-- Proxies, saved cookies or logged-in sessions.
-- Puppeteer, or Playwright beyond the basic navigation described above.
-
-Other limits:
-
-- Pages can be up to 8 MiB. Every mode except `original` and `cookies` also needs UTF-8, Windows-1252 or
-  Latin-1 text, and HTML nested no more than 128 levels deep.
-- Badly formed HTML can still come out differently from a browser's version, because the parser has not
-  been run against a full HTML5 test suite. Use `original` when you need the exact markup.
-- `fetch` and `scrape` report an HTTP error status, such as 404, as an error.
-- Private network addresses are blocked. Use `--allow-private-network` only for targets you
-  trust.
-- Blood is pre-alpha, so expect breaking changes. HTTPS uses AWS-LC through a Blood wrapper
-  that has not been audited separately.
+- Public pages remain static. Live pages lack module scripts, `XMLHttpRequest`, cross-origin
+  `fetch()`, POST form submission and full frame support.
+- CDP and WebDriver implement subsets. CDP lacks isolated script worlds and full event coverage.
+  Wheel events reach listeners without scrolling the viewport. Do not assume every Playwright or
+  Puppeteer call works because the client connects.
+- Screenshots and PDFs use Ichor's layout engine. Linked stylesheets, remote images and web fonts
+  do not contribute to the rendered page. Trusted MCP pages can request stylesheets and images
+  for the network log.
+- There is no proxy configuration or automatic persistent login profile. A single fetch keeps
+  cookies for its redirect chain and sends them back only to the exact host.
+- Pages can be up to 8 MiB. Parsed output requires UTF-8, Windows-1252 or Latin-1 text and HTML
+  nested no more than 128 levels deep. The [malformed HTML fixtures](tests/html_mismatches.py)
+  cover selected cases. Full HTML5 conformance remains unmeasured.
+- Private network addresses are blocked by default. Grant access only to trusted targets.
+  Blood is pre-alpha. HTTPS uses AWS-LC through a Blood wrapper that has not been audited separately.
 
 ## Develop
 
-| Command | What it does |
+| Command | What it checks |
 | --- | --- |
-| `make check` or `make lint` | Compiles, lints and runs every offline test. Both names run the same gate. Needs Node 22 or later. |
-| `make check-live` | Builds and tests the opt-in V8 version, including its native Blood tests and live pages over CDP. Needs `node`, even with `LIVE_FLAGS=--static-v8`. |
-| `make setup-oracle` | Downloads the pinned Obscura 0.3.0 binary, used only for comparison |
-| `make parity` | Compares output with Obscura |
-| `make bench` | Times static pages against Obscura |
+| `make check` or `make lint` | Default build, lint, Blood tests, loopback suites, malformed HTML fixtures, benchmark self-tests and the recorded static contract. Requires Node 22 or later. |
+| `make check-live` | Separate V8 build, native live tests, live integration suites and the trusted contract. Requires Node even with `LIVE_FLAGS=--static-v8`. |
+| `make setup-oracle` | Installs the pinned Obscura 0.3.0 binary for comparisons. |
+| `make parity` | Compares selected static CLI outputs directly with that binary. |
+| `make bench` | Times static pages against Obscura. |
 
-When a test fails, the gate adds it to [tests/regressions.json](tests/regressions.json). From then on it
-must exist and pass, and hosted CI rejects a change that removes it from the list.
+After `make build` and `make live`, inspect each build's coverage.
 
-**Test status:** commit `b3815a0` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on
-Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53046977801).
-That run came before live pages over CDP and the static V8 build, so it covers neither. The tests for live pages
-are in [tests/session.py](tests/session.py).
+```sh
+CLI_BIN=./ichor python3 tests/coverage.py --full
+CLI_BIN=.tools/ichor-live python3 tests/coverage.py --trusted-live --full
+```
 
-All 37 recorded outputs for badly formed HTML match Obscura 0.3.0. They are in
-[tests/html_mismatches.py](tests/html_mismatches.py) and cover chosen cases, not all of HTML5.
-`python3 tests/coverage.py` lists which Obscura features are still missing.
+The [recorded contract](tests/obscura.json) distinguishes commands and methods a build offers from
+cases that produce the expected result. Both builds must retain `verified` entries. The trusted run
+also requires `verified_live`. Check `missing`, `different` and `not_measured` even when the gate passes.
+
+The [test runner](scripts/gate.py) records failing tests in [tests/regressions.json](tests/regressions.json).
+Keep the entries with the fix. Required tests must exist and pass. See the [plan](PLAN.md#tests)
+for CI coverage and the [earlier hosted run](https://github.com/HumanaizeAI/Ichor/actions/runs/53046977801)
+for results before the live-page work.
 
 **Speed goal:** a median at least 100 times faster than Obscura 0.3.0 on every comparable workload, with
 results checked to be equivalent. Cold and warm times are reported separately, each with its p95.
@@ -267,6 +297,8 @@ node benchmarks/queries.cjs --runs 7 --records 6000 --json benchmarks/results/qu
 node benchmarks/queries.cjs --runs 7 --records 24000 --json benchmarks/results/queries-24000.json
 node benchmarks/report.cjs benchmarks/results/queries-{1000,6000,24000}.json > benchmarks/results/queries.html
 ```
+
+The [browser comparison](benchmarks/results/comparison.html) and [loss profiles](benchmarks/profiling.md) include cold framework pages, Playwright and separate phase timings.
 
 `make bench-browser` runs six suites: static CDP, live CDP, local JavaScript, HTTP, queries and load. The
 [browser chart](benchmarks/results/browser.html) shows the suites saved in its last run.

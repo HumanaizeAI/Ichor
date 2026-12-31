@@ -47,6 +47,8 @@ test "page resources need the private network flag and reach only their own orig
         assert resource_result(load_resource("http://127.0.0.1:9/", "/a", true)) == "error: connection failed"
         assert resource_result(load_resource("http://10.0.0.1/", "/a", true)) == "error: page resources need a trusted loopback HTTP origin"
         assert resource_result(load_resource("http://127.0.0.1:9/", "http://10.0.0.1/a", true)) == "error: cross-origin resource blocked"
+        assert resource_result(load_resource("http://127.0.0.1:9/", "http://10.0.0.1/a", true, "x", [("X-A", "1")])) == "error: cross-origin resource blocked"
+        assert resource_result(load_resource("http://127.0.0.1:9/", "/a", true, "x", [("Host", "b.test")])) == "error: this header cannot be set by the client"
         assert resource_result(load_resource("http://127.0.0.1:9/", "/a", false)).contains("private network blocked")
         assert fetch_error_of(fetch_url("http://127.0.0.1:9/a", false, "test", 1)) == .Some("private network blocked (use --allow-private-network for trusted targets)")
     }

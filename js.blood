@@ -17,6 +17,11 @@ pub fn live_step(_handle: u64, _source: str, _url: str, _command: str, _allow_pr
     .Err(LIVE_REFUSED.clone())
 }
 
+/// live_step with its own time limit.
+pub fn live_step_for(_handle: u64, _source: str, _url: str, _command: str, _allow_private: bool, _limit_ms: u64) -> Result<LiveUpdate, str> {
+    .Err(LIVE_REFUSED.clone())
+}
+
 /// Ends a page session. An unknown handle is ignored.
 pub fn live_close(_handle: u64) {}
 
@@ -25,5 +30,6 @@ test "the default build refuses page scripts" {
     assert run_live("", "", "1 + 1", 1000) is .Err(_)
     assert !live_available()
     assert live_step(0, "<p>x</p>", "http://127.0.0.1:1/", "{\"op\":\"open\"}", true) is .Err(_)
+    assert live_step_for(0, "<p>x</p>", "http://127.0.0.1:1/", "{\"op\":\"open\"}", true, 1000) is .Err(_)
     live_close(1)
 }

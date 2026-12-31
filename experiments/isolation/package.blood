@@ -1,0 +1,3 @@
+// Marks this folder as its own package so the default build ignores these files.
+// test.py compiles them with a scratch copy of the live build. Do not build here.
+Package { name: "ichor_isolation" }

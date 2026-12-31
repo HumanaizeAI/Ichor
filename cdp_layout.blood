@@ -1,0 +1,234 @@
+namespace ichor
+
+// What a page looks like to a CDP client: boxes, the accessibility tree and snapshots. Pages never scroll
+// here, so page and viewport coordinates are the same.
+
+/// A JSON number with at most two decimals.
+priv fn cdp_round(value: f64) -> str {
+    let cents = std.f64.floor(std.f64.abs(std.f64.clamp(value, -1.0e9, 1.0e9)) * 100.0 + 0.5).to_u64()
+    let rest = cents % 100
+    let part = if rest == 0 { "" } else if rest < 10 { ".0$rest" } else { ".$rest" }
+    "${if value < 0.0 && cents > 0 { "-" } else { "" }}${cents / 100}$part"
+}
+
+test "coordinates are plain JSON numbers" {
+    let values: Vec<f64> = [0.0, -0.001, 1.5, -2.074, 3.0, 1.05]
+    assert values.map(|v| cdp_round(v)) == ["0", "0", "1.50", "-2.07", "3", "1.05"]
+}
+
+priv fn cdp_quad(x0: f64, y0: f64, x1: f64, y1: f64) -> str {
+    let (left, top, right, bottom) = (cdp_round(x0), cdp_round(y0), cdp_round(x1), cdp_round(y1))
+    "[$left,$top,$right,$top,$right,$bottom,$left,$bottom]"
+}
+
+/// The box of one element, or `.None` when the page does not show it.
+priv fn cdp_box(boxes: Vec<LayoutBox>, id: u64) -> Option<LayoutBox> {
+    let .Some(i) = boxes.find_index(|b| b.node == id) else { return .None }
+    .Some(boxes[i])
+}
+
+/// Answers the box commands for one element.
+priv fn cdp_geometry(doc: BrowserDoc, id: u64, method: str, width: u64, height: u64) -> Result<str, str> {
+    let boxes = layout_boxes(doc.html, width, height)?
+    let found = cdp_box(boxes, id)
+    match method {
+        // Input and quads use page coordinates, so every element with a box is already in reach.
+        "DOM.scrollIntoViewIfNeeded" => if found is .Some(_) { .Ok("{}") } else { .Err("Node does not have a layout object") },
+        "DOM.getContentQuads" => {
+            let .Some(b) = found else { return .Err("Could not compute content quads.") }
+            .Ok("{\"quads\":[${cdp_quad(b.x, b.y, b.x + b.width, b.y + b.height)}]}")
+        },
+        _ => {
+            let .Some(b) = found else { return .Err("Could not compute box model.") }
+            let laid = match page_layout(doc.html, width, height) { .Ok(done) => done.l, .Err(reason) => return .Err(reason.clone()) }
+            if laid.styles.len() != doc.tree.nodes().len() { return .Err("Could not compute box model.") }
+            let s: view Style = laid.styles[id]
+            // Percentages refer to the width around the element.
+            let up = laid.d.parent[id]
+            let around = if cdp_box(boxes, up) is .Some(outer) && up != id { std.f64.max(outer.width - laid.styles[up].edges_x(outer.width), 0.0) } else { width.to_f64() }
+            let (x0, y0, x1, y1) = (b.x, b.y, b.x + b.width, b.y + b.height)
+            let (px0, py0, px1, py1) = (x0 + s.border[3], y0 + s.border[0], x1 - s.border[1], y1 - s.border[2])
+            let content = cdp_quad(px0 + s.pad(3, around), py0 + s.pad(0, around), px1 - s.pad(1, around), py1 - s.pad(2, around))
+            let margin = cdp_quad(x0 - s.margin[3].of(around), y0 - s.margin[0].of(around), x1 + s.margin[1].of(around), y1 + s.margin[2].of(around))
+            let size = "\"width\":${std.f64.floor(b.width + 0.5).to_u64()},\"height\":${std.f64.floor(b.height + 0.5).to_u64()}"
+            .Ok("{\"model\":{\"content\":$content,\"padding\":${cdp_quad(px0, py0, px1, py1)},\"border\":${cdp_quad(x0, y0, x1, y1)},\"margin\":$margin,$size}}")
+        },
+    }
+}
+
+/// The topmost element at a point. Later elements lie above earlier ones, and children above their parent.
+priv fn cdp_node_at(doc: BrowserDoc, tab: str, x: f64, y: f64, width: u64, height: u64) -> Result<str, str> {
+    if !(x >= 0.0 && y >= 0.0 && x < width.to_f64() && y < height.to_f64()) { return .Err("No node found at given location") }
+    let boxes = layout_boxes(doc.html, width, height)?
+    let inside: Vec<bool> = Vec.filled(doc.tree.nodes().len(), false)
+    for b in boxes { if b.node < inside.len() && x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height { inside[b.node] = true } }
+    let found = doc.tree.find_first(0, "html") ?? 0
+    doc.tree.walk(0) { id => if inside[id] { found = id } }
+    .Ok("{\"backendNodeId\":${doc.base + found},\"nodeId\":${doc.base + found},\"frameId\":\"$tab\"}")
+}
+
+/// The size of the viewport and of everything on the page.
+priv fn cdp_extent(doc: BrowserDoc, width: u64, height: u64) -> Result<str, str> {
+    let (right, bottom) = (width.to_f64(), height.to_f64())
+    for b in layout_boxes(doc.html, width, height)? {
+        right = std.f64.max(right, b.x + b.width)
+        bottom = std.f64.max(bottom, b.y + b.height)
+    }
+    let layout = "{\"pageX\":0,\"pageY\":0,\"clientWidth\":$width,\"clientHeight\":$height}"
+    let visual = "{\"offsetX\":0,\"offsetY\":0,\"pageX\":0,\"pageY\":0,\"clientWidth\":$width,\"clientHeight\":$height,\"scale\":1,\"zoom\":1}"
+    let content = "{\"x\":0,\"y\":0,\"width\":${std.f64.ceil(right).to_u64()},\"height\":${std.f64.ceil(bottom).to_u64()}}"
+    .Ok("{\"layoutViewport\":$layout,\"visualViewport\":$visual,\"contentSize\":$content,\"cssLayoutViewport\":$layout,\"cssVisualViewport\":$visual,\"cssContentSize\":$content}")
+}
+
+priv fn cdp_markdown(doc: BrowserDoc) -> Result<str, str> {
+    let text = render(doc.html, doc.url, "markdown") catch { e => return .Err("HTML parse failed: $e") }
+    .Ok(text)
+}
+
+/// The role that assistive technology hears for an element.
+priv fn cdp_role(tree: html.Tree, id: u64) -> str {
+    let explicit = std.text.ascii_lower_str(mcp_attr(tree, id, "role").trim())
+    if !explicit.is_empty() { return if explicit == "img" { "image" } else if explicit == "presentation" { "none" } else { explicit } }
+    match tree.nodes()[id].tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading", "p" => "paragraph", "ul" | "ol" | "menu" => "list", "li" => "listitem",
+        "table" => "table", "thead" | "tbody" | "tfoot" => "rowgroup", "tr" => "row", "td" => "cell", "th" => "columnheader", "caption" => "caption",
+        "img" => "image", "nav" => "navigation", "main" => "main", "article" => "article", "aside" => "complementary",
+        "header" => "banner", "footer" => "contentinfo", "form" => "form", "section" => "region",
+        "hr" => "separator", "label" => "LabelText", "b" | "strong" => "strong", "i" | "em" => "emphasis", "code" => "code", "blockquote" => "blockquote",
+        "figure" => "figure", "figcaption" => "Figcaption", "fieldset" => "group", "legend" => "Legend", "dialog" => "dialog", "option" => "option",
+        "progress" => "progressbar", "meter" => "meter", "time" => "time", "details" => "Details", "br" => "LineBreak", "iframe" => "Iframe",
+        "pre" => "generic",
+        _ => mcp_role(tree, id),
+    }
+}
+
+priv fn cdp_fact(key: str, value: str) -> str { "{\"name\":\"$key\",\"value\":$value}" }
+
+priv fn cdp_ax_value(kind: str, value: str) -> str { "{\"type\":\"$kind\",\"value\":$value}" }
+
+/// Adds `id` and what is below it. Hidden content is left out, as assistive technology skips it.
+priv fn cdp_ax_visit(mut rows: Vec<str>, doc: BrowserDoc, outline: McpOutline, id: u64, up: Option<u64>, around: McpSight, depth: u64) -> bool {
+    let tree: view html.Tree = doc.tree
+    let count = tree.nodes().len()
+    let node: view html.Node = tree.nodes()[if id < count { id } else { id - count }]
+    let parent = if up is .Some(p) { ",\"parentId\":\"${doc.base + p}\"" } else { "" }
+    let ids = "\"nodeId\":\"${doc.base + id}\",\"ignored\":false,\"backendDOMNodeId\":${doc.base + id}$parent"
+    if id >= count || node.kind is .Text {
+        let text = std.text.join(std.text.split_whitespace(node.text), " ")
+        if node.text.is_empty() || around.unseen { return false }
+        // White space between elements is kept, without a name.
+        let name = if text.is_empty() { "" } else { ",\"name\":${cdp_ax_value("computedString", cdp_json(text))}" }
+        rows.push("{$ids,\"role\":${cdp_ax_value("internalRole", "\"StaticText\"")}$name,\"properties\":[],\"childIds\":[]}")
+        return true
+    }
+    // The value of a list box says what is chosen.
+    if node.tag is "option" | "optgroup" | "head" | "script" | "style" | "noscript" | "template" { return false }
+    let sight = if id == 0 { around } else { mcp_sight(tree, id, around) }
+    if sight.gone || (node.tag == "input" && mcp_kind(tree, id) == "hidden") { return false }
+    let name = if id == 0 { doc.title.clone() } else { mcp_short(mcp_attr(tree, id, "aria-label"), 1024) }
+    let control = outline.controls.find_index(|x| x.id == id)
+    if name.is_empty() && control is .Some(i) { name = mcp_name(tree, outline, outline.controls[i]) }
+    if name.is_empty() && node.tag == "img" { name = mcp_attr(tree, id, "alt") }
+    if name.is_empty() && node.tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "option" { name = mcp_text_of(tree, id) }
+    let role = if id == 0 { "RootWebArea" } else { cdp_role(tree, id) }
+    let facts: Vec<str> = []
+    if id != 0 && cdp_focusable(tree, id) { facts.push(cdp_fact("focusable", cdp_ax_value("booleanOrUndefined", "true"))) }
+    if doc.focus == .Some(id) { facts.push(cdp_fact("focused", cdp_ax_value("booleanOrUndefined", "true"))) }
+    if role == "heading" {
+        let level = if node.tag.len() == 2 && node.tag.starts_with("h") { node.tag[1..2].clone() } else { mcp_attr(tree, id, "aria-level") }
+        if level is "1" | "2" | "3" | "4" | "5" | "6" { facts.push(cdp_fact("level", cdp_ax_value("integer", level))) }
+    }
+    if control is .Some(_) {
+        for flag in ["disabled", "required", "readonly"] { if tree.has_attr(id, flag) { facts.push(cdp_fact(flag, cdp_ax_value("boolean", "true"))) } }
+        if node.tag == "input" && mcp_kind(tree, id) is "checkbox" | "radio" { facts.push(cdp_fact("checked", cdp_ax_value("tristate", "\"${tree.has_attr(id, "checked")}\""))) }
+    }
+    let value = ""
+    if node.tag is "input" | "textarea" | "select" && !(mcp_kind(tree, id) is "password" | "checkbox" | "radio" | "submit" | "button" | "reset") {
+        value = ",\"value\":${cdp_ax_value("string", cdp_json(mcp_value(tree, id)))}"
+    }
+    let at = rows.len()
+    rows.push("")
+    let below: Vec<str> = []
+    if depth > 0 {
+        for child in cdp_children(tree, id) {
+            if cdp_ax_visit(mut rows, doc, outline, child, .Some(id), sight, depth - 1) { below.push("\"${doc.base + child}\"") }
+        }
+    }
+    rows[at] = "{$ids,\"role\":${cdp_ax_value(if id == 0 { "internalRole" } else { "role" }, cdp_json(role))},\"name\":${cdp_ax_value("computedString", cdp_json(name))}$value,\"properties\":[${std.text.join(facts, ",")}],\"childIds\":[${std.text.join(below, ",")}]}"
+    true
+}
+
+priv fn cdp_accessible(doc: BrowserDoc, depth: u64) -> str {
+    let rows: Vec<str> = []
+    let _ = cdp_ax_visit(mut rows, doc, mcp_outline(doc.tree), 0, .None, McpSight {}, depth)
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// The string table that a snapshot's numbers point into.
+priv struct CdpStrings {
+    list: Vec<str> = []
+    places: Map<str, u64>
+}
+
+fn CdpStrings.at(mut s: CdpStrings, text: str) -> u64 {
+    if s.places.lookup(text) is .Some(i) { return i }
+    let i = s.list.len()
+    let _ = s.places.insert(text.clone(), i)
+    s.list.push(text.clone())
+    i
+}
+
+priv fn cdp_row(list: Vec<str>) -> str { "[${std.text.join(list, ",")}]" }
+
+/// The whole document in the column layout of DOMSnapshot.captureSnapshot.
+priv fn cdp_snapshot(doc: BrowserDoc, tab: str, width: u64, height: u64) -> Result<str, str> {
+    let boxes = layout_boxes(doc.html, width, height)?
+    let count = doc.tree.nodes().len()
+    let strings = CdpStrings { places: Map.new<str, u64>() }
+    let parents: Vec<str> = []
+    let kinds: Vec<str> = []
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let ids: Vec<str> = []
+    let attributes: Vec<str> = []
+    let place: Vec<Option<u64>> = Vec.filled(count, .None)
+    let stack: Vec<(u64, i64)> = [(0, -1)]
+    while !stack.is_empty() {
+        let (id, up) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let row = parents.len()
+        let node: view html.Node = doc.tree.nodes()[if id < count { id } else { id - count }]
+        let text = id >= count || node.kind is .Text
+        parents.push("$up")
+        kinds.push(if text { "3" } else if id == 0 { "9" } else { "1" })
+        names.push("${strings.at(if text { "#text" } else if id == 0 { "#document" } else { std.text.ascii_upper_str(node.tag) })}")
+        values.push(if text { "${strings.at(node.text)}" } else { "-1" })
+        ids.push("${doc.base + id}")
+        let pairs: Vec<str> = []
+        if !text { for attr in node.attrs { pairs.push("${strings.at(attr.name)},${strings.at(attr.value)}") } }
+        attributes.push(cdp_row(pairs))
+        if text { continue }
+        place[id] = .Some(row)
+        let below = cdp_children(doc.tree, id)
+        for i in 0..below.len() { stack.push((below[below.len() - 1 - i], row.to_i64())) }
+    }
+    let shown: Vec<str> = []
+    let bounds: Vec<str> = []
+    let blank: Vec<str> = []
+    let none: Vec<str> = []
+    for b in boxes {
+        if b.node >= count { continue }
+        let .Some(row) = place[b.node] else { continue }
+        shown.push("$row")
+        bounds.push("[${cdp_round(b.x)},${cdp_round(b.y)},${cdp_round(b.width)},${cdp_round(b.height)}]")
+        blank.push("[]")
+        none.push("-1")
+    }
+    let empty = strings.at("")
+    let head = "\"documentURL\":${strings.at(doc.url)},\"title\":${strings.at(doc.title)},\"baseURL\":${strings.at(document_base(doc.tree, doc.url))},\"contentLanguage\":$empty,\"encodingName\":${strings.at("UTF-8")},\"publicId\":$empty,\"systemId\":$empty,\"frameId\":${strings.at(tab)}"
+    let nodes = "\"nodes\":{\"parentIndex\":${cdp_row(parents)},\"nodeType\":${cdp_row(kinds)},\"nodeName\":${cdp_row(names)},\"nodeValue\":${cdp_row(values)},\"backendNodeId\":${cdp_row(ids)},\"attributes\":${cdp_row(attributes)}}"
+    let layout = "\"layout\":{\"nodeIndex\":${cdp_row(shown)},\"styles\":${cdp_row(blank)},\"bounds\":${cdp_row(bounds)},\"text\":${cdp_row(none)},\"stackingContexts\":{\"index\":[]}}"
+    let extra = "\"textBoxes\":{\"layoutIndex\":[],\"bounds\":[],\"start\":[],\"length\":[]},\"scrollOffsetX\":0,\"scrollOffsetY\":0"
+    let table = strings.list.map(|text| cdp_json(text))
+    .Ok("{\"documents\":[{$head,$nodes,$layout,$extra}],\"strings\":${cdp_row(table)}}")
+}

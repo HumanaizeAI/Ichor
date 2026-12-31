@@ -4,9 +4,9 @@ import io
 import json
 import os
 import pathlib
-import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -113,9 +113,14 @@ class Off(Case):
 
     def test_every_required_suite_is_run(self):
         makefile = (gate.ROOT / "Makefile").read_text(encoding="utf-8")
-        run = {kind: re.search(rf"^{kind} := (.*)$", makefile, re.M)[1].split() for kind in ("SUITES", "LIVE_SUITES")}
-        self.assertEqual((*run["SUITES"], *run["LIVE_SUITES"]), gate.SUITES)
-        self.assertEqual(run["LIVE_SUITES"], ["live", "platform", "session"])
+        offline, live = makefile.split("\ncheck-live:")
+        for recipe, flag in ((offline, ""), (live, " --live")):
+            for command in ("run", "parity"):  # Without names, run covers every suite of its build.
+                self.assertRegex(recipe, rf"(?m)scripts/gate\.py {command}{flag}$")
+        both = {"cli", "mcp", "server", "features", "worker", "identity", "mcp_live", "webdriver", "storage"}
+        self.assertLessEqual(both, set(gate.SUITES))
+        # features takes other paths when it finds V8, so the default build alone would prove nothing about those.
+        self.assertLessEqual({"live", "platform", "session"} | both, set(gate.LIVE_SUITES))
 
     def test_suites(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -124,29 +129,92 @@ class Off(Case):
             def write(suite, case, body="self.ok()"):
                 (folder / f"{suite}.py").write_text(f"class {case}(Case):\n    def test_a(self): {body}\n")
 
-            for suite in gate.SUITES:
+            for suite in {*gate.SUITES, *gate.LIVE_SUITES}:
                 write(suite, suite.title())
             self.assertEqual(gate.check_suites(folder, {"Mcp.test_a", "Live.test_a"}), [])
             self.assertEqual(gate.check_suites(folder, {"Mcp.test_gone"}),
                              ["required Python test missing or able to skip: Mcp.test_gone"])
             write("server", "Mcp")
             self.assertIn("in both", gate.check_suites(folder, set())[0])
+            (folder / "server.py").write_text("class Mcp(Case):\n    def test_other(self): self.ok()\n")
+            self.assertIn("class Mcp is in both", gate.check_suites(folder, set())[0])  # Even with no method in common.
             write("server", "Server", 'self.skipTest("x")')
             self.assertEqual(gate.check_suites(folder, {"Server.test_a"}),
                              ["no unskipped test in tests/server.py",
                               "required Python test missing or able to skip: Server.test_a"])
-            (folder / "server.py").unlink()
-            self.assertEqual(gate.check_suites(folder, set()), ["required suite missing: tests/server.py"])
+            write("server", "Server")
+            for suite in {*gate.SUITES, *gate.LIVE_SUITES}:
+                (folder / f"{suite}.py").rename(folder / "away")
+                self.assertEqual(gate.check_suites(folder, set()), [f"required suite missing: tests/{suite}.py"])
+                (folder / "away").rename(folder / f"{suite}.py")
+            write("stray", "Stray")  # Every file with tests must be listed.
+            self.assertIn("no gate runs tests/stray.py", gate.check_suites(folder, set())[0])
 
-    def run_suite(self, body, head=""):
+    def run_suite(self, body, head="", **options):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "sample.py"
             path.write_text(f"import unittest\n{head}\nclass T(unittest.TestCase):\n{body}\n"
                             "class Parity(unittest.TestCase):\n    def test_p(self): self.fail()\n")
-            return gate.run_suite(path, io.StringIO())
+            return gate.run_suite(path, io.StringIO(), **options)
 
     def test_run_passes(self):
         self.assertEqual(self.run_suite("    def test_a(self): pass"), (1, set(), []))
+
+    def test_suites_import_their_neighbours(self):
+        """A package installed as mcp must not replace tests/mcp.py, nor tests/platform.py the standard module."""
+        with tempfile.TemporaryDirectory() as folder:
+            tests, installed = pathlib.Path(folder, "tests"), pathlib.Path(folder, "installed")
+            tests.mkdir()
+            installed.mkdir()
+            (installed / "mcp.py").write_text("WHERE = 'installed'\n")
+            for name in ("mcp", "platform"):
+                (tests / f"{name}.py").write_text("WHERE = 'tests'\n")
+            (tests / "sample.py").write_text(
+                "import mcp, platform, unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                "        self.assertEqual(mcp.WHERE, 'tests')\n        self.assertTrue(platform.system())\n")
+            code = "import gate, pathlib, sys; passed = gate.run_suite(pathlib.Path(sys.argv[1])); sys.exit(passed != (1, set(), []))"
+            # A new process, because this one may have imported either module already.
+            run = subprocess.run([sys.executable, "-c", code, tests / "sample.py"], cwd=gate.ROOT / "scripts",
+                                 env={**os.environ, "PYTHONPATH": str(installed)}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_classes_run_on_the_build_they_need(self):
+        head = ("class Base(unittest.TestCase): live = True\n"
+                "class V8(Base):\n    def test_v8(self): pass\n"
+                "class Plain(unittest.TestCase):\n    live = False\n    def test_plain(self): self.fail()")
+        body = "    def test_a(self): pass"
+        self.assertEqual(self.run_suite(body, head, live=True, elsewhere=["sample"]), (2, set(), []))
+        self.assertEqual(self.run_suite(body, head, live=False, elsewhere=["sample"]),
+                         (1, {"Plain.test_plain"}, ["failed: Plain.test_plain"]))
+        # A helper called live is not a marker, and a suite must run something on every build that lists it.
+        self.assertEqual(self.run_suite(body + "\n    def live(self): pass", live=False, elsewhere=["sample"]), (1, set(), []))
+        self.assertEqual(self.run_suite("    live = True\n" + body, live=False, elsewhere=["sample"]),
+                         (0, set(), ["no test in sample.py for this build"]))
+        passed, failed, problems = self.run_suite(body, head, live=True)  # Nothing runs Plain then.
+        self.assertEqual((passed, failed, len(problems)), (2, set(), 1))
+        self.assertIn("no gate runs Plain", problems[0])
+
+    def test_live_is_implied_only_by_suites_that_need_it(self):
+        def build(*args):
+            """The build that `gate.py run` picks, or its refusal."""
+            seen = []
+            with mock.patch.object(gate, "run_suite", lambda path, live, elsewhere: seen.append(live) or (1, set(), [])), \
+                    mock.patch.object(gate.sys, "argv", ["gate.py", "run", *args]), \
+                    mock.patch.dict(gate.os.environ, CLI_BIN="/bin/sh"), \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                try:
+                    gate.main()
+                except SystemExit as error:
+                    return str(error)
+            return set(seen)
+
+        for args, live in (("live platform session", True), ("session", True), ("--live live storage", True), ("--live storage", True),
+                           ("--live", True), ("storage", False), ("cli mcp", False), ("--live mcp features", True), ("mcp", False), ("", False)):
+            with self.subTest(args):
+                self.assertEqual(build(*args.split()), {live})
+        for args in ("live storage", "live cli", "live mcp", "--live nonsense", "nonsense"):
+            with self.subTest(args):
+                self.assertIn("not a suite for the", build(*args.split()))
 
     def test_run_records_failures(self):
         for body in ("    def test_a(self): self.fail()",
@@ -203,6 +271,29 @@ class Off(Case):
                               "dropped from tests/obscura.json since HEAD: cmd:fetch"])
             self.assertEqual(gate.dropped(folder, "no-such-ref"), None)
 
+            # The contract is permanent too.
+            full = {"verified": [], "verified_live": ["case:x"], "cases": {"x": {}}, "source": {"cdp": ["Page.enable"], "commit": "c"},
+                    "surface": {"flags": {"fetch": ["--dump"]}, "dump": ["html"], "slim": ["t"], "mcp": {"t": {"args": ["a"]}}}}
+            (folder / "tests/obscura.json").write_text(json.dumps(full))
+            git("add", ".")
+            git("commit", "-qm", "y")
+            self.assertEqual(gate.dropped(folder, "HEAD"), [])
+            # Each verified list keeps its own entries. One proven only on V8 may move up to every build, but not down.
+            for before, after, lost in ((("a", ""), ("", "a"), ["a"]), (("", "a"), ("a", ""), []), (("a", "a"), ("", "a"), ["a"]),
+                                        (("", "a"), ("", ""), ["a"])):
+                with self.subTest(before=before, after=after):
+                    lists = [json.dumps({"verified": list(v), "verified_live": list(live)}) for v, live in (before, after)]
+                    (folder / "tests/obscura.json").write_text(lists[0])
+                    git("commit", "-qam", "z", "--allow-empty")
+                    (folder / "tests/obscura.json").write_text(lists[1])
+                    self.assertEqual([line.partition("since HEAD: ")[2] for line in gate.dropped(folder, "HEAD")], lost)
+            (folder / "tests/obscura.json").write_text(json.dumps(full))
+            git("commit", "-qam", "full")
+            (folder / "tests/obscura.json").write_text("{}")
+            lost = [line.partition("since HEAD: ")[2] for line in gate.dropped(folder, "HEAD")]
+            self.assertEqual(lost, ["case:x", "case: x", "cdp: Page.enable", "dump: html", "flag: fetch --dump",
+                                    "mcp: t", "mcp: t a", "slim: t"])
+
     def test_record_round_trips(self):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "r.json"
@@ -221,6 +312,50 @@ class Off(Case):
         for text in ("", "{}", "[1]", '[""]', "null"):
             with self.subTest(text), self.assertRaises(ValueError):
                 gate.load_required(text)
+
+
+class ParityReport(unittest.TestCase):
+    REPORT = {"ok": True, "regressions": [], "advertised": {"cdp": "3/5"}, "behavioral": "1/2",
+              "promotable": ["case:y"], "not_measured": ["webgl"]}
+    CONTRACT = {"verified": ["cdp:A", "case:x"], "verified_live": ["cdp:B"]}
+
+    def parity(self, live, report=REPORT, contract=CONTRACT, code=0, option="--trusted-live"):
+        """Return (exit message or None, output), with a stand-in for tests/coverage.py that prints its arguments."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "tests").mkdir()
+            (root / "tests/obscura.json").write_text(json.dumps(contract))
+            (root / "tests/coverage.py").write_text(f"# {option}\nimport sys\nprint(sys.argv[1:], file=sys.stderr)\n"
+                                                    f"print({json.dumps(report)!r})\nsys.exit({code})\n")
+            stop, real = None, subprocess.run
+            with mock.patch.object(gate, "ROOT", root), mock.patch("sys.stdout", io.StringIO()) as out, \
+                    mock.patch.object(gate.subprocess, "run", lambda *a, **k: real(*a, **k, stderr=subprocess.DEVNULL)):
+                try:
+                    gate.parity(live)
+                except SystemExit as error:
+                    stop = str(error)
+            return stop, out.getvalue()
+
+    def test_counts_without_claiming_parity(self):
+        for live, pinned in ((False, "1"), (True, "2")):
+            stop, out = self.parity(live)
+            self.assertIsNone(stop)
+            self.assertRegex(out, rf"(?m)^cdp +3/5 +{pinned}$")
+            self.assertIn("Not a claim of parity: 3 of 7 entries are absent or differ, and 1 areas are not measured", out)
+        complete = {**self.REPORT, "advertised": {"cdp": "5/5"}, "behavioral": "2/2"}
+        self.assertIn("Not a claim of parity", self.parity(False, complete)[1])
+
+    def test_a_loss_or_a_broken_report_fails(self):
+        self.assertIn("lost: cdp:A", self.parity(False, {**self.REPORT, "ok": False, "regressions": ["cdp:A"]}, code=1)[0])
+        for report, code in ((self.REPORT, 2), ({**self.REPORT, "ok": False}, 0), ([], 0), ({"ok": True}, 0)):
+            with self.subTest(report=report, code=code):
+                self.assertTrue(self.parity(True, report, code=code)[0])
+
+    def test_the_live_option_is_needed_once_something_relies_on_it(self):
+        stop, out = self.parity(True, contract={"verified": []}, option="")
+        self.assertIsNone(stop)
+        self.assertIn("NOT CHECKED", out)
+        self.assertNotIn("NOT CHECKED", self.parity(True, option="")[1])
 
 
 class LiveBlood(unittest.TestCase):
@@ -288,13 +423,17 @@ class LiveBlood(unittest.TestCase):
 class Benchmarks(unittest.TestCase):
     """The Makefile's own rules, with stand-ins for the compiler, node and every script."""
 
-    def make(self, *args):
+    def make(self, *args, without=None):
         with tempfile.TemporaryDirectory() as folder:
             folder = pathlib.Path(folder)
             shutil.copy(gate.ROOT / "Makefile", folder)
             (folder / "benchmarks/results").mkdir(parents=True)
-            for name in ("browser", "runtime", "http", "queries", "load", "report"):
+            (folder / "benchmarks/losses.py").touch()
+            for name in ("browser", "runtime", "http", "queries", "load", "report", "playwright", "obstacle",
+                         "profile-cold", "profile-dom", "profile-frameworks", "profile-runtime"):
                 (folder / f"benchmarks/{name}.cjs").touch()
+            if without:
+                (folder / without).unlink()
             # Logs its name and arguments, and saves to the path after --json as a benchmark does.
             stub = ('#!/bin/sh\necho "${0##*/} $*" >> "$LOG"\n'
                     'while [ $# -gt 1 ]; do [ "$1" = --json ] && echo x > "$2"; shift; done\nexit 0\n')
@@ -322,7 +461,19 @@ class Benchmarks(unittest.TestCase):
                 self.assertEqual(log[2:-1], runs)
                 self.assertTrue(log[-1].startswith("node benchmarks/report.cjs "), log[-1])
 
+    def test_every_self_test_runs(self):
+        ran = [line for line in self.make("bench-self-test") if "--self-test" in line]
+        self.assertIn("python3 benchmarks/losses.py --self-test", ran)
+        ran.remove("python3 benchmarks/losses.py --self-test")
+        self.assertEqual(sorted(ran), [f"node benchmarks/{name}.cjs --self-test" for name in
+                                       ("browser", "http", "load", "obstacle", "playwright", "profile-cold", "profile-dom",
+                                        "profile-frameworks", "profile-runtime", "queries", "report", "runtime")])
+        for name in ("obstacle", "playwright", "queries"):
+            with self.subTest(missing=name), self.assertRaises(subprocess.CalledProcessError):
+                self.make("bench-self-test", without=f"benchmarks/{name}.cjs")
+
     def test_live_targets_forward_flags(self):
+        self.assertEqual(self.make("lint-live"), self.make("check-live"))
         for target in ("live", "check-live"):
             with self.subTest(target):
                 self.assertEqual(self.make(target)[0].strip(), "build-live")

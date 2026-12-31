@@ -329,7 +329,8 @@ async function main() {
   return report.rows.some(r => r.passed !== r.attempts) ? 1 : 0;
 }
 
-main().then(code => { process.exitCode = code; }, error => {
+module.exports = {TASKS, ENGINES, sample, median, summarize, measure, versions, ROWS};
+if (require.main === module) main().then(code => { process.exitCode = code; }, error => {
   console.error(error);
   process.exitCode = 1;
 });
