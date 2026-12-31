@@ -68,6 +68,9 @@ class McpHandler(cli.Handler):
         kind, body = "text/html; charset=utf-8", PAGES.get(self.path)
         if self.path == "/plain":
             kind, body = "text/plain", "1 <b> 2"
+        elif self.path == "/changing":
+            number = self.server.paths.count(self.path)
+            body = f"<title>N{number}</title>" + f"<p id='n{number}' class='x' data-n='{number}'>{number}</p>" * number
         elif self.path == "/image":
             kind, body = "image/png", "png"
         if body is None:
@@ -481,6 +484,50 @@ div "odd" role=generic""".splitlines()
         self.ok("close")
         self.ok("navigate", url=self.base + "/form")
         self.fails("unknown ref 'e2-1'", "get_attribute", ref="e2-1", attribute="href")
+
+    def assert_page(self, number, client=None):
+        """Every selector tool sees version `number` of /changing and nothing of an earlier one."""
+        old = number - 1
+        for selector, want in ((".x", number), ("p", number), (f"#n{number}", number), (f"#n{old}", 0), ("[data-n]", number),
+                               (f"[data-n='{number}']", number), (f"[data-n='{old}']", 0), ("html > body > p, body > p, p", number)):
+            self.assertEqual(self.call("count", client=client, selector=selector), (False, str(want)), selector)
+        self.assertEqual(self.call("get_attribute", client=client, selector="p.x", attribute="data-n"), (False, str(number)))
+        self.assertTrue(self.call("get_attribute", client=client, selector=f"#n{old}", attribute="id")[0])
+        got = self.call("extract", client=client, schema={"all[]": ".x", "id": "[data-n]@id", "old": f"#n{old}", "title": "title"})[1]
+        self.assertEqual(json.loads(got), {"all": [str(number)] * number, "id": f"n{number}", "old": None, "title": f"N{number}"})
+
+    def test_selectors_follow_page_changes(self):
+        self.server.paths.clear()
+        page = self.base + "/changing"
+        self.ok("navigate", url=page)
+        self.assert_page(1)
+        self.ok("reload")
+        self.assert_page(2)
+        self.ok("navigate", url=page)
+        self.assert_page(3)
+        self.fails("HTTP status 404", "navigate", url=self.base + "/missing")
+        self.assert_page(3)
+        self.ok("back")
+        self.assert_page(4)
+        self.ok("forward")
+        self.assert_page(5)
+        self.ok("navigate", url=self.base + "/form")
+        self.assertEqual(self.ok("count", selector=".x"), "0")
+        self.ok("close")
+        self.fails("no page is open", "count", selector=".x")
+
+    def test_http_clients_do_not_share_parsed_pages(self):
+        self.server.paths.clear()
+        server = self.serve("--allow-private-network")
+        clients = [HttpClient(server) for _ in range(3)]
+        for client in clients:
+            self.assertFalse(self.call("navigate", client=client, url=self.base + "/changing")[0])
+        for _ in range(2):
+            for number, client in enumerate(clients, 1):
+                self.assert_page(number, client)
+        self.call("close", client=clients[0])
+        self.assertTrue(self.call("count", client=clients[0], selector=".x")[0])
+        self.assert_page(3, clients[2])
 
     def test_detect_forms(self):
         self.ok("navigate", url=self.base + "/form")

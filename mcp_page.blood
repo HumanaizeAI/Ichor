@@ -37,6 +37,7 @@ priv fn mcp_attr(tree: html.Tree, id: u64, name: str) -> str {
 /// Reads HTML and ARIA attributes and the inline style. Stylesheets are not applied.
 priv fn mcp_sight(tree: html.Tree, id: u64, around: McpSight) -> McpSight {
     let here = around
+    if tree.nodes()[id].attrs.is_empty() && tree.nodes()[id].tag != "dialog" { return here }
     let closed = tree.nodes()[id].tag == "dialog" && !tree.has_attr(id, "open")
     if closed || tree.has_attr(id, "hidden") || std.text.eq_ignore_ascii_case(mcp_attr(tree, id, "aria-hidden"), "true") {
         here.gone = true
@@ -324,8 +325,12 @@ priv fn mcp_ref(refs: McpRefs, id: u64) -> str {
 }
 
 priv fn mcp_deref(refs: McpRefs, text: str) -> Result<u64, str> {
-    for i in 0..refs.nodes.len() {
-        if text == "e${refs.listing}-${refs.nodes[i].0}" { return .Ok(refs.nodes[i].1) }
+    let prefix = "e${refs.listing}-"
+    if text.starts_with(prefix) {
+        let number = std.num.parse_u64(text[prefix.len()..].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        // Numbers rise, and only the exact spelling that was listed counts.
+        let at = std.slice.binary_search_by(refs.nodes[..]) { (entry: (u64, u64)) -> Ordering => entry.0.cmp(number) } catch { NotFound => refs.nodes.len() }
+        if at < refs.nodes.len() && text == "$prefix$number" { return .Ok(refs.nodes[at].1) }
     }
     .Err("unknown ref '${mcp_cut(text, 80)}'; call browser_snapshot first to refresh the ref table")
 }
@@ -404,15 +409,14 @@ priv fn mcp_list(tree: html.Tree, mut refs: McpRefs, limit: u64, budget: u64) ->
     out
 }
 
-priv fn mcp_elements(page: McpPage, mut refs: McpRefs, limit: u64) -> Result<str, str> {
-    let listing = mcp_list(mcp_tree(page)?, mut refs, limit, MCP_MAX_OUTPUT)
+priv fn mcp_elements(tree: html.Tree, mut refs: McpRefs, limit: u64) -> Result<str, str> {
+    let listing = mcp_list(tree, mut refs, limit, MCP_MAX_OUTPUT)
     if listing.rows.is_empty() { return .Ok("No interactive elements on this page.") }
     let text = std.text.join(listing.rows, "\n")
     .Ok(if listing.omitted > 0 { "$text\n[truncated, more elements follow]" } else { text })
 }
 
-priv fn mcp_snapshot(page: McpPage, mut refs: McpRefs, max: u64) -> Result<str, str> {
-    let tree = mcp_tree(page)?
+priv fn mcp_snapshot(page: McpPage, tree: html.Tree, mut refs: McpRefs, max: u64) -> Result<str, str> {
     let listing = mcp_list(tree, mut refs, max, max)
     let out = "URL: ${mcp_clip(page.url, 256)}\nTitle: ${mcp_clip(page.title, 256)}"
     if max == 0 { return .Ok(out) }
@@ -460,8 +464,7 @@ priv fn mcp_field(refs: McpRefs, tree: html.Tree, outline: McpOutline, control: 
 }
 
 /// A JSON array of forms. When the output is cut, its last item is `{"truncated":true}`.
-priv fn mcp_forms(page: McpPage, refs: McpRefs) -> Result<str, str> {
-    let tree = mcp_tree(page)?
+priv fn mcp_forms(page: McpPage, tree: html.Tree, refs: McpRefs) -> Result<str, str> {
     let outline = mcp_outline(tree)
     let base = document_base(tree, page.url)
     let count = std.num.min(outline.forms.len(), MCP_MAX_FORMS)
@@ -521,23 +524,22 @@ priv fn mcp_pretty(text: str) -> Result<str, str> {
     .Ok(out)
 }
 
-priv fn mcp_count(page: McpPage, selector: str) -> Result<str, str> {
-    let tree = mcp_tree(page)?
-    let found = select_nodes(tree, selector)?
+priv fn mcp_count(mut parsed: McpView, selector: str) -> Result<str, str> needs { std.sys.Random } {
+    let found = mcp_select(mut parsed, selector, false)?
     .Ok("${found.len()}")
 }
 
-priv fn mcp_get_attribute(page: McpPage, refs: McpRefs, target: str, by_ref: bool, attribute: str, max: u64) -> Result<str, str> {
-    let tree = mcp_tree(page)?
+priv fn mcp_get_attribute(mut parsed: McpView, refs: McpRefs, target: str, by_ref: bool, attribute: str, max: u64) -> Result<str, str>
+    needs { std.sys.Random } {
     let id: u64 = 0
     if by_ref {
         id = mcp_deref(refs, target)?
     } else {
-        let found = select_nodes(tree, target)?
+        let found = mcp_select(mut parsed, target, true)?
         if found.is_empty() { return .Err("Element not found: ${mcp_cut(target, 80)}") }
         id = found[0]
     }
-    .Ok(mcp_clip(mcp_attr(tree, id, std.text.ascii_lower_str(attribute)), max))
+    .Ok(mcp_clip(mcp_attr(parsed.tree, id, std.text.ascii_lower_str(attribute)), max))
 }
 
 /// Splits `selector@attr`. An `@` inside a selector string is not followed by a bare name.
@@ -556,10 +558,9 @@ priv fn mcp_spec(spec: str) -> (str, str) {
     (spec.clone(), "")
 }
 
-priv fn mcp_extract(page: McpPage, schema: std.json.Value) -> Result<str, str> {
+priv fn mcp_extract(mut parsed: McpView, schema: std.json.Value) -> Result<str, str> needs { std.sys.Random } {
     let .Object { keys, values } = schema else { return .Err("schema must be an object") }
     if keys.len() > MCP_MAX_FIELDS { return .Err("schema must have at most 100 fields") }
-    let tree = mcp_tree(page)?
     let names: Vec<str> = []
     let rows: Vec<str> = []
     let size: u64 = 0
@@ -570,13 +571,13 @@ priv fn mcp_extract(page: McpPage, schema: std.json.Value) -> Result<str, str> {
         let spec = values[k].as_str() ?? ""
         if spec.is_empty() { return .Err("schema values must be CSS selectors") }
         let (selector, attribute) = mcp_spec(spec)
-        let found = select_nodes(tree, selector)?
+        let found = mcp_select(mut parsed, selector, !list)?
         let items: Vec<str> = []
         for id in found {
             let item = if attribute.is_empty() {
-                std.json.encode(tree.text_content(id).trim())
+                std.json.encode(parsed.tree.text_content(id).trim())
             } else {
-                std.json.encode(mcp_attr(tree, id, attribute))
+                std.json.encode(mcp_attr(parsed.tree, id, attribute))
             }
             size += item.len() + 6
             if size > MCP_MAX_OUTPUT { return .Err("extract output exceeds 100000 bytes, use narrower selectors") }

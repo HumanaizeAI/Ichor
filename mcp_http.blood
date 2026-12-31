@@ -3,6 +3,8 @@ namespace ichor
 priv const MCP_MAX_SESSIONS: u64 = 32
 priv const MCP_IDLE_NS: u64 = 1_800_000_000_000
 priv const MCP_MAX_CONNECTIONS: u64 = 64
+/// Parsed pages kept for all clients together. The page in use is kept whatever its size.
+priv const MCP_MAX_PARSED: u64 = 64 * 1024 * 1024
 
 /// Each client gets its own page, history and refs, reachable only through its random ID.
 priv struct McpClient {
@@ -77,6 +79,22 @@ priv fn mcp_open(mut clients: McpClients, message: std.json.Value) -> http.Respo
     mcp_json(200, reply).with_header("Mcp-Session-Id", id)
 }
 
+/// Drops the parsed pages used longest ago until the rest fit. Their next read parses again.
+priv fn mcp_trim(mut clients: McpClients, current: u64, budget: u64) {
+    while true {
+        let total: u64 = 0
+        let oldest = current
+        for i in 0..clients.list.len() {
+            if clients.list[i].session.parsed is .Some(parsed) {
+                total += parsed.cost
+                if i != current && (oldest == current || clients.list[i].used < clients.list[oldest].used) { oldest = i }
+            }
+        }
+        if total <= budget || oldest == current { return }
+        clients.list[oldest].session.parsed = .None
+    }
+}
+
 priv fn mcp_respond(mut clients: McpClients, req: http.Request) -> http.Response
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if mcp_guard(req) is .Some(refusal) { return refusal.clone() }
@@ -106,6 +124,7 @@ priv fn mcp_respond(mut clients: McpClients, req: http.Request) -> http.Response
     if mcp_is_initialize(message) { return mcp_refuse(400, "session is already initialized") }
     let reply = mcp_payload(mut clients.list[at].session, message)
     clients.list[at].used = std.sys.Clock.now()
+    mcp_trim(mut clients, at, MCP_MAX_PARSED)
     match reply {
         .Some(text) => mcp_json(200, text),
         .None => http.Response.empty(202),

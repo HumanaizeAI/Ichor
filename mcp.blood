@@ -42,10 +42,12 @@ priv struct McpRefs {
 }
 
 /// History keeps URLs only, so moving through it fetches again and memory stays at one page.
+/// `parsed` is that page's tree. It changes with the page, and an HTTP server may drop it.
 priv struct McpSession {
     allow_private: bool
     slim: bool = false
     page: Option<McpPage> = .None
+    parsed: Option<McpView> = .None
     history: Vec<str> = []
     at: u64 = 0
     refs: McpRefs = McpRefs {}
@@ -114,8 +116,18 @@ priv fn mcp_text(args: std.json.Value, key: str) -> Result<str, str> {
     .Ok(text)
 }
 
-/// Turns a response into HTML source. Other text is wrapped the way browsers show it.
 priv fn mcp_page(move page: Page) -> Result<McpPage, str> {
+    match move mcp_parsed(move page) {
+        .Ok(both) => {
+            let (ready, _) = move both
+            .Ok(move ready)
+        },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// Turns a response into HTML source and its tree. Other text is wrapped the way browsers show it.
+priv fn mcp_parsed(move page: Page) -> Result<(McpPage, html.Tree), str> {
     let kind = std.text.ascii_lower_str(page.content_type)
     let markup = kind.trim().is_empty() || kind.contains("html") || kind.contains("xml")
     if !markup && !kind.trim().starts_with("text/") && !kind.contains("json") && !kind.contains("javascript") {
@@ -127,19 +139,20 @@ priv fn mcp_page(move page: Page) -> Result<McpPage, str> {
     }
     let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
     let title = mcp_short((tree.title() ?? "").to_owned(), 4096)
-    .Ok(McpPage { url: page.url.clone(), title, source })
+    .Ok((McpPage { url: page.url.clone(), title, source }, move tree))
 }
 
 priv fn mcp_load(mut s: McpSession, url: str) -> Result<(), str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let page = match move fetch_url(url, s.allow_private, "ichor/0.1.0", MCP_TIMEOUT) {
-        .Ok(fetched) => match move mcp_page(move fetched) {
+    let (page, tree) = match move fetch_url(url, s.allow_private, "ichor/0.1.0", MCP_TIMEOUT) {
+        .Ok(fetched) => match move mcp_parsed(move fetched) {
             .Ok(ready) => ready,
             .Err(reason) => return .Err(reason),
         },
         .Err(reason) => return .Err(reason),
     }
     s.page = .Some(move page)
+    s.parsed = .Some(mcp_view(move tree))
     s.refs.nodes = []
     .Ok(())
 }
@@ -178,8 +191,7 @@ priv fn mcp_origin(url: str) -> str {
     parsed.origin()
 }
 
-priv fn mcp_links(page: McpPage, limit: u64, internal_only: bool) -> Result<str, str> {
-    let tree = html.parse(page.source) catch { e => return .Err("HTML parse failed: $e") }
+priv fn mcp_links(page: McpPage, tree: html.Tree, limit: u64, internal_only: bool) -> Result<str, str> {
     let base = document_base(tree, page.url)
     let origin = mcp_origin(page.url)
     let rows: Vec<str> = []
@@ -264,11 +276,12 @@ priv fn mcp_search(text: str, query: str, case_sensitive: bool, limit: u64, cont
 }
 
 /// Runs a tool that only reads the current page. A screenshot is Base64, everything else is text.
-priv fn mcp_read(page: McpPage, mut refs: McpRefs, name: str, args: std.json.Value) -> Result<str, str> {
+priv fn mcp_read(page: McpPage, mut parsed: McpView, mut refs: McpRefs, name: str, args: std.json.Value) -> Result<str, str>
+    needs { std.sys.Random } {
     if name == "browser_links" {
         let limit = mcp_uint(args, "limit", 100)?
         let internal = mcp_bool(args, "internal_only")?
-        return mcp_links(page, limit, internal)
+        return mcp_links(page, parsed.tree, limit, internal)
     }
     if name == "browser_search" {
         let query = mcp_text(args, "query")?
@@ -276,14 +289,14 @@ priv fn mcp_read(page: McpPage, mut refs: McpRefs, name: str, args: std.json.Val
         let limit = mcp_uint(args, "limit", 10)?
         let context = mcp_uint(args, "context_chars", 80)?
         if context > 1000 { return .Err("context_chars must be at most 1000") }
-        return .Ok(mcp_search(mcp_body_text(mcp_tree(page)?), query, exact, limit, context))
+        return .Ok(mcp_search(mcp_body_text(parsed.tree), query, exact, limit, context))
     }
-    if name == "browser_interactive_elements" { return mcp_elements(page, mut refs, mcp_uint(args, "limit", 100)?) }
-    if name == "browser_detect_forms" { return mcp_forms(page, refs) }
-    if name == "browser_count" { return mcp_count(page, mcp_text(args, "selector")?) }
+    if name == "browser_interactive_elements" { return mcp_elements(parsed.tree, mut refs, mcp_uint(args, "limit", 100)?) }
+    if name == "browser_detect_forms" { return mcp_forms(page, parsed.tree, refs) }
+    if name == "browser_count" { return mcp_count(mut parsed, mcp_text(args, "selector")?) }
     if name == "browser_extract" {
         let .Some(schema) = args.get_view("schema") else { return .Err("Missing schema object") }
-        return mcp_extract(page, schema)
+        return mcp_extract(mut parsed, schema)
     }
     if name == "browser_screenshot" { return mcp_screenshot(page, args) }
     let max = mcp_uint(args, "max_chars", 4000)?
@@ -293,10 +306,23 @@ priv fn mcp_read(page: McpPage, mut refs: McpRefs, name: str, args: std.json.Val
         if by_ref && args.get_view("selector") is .Some(_) { return .Err("give ref or selector, not both") }
         if !by_ref && args.get_view("selector") is .None { return .Err("Missing 'ref' or 'selector' parameter") }
         let target = mcp_text(args, if by_ref { "ref" } else { "selector" })?
-        return mcp_get_attribute(page, refs, target, by_ref, attribute, max)
+        return mcp_get_attribute(mut parsed, refs, target, by_ref, attribute, max)
     }
-    if name == "browser_snapshot" { return mcp_snapshot(page, mut refs, max) }
+    if name == "browser_snapshot" { return mcp_snapshot(page, parsed.tree, mut refs, max) }
     .Ok(mcp_clip(mcp_render(page, "markdown")?, max))
+}
+
+/// Runs a reading tool with the page's tree, parsing again only if the tree was dropped.
+priv fn mcp_reuse(mut s: McpSession, name: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Random } {
+    let .Some(page) = s.page else { return .Err(MCP_NO_PAGE) }
+    let kept = std.mem.take(mut s.parsed)
+    let parsed = match move kept {
+        .Some(ready) => ready,
+        .None => mcp_view(mcp_tree(page)?),
+    }
+    let result = mcp_read(page, mut parsed, mut s.refs, name, args)
+    s.parsed = .Some(move parsed)
+    result
 }
 
 /// `.None` means the tool does not exist.
@@ -324,6 +350,7 @@ priv fn mcp_tool(mut s: McpSession, name: str, args: std.json.Value) -> Option<R
         },
         "browser_close" => {
             s.page = .None
+            s.parsed = .None
             s.history = []
             s.at = 0
             s.refs.nodes = []
@@ -331,10 +358,7 @@ priv fn mcp_tool(mut s: McpSession, name: str, args: std.json.Value) -> Option<R
         },
         "browser_snapshot" | "browser_markdown" | "browser_links" | "browser_search" |
         "browser_interactive_elements" | "browser_detect_forms" | "browser_count" | "browser_get_attribute" |
-        "browser_extract" | "browser_screenshot" => match s.page {
-            .Some(page) => .Some(mcp_read(page, mut s.refs, name, args)),
-            .None => .Some(.Err(MCP_NO_PAGE)),
-        },
+        "browser_extract" | "browser_screenshot" => .Some(mcp_reuse(mut s, name, args)),
         _ => .None,
     }
 }

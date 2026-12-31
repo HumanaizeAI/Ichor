@@ -23,9 +23,9 @@ test "mcp search ignores case, widens context to words and stops at the limit" {
 test "mcp shows a select as a listbox when it has several rows and ignores a size that is not a number" {
     let sizes = [("", "combobox"), ("1", "combobox"), ("2", "listbox"), ("two", "combobox"), ("99999999999999999999", "combobox")]
     for (size, role) in sizes {
-        let page = McpPage { url: "http://a.test/", title: "", source: "<select size='$size'></select>" }
+        let tree = html.parse("<select size='$size'></select>")?
         let refs = McpRefs {}
-        assert mcp_elements(page, mut refs, 10) == .Ok("ref=e1-1 select \"\" role=$role")
+        assert mcp_elements(tree, mut refs, 10) == .Ok("ref=e1-1 select \"\" role=$role")
     }
 }
 
@@ -60,4 +60,108 @@ test "mcp http drops a client after 30 idle minutes" {
             assert http.call(.Post, "/mcp", known, ping).status == 404
         }
     }
+}
+
+priv const MCP_ODD: str = "<title>T</title><div id=top class='a  b a' data-k=1><p class=b id=top>x<svg viewBox='0 0 1 1'><circle class=b></circle></svg></p>
+<template><p class=b id=inner data-k=1>t</p></template><input type=TEXT disabled><input type=text data-k=''><a class='c\tb' href='/x?a=b]'>l</a>
+<P CLASS=B DATA-K='1 2'>y</P><i lang=en-GB data-k='two words' data-k=dup title='q\"r'>z</i></div>"
+
+test "mcp selectors find the same elements with and without an index" {
+    let tree = html.parse(MCP_ODD)?
+    let limited = mcp_view(html.parse(MCP_ODD)?)
+    limited.indexed = MCP_MAX_INDEXED - 3
+    let parsed = mcp_view(html.parse(MCP_ODD)?)
+    provide { std.sim.SimTapeStore, std.sim.SimRandom } {
+        for selector in ["*", "p", "P", "svg", "circle", "template", "video", "#top", "p#top", "#inner", "#TOP", ".a", ".b", ".B", ".a.b",
+            "div.b#top[data-k]", "*.b", "[viewbox]", "[viewBox]", "[data-k]", "[DATA-K]", "[data-k='1']", "[data-k=\"\"]", "[data-k='two words']",
+            "[data-k~=two]", "[data-k~='']", "[data-k^='1']", "[data-k$=words]", "[data-k*=' ']", "[data-k*='']", "[lang|=en]", "[lang='EN-gb']",
+            "[data-k=dup]", "[type=text]", "[type='TEXT']", "input[type=Text][disabled]", "[class=b]", "[href='/x?a=b]']", "[title='q\"r']",
+            "a.c.b[href]", "[none]", "[none=x]", " p ", "div > p", "div .b", "p,a", "p:first-child", ".b:not(p)", "[data-k='1' i]", "\\70", "p.b/**/#top",
+            "", "**", "p*", ".", "#", "#1", ".-a", "[", "[a", "[a=", "[a=]", "[a='", "[a='b", "[a='b'", "[a=1]", "[a!=b]", "[a=b c]", "p::before", "é", "p[x]é",
+            "div p", "div > *", "div > .b", "div>p>svg>circle", "p svg .b", "#top .b", "#top > .b", "p + input", "input+input", "p ~ p", "p ~ .b",
+            "p~input ~ a", "* *", "* > *", "* + *", "* ~ *", "div div", "div *", "circle, p , .c", ".b, .b, p.b", "p:not(.b)", "*:not(p, .b)",
+            "div > :not(p):not( input , a )", ":is(p, a).b", ":where(#top) > p", "p:not(:first-child)", ":first-child", ":last-child", ":only-child",
+            "div > :nth-child(2)", ":nth-child(odd)", ":nth-child( even )", ":nth-child(2n+1)", ":nth-child(-n+2)", ":nth-child(3n-1)",
+            ":nth-child(0)", ":nth-child(-2)", ":nth-child(0n+2)", ":nth-child(n)", ":nth-child(oddx)", ":nth-child()", ":nth-child(2n +1)",
+            ":nth-child(+2)", ":nth-child(99999999999)", ":not()", ":not(p", ":not(p >a)", ":not(:not(p))", ":is", "p >", "> p", "p > > p", ",p", "p,",
+            "p,,a", "p p", "p:hover", "p:NOT(.b)", "p:First-Child", "a )", "i ~ p, p ~ i", "p\n>\tsvg", "template p", "template > *"] {
+            let want = select_nodes(tree, selector)
+            assert mcp_select(mut parsed, selector, false) == want
+            assert mcp_select(mut limited, selector, false) == want
+            // The first match alone is the first of all.
+            match want {
+                .Ok(all) => {
+                    match mcp_select(mut parsed, selector, true) {
+                        .Ok(one) => { assert one.is_empty() == all.is_empty() && (all.is_empty() || one[0] == all[0]) },
+                        .Err(reason) => { assert reason == "" },
+                    }
+                },
+                .Err(reason) => { assert mcp_select(mut parsed, selector, true) == .Err(reason.clone()) },
+            }
+        }
+    }
+    assert parsed.groups.len() <= MCP_MAX_GROUPS && limited.indexed <= MCP_MAX_INDEXED
+}
+
+test "mcp selectors agree on nested pages for every pair of compounds" {
+    let source = "<title>x</title><main>"
+    for i in 0..60 { source.push("<div class='${if i % 2 == 0 { "a" } else { "b" }} k${i % 5}' data-n=${i % 7}>${if i % 3 == 0 { "" } else { "</div>" }}<p class=a>t<b>u</b>") }
+    source.push("<table><tr><td class=b>1<td>2<div class=a>3</table><ul><li>1<li class=b>2<ul><li class=a>3</ul></ul><b><i>x</b>y</i>")
+    let tree = html.parse(source)?
+    let parsed = mcp_view(html.parse(source)?)
+    assert parsed.ordered
+    let compounds = ["div", ".a", ".k1", "p.a", "[data-n='3']", "b", "li", ":first-child", ":nth-child(2n)", "div:not(.a)", "*"]
+    provide { std.sim.SimTapeStore, std.sim.SimRandom } {
+        for left in compounds {
+            for right in compounds {
+                for between in [" ", ">", "+", "~", ","] {
+                    let selector = "$left$between$right"
+                    assert mcp_select(mut parsed, selector, false) == select_nodes(tree, selector)
+                    assert mcp_select(mut parsed, "$selector$between$left", false) == select_nodes(tree, "$selector$between$left")
+                }
+            }
+        }
+    }
+}
+
+test "mcp reads common selectors itself and leaves the rest to the full matcher" {
+    for selector in ["a", "#id .title", "a.b[c^='d'] > e:not(.f) ~ g:nth-child(2n+1), h + i", ":is(a, b):last-child", "*"] {
+        assert mcp_steps(selector) is .Some(_)
+    }
+    for selector in ["", "a:hover", "a:has(b)", "\\61", "a /**/ b", "[a=b i]", "a:nth-last-child(1)", ":not(a b)", "é", "a,", "a >"] {
+        assert mcp_steps(selector) is .None
+    }
+}
+
+test "mcp keeps answering when a page has more attributes than indexes" {
+    let source = "<p"
+    for i in 0..40 { source.push(" a$i=v$i") }
+    let parsed = mcp_view(html.parse("$source>x</p><p a39=w>y</p>")?)
+    provide { std.sim.SimTapeStore, std.sim.SimRandom } {
+        for i in 0..40 { assert mcp_count(mut parsed, "p[a$i=v$i]") == .Ok("1") }
+    }
+    assert parsed.groups.len() == MCP_MAX_GROUPS
+}
+
+test "mcp http drops the parsed pages used longest ago and never the current one" {
+    let clients = McpClients { allow_private: false, slim: false }
+    for used in [5u64, 3, 9, 4] {
+        let session = McpSession { allow_private: false }
+        session.page = .Some(McpPage { url: "http://a.test/", title: "", source: "<p>$used</p>" })
+        session.parsed = .Some(mcp_view(html.parse("<p>$used</p>")?))
+        clients.list.push(McpClient { id: "$used", used, session: move session })
+    }
+    let one = if clients.list[0].session.parsed is .Some(parsed) { parsed.cost } else { 0 }
+    mcp_trim(mut clients, 1, one * 2)
+    let kept: Vec<bool> = []
+    for i in 0..4 { kept.push(clients.list[i].session.parsed is .Some(_)) }
+    assert kept == [false, true, true, false]
+    mcp_trim(mut clients, 1, 0)
+    assert clients.list[1].session.parsed is .Some(_) && clients.list[2].session.parsed is .None
+    // A dropped tree is rebuilt from the client's own page.
+    provide { std.sim.SimTapeStore, std.sim.SimRandom } {
+        let args = std.json.Value.parse("{\"schema\":{\"p\":\"p\"}}")?
+        assert mcp_reuse(mut clients.list[2].session, "browser_extract", args) == .Ok("{\n  \"p\": \"9\"\n}")
+    }
+    assert clients.list[2].session.parsed is .Some(_)
 }

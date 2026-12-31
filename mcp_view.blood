@@ -1,0 +1,509 @@
+/// The parsed page a session keeps between calls, and a faster way to run common selectors on it.
+///
+/// Elements are numbered in document order, so everything inside an element is one range of
+/// numbers. Each compound of a selector gives a sorted list, and a combinator joins two lists by
+/// those ranges and by sibling links. Nothing backtracks. Selectors outside the common subset, and
+/// every invalid one, go to `select_nodes`.
+namespace ichor
+
+/// Index entries per page. A long value counts as several, one per 64 bytes.
+priv const MCP_MAX_INDEXED: u64 = 100_000
+priv const MCP_MAX_GROUPS: u64 = 16
+priv const MCP_MAX_PARTS: u64 = 64
+
+/// Elements by the value of one attribute, or by tag ("") or class word (".").
+priv struct McpGroup {
+    name: str
+    /// False when the index is full. Callers then look at every element.
+    ready: bool = false
+    units: u64 = 0
+    all: Vec<u64> = []
+    values: Option<std.SecureMap<str, Vec<u64>>> = .None
+}
+
+/// Links between elements by node number. 0 is the document and stands for "none".
+priv struct McpLinks {
+    parent: Vec<u64>
+    previous: Vec<u64>
+    next: Vec<u64>
+    /// The last node inside an element, or the element itself.
+    last: Vec<u64>
+    /// One-based position among the element's siblings.
+    position: Vec<u64>
+}
+
+/// Belongs to one loaded page: a new page gets a new view.
+priv struct McpView {
+    tree: html.Tree
+    links: McpLinks
+    /// Elements outside `<template>` contents, in document order.
+    live: Vec<u64>
+    /// False if the parser ever numbers nodes in another order. Then only `select_nodes` is used.
+    ordered: bool = true
+    groups: Vec<McpGroup> = []
+    indexed: u64 = 0
+    /// Estimated bytes, to bound what an HTTP server keeps.
+    cost: u64 = 0
+}
+
+/// One condition on an element. `operator` is an attribute operator, 0 when only presence counts,
+/// '!' for `:not()`, '&' for `:is()`, 'n' for `:nth-child()` or 'l' for `:last-child`.
+priv struct McpPart {
+    operator: u8
+    group: str = ""
+    want: str = ""
+    inner: Vec<Vec<McpPart>> = []
+    step: i64 = 0
+    offset: i64 = 0
+}
+
+/// A compound and the combinator before it.
+priv struct McpStep {
+    combinator: u8
+    parts: Vec<McpPart>
+}
+
+priv fn mcp_view(move tree: html.Tree) -> McpView {
+    let count = tree.nodes().len()
+    let links = McpLinks {
+        parent: Vec.filled(count, 0u64), previous: Vec.filled(count, 0u64), next: Vec.filled(count, 0u64),
+        last: Vec.filled(count, 0u64), position: Vec.filled(count, 0u64),
+    }
+    let live: Vec<u64> = []
+    let ordered = true
+    let cost: u64 = 0
+    // Nodes inside each node, itself included. Text and template contents count too.
+    let size = Vec.filled(count, 1u64)
+    let above = Vec.filled(count, 0u64)
+    for id in 0..count {
+        let node: view html.Node = tree.nodes()[id]
+        cost += 320 + node.text.len() + node.attrs.len() * 96
+        for attr in node.attrs { cost += attr.value.len() }
+        for child in tree.children(id) {
+            above[child] = id
+            if child <= id { ordered = false }
+        }
+        if links.position[id] > 0 { live.push(id) }
+        // A parent precedes its children, as in select_nodes.
+        if id != 0 && (links.position[id] == 0 || node.tag == "template") { continue }
+        let previous: u64 = 0
+        let position: u64 = 0
+        for child in tree.children(id) {
+            if !(tree.nodes()[child].kind is .Element) { continue }
+            position += 1
+            links.parent[child] = id
+            links.position[child] = position
+            links.previous[child] = previous
+            if previous != 0 { links.next[previous] = child }
+            previous = child
+        }
+    }
+    for step in 0..count {
+        let id = count - 1 - step
+        links.last[id] = std.num.max(links.last[id], id)
+        // A range holds nothing else only if it is as long as the subtree is big.
+        if links.last[id] - id + 1 != size[id] { ordered = false }
+        if id == 0 { continue }
+        let up = above[id]
+        size[up] += size[id]
+        links.last[up] = std.num.max(links.last[up], links.last[id])
+    }
+    McpView { tree, links, live, ordered, cost }
+}
+
+/// Files an element under a value, or returns false when the index is full.
+priv fn mcp_file(mut map: std.SecureMap<str, Vec<u64>>, mut units: u64, room: u64, value: view str, id: u64) -> bool {
+    units += 1 + value.len() / 64
+    if units > room { return false }
+    let slot = map.ensure_str(value, [])
+    // A repeated class word would list the element twice.
+    let filed = map.values_view()[slot].len()
+    if filed == 0 || map.values_view()[slot][filed - 1] != id { map.push_at(slot, id) }
+    true
+}
+
+/// Indexes one attribute of the whole page. Page text picks the keys, so the map is a keyed one.
+priv fn McpView.index(view: McpView, name: str) -> McpGroup needs { std.sys.Random } {
+    let full = McpGroup { name: name.clone() }
+    let map = std.SecureMap.new<str, Vec<u64>>() catch { std.sys.IoError { .. } => return full }
+    let room = MCP_MAX_INDEXED - view.indexed
+    let units: u64 = 0
+    let all: Vec<u64> = []
+    let fold = ignores_case(name)
+    for id in view.live {
+        if name.is_empty() {
+            if !mcp_file(mut map, mut units, room, view.tree.nodes()[id].tag, id) { return full }
+            continue
+        }
+        let .Some(value) = view.tree.attr(id, if name == "." { "class" } else { name }) else { continue }
+        all.push(id)
+        if name == "." {
+            for word in std.text.split_whitespace(value) {
+                if !mcp_file(mut map, mut units, room, word, id) { return full }
+            }
+        } else if fold {
+            let lowered = std.text.ascii_lower_str(value.to_owned())
+            if !mcp_file(mut map, mut units, room, lowered, id) { return full }
+        } else if !mcp_file(mut map, mut units, room, value, id) {
+            return full
+        }
+    }
+    McpGroup { name: name.clone(), ready: true, units, all, values: .Some(move map) }
+}
+
+/// Elements that may match a part, in document order. Without an index that is every element.
+priv fn McpView.hits(view: McpView, part: McpPart) -> [u64] from { view } {
+    if part.operator is '!' | '&' | 'n' | 'l' { return view.live[..] }
+    for i in 0..view.groups.len() {
+        if !view.groups[i].ready || view.groups[i].name != part.group { continue }
+        if part.operator != '=' { return view.groups[i].all[..] }
+        if view.groups[i].values is .Some(map) {
+            if map.get_view_str(part.want) is .Some(ids) { return ids[..] }
+            return view.live[0..0]
+        }
+    }
+    view.live[..]
+}
+
+priv fn McpView.matches(view: McpView, part: McpPart, id: u64) -> bool {
+    match part.operator {
+        '!' | '&' => {
+            for parts in part.inner { if view.matches_all(parts, id) { return part.operator == '&' } }
+            part.operator == '!'
+        },
+        'n' => {
+            let past = view.links.position[id].to_i64() - part.offset
+            if part.step == 0 { past == 0 } else { past % part.step == 0 && past / part.step >= 0 }
+        },
+        'l' => view.links.next[id] == 0,
+        _ => {
+            if part.group.is_empty() { return view.tree.nodes()[id].tag == part.want }
+            if part.group == "." { return attr_matches(view.tree, id, "class", '~', part.want, false) }
+            if part.operator == 0 { return view.tree.has_attr(id, part.group) }
+            attr_matches(view.tree, id, part.group, part.operator, part.want, ignores_case(part.group))
+        },
+    }
+}
+
+priv fn McpView.matches_all(view: McpView, parts: Vec<McpPart>, id: u64) -> bool {
+    for part in parts { if !view.matches(part, id) { return false } }
+    true
+}
+
+/// Indexes the attributes a compound asks about, while there is room.
+priv fn McpView.prepare(mut view: McpView, parts: Vec<McpPart>) needs { std.sys.Random } {
+    for part in parts {
+        let known = part.operator is '!' | '&' | 'n' | 'l' || view.groups.len() >= MCP_MAX_GROUPS
+        for i in 0..view.groups.len() { if view.groups[i].name == part.group { known = true } }
+        if known { continue }
+        let group = view.index(part.group)
+        view.indexed += group.units
+        view.cost += group.units * 128
+        view.groups.push(move group)
+    }
+}
+
+/// Whether `hits` is exact for a part, so its elements need no second look.
+priv fn McpView.proves(view: McpView, part: McpPart) -> bool {
+    if part.operator != 0 && part.operator != '=' { return false }
+    for i in 0..view.groups.len() { if view.groups[i].name == part.group { return view.groups[i].ready } }
+    false
+}
+
+/// The elements from `low` to `high` that a compound matches, all of them or the first. It starts
+/// from the rarest part and checks the others.
+priv fn McpView.compound(view: McpView, parts: Vec<McpPart>, low: u64, high: u64, first: bool) -> Vec<u64> {
+    let best: u64 = 0
+    for i in 1..parts.len() { if view.hits(parts[i]).len() < view.hits(parts[best]).len() { best = i } }
+    let hits: [u64] = if parts.is_empty() { view.live[..] } else { view.hits(parts[best]) }
+    let checks: Vec<u64> = []
+    for i in 0..parts.len() { if i != best || !view.proves(parts[i]) { checks.push(i) } }
+    let found: Vec<u64> = []
+    for at in mcp_from(hits, low)..mcp_from(hits, high + 1) {
+        let id = hits[at]
+        let all = for i in checks { if !view.matches(parts[i], id) { break false } } else { true }
+        if !all { continue }
+        found.push(id)
+        if first { break }
+    }
+    found
+}
+
+/// The index of the first number in a sorted list that is not below `value`.
+priv fn mcp_from(list: [u64], value: u64) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if list[middle] < value { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn mcp_holds(list: [u64], value: u64) -> bool {
+    let at = mcp_from(list, value)
+    at < list.len() && list[at] == value
+}
+
+/// The last node that any combinator can reach from these elements.
+priv fn McpLinks.reach(links: McpLinks, from: Vec<u64>, combinator: u8) -> u64 {
+    let high: u64 = 0
+    for id in from { high = std.num.max(high, links.last[if combinator is '+' | '~' { links.parent[id] } else { id }]) }
+    high
+}
+
+/// The elements of `to` that `combinator` reaches from an element of `from`. Lists are sorted.
+priv fn McpLinks.join(links: McpLinks, from: Vec<u64>, combinator: u8, to: Vec<u64>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    match combinator {
+        ' ' | '>' => {
+            let done: u64 = 0
+            for id in from {
+                // An element inside the last one adds no descendants.
+                if links.last[id] <= done { continue }
+                let i = mcp_from(to, id + 1)
+                while i < to.len() && to[i] <= links.last[id] {
+                    if combinator == ' ' || mcp_holds(from, links.parent[to[i]]) { found.push(to[i]) }
+                    i += 1
+                }
+                done = links.last[id]
+            }
+            return found
+        },
+        '+' => {
+            if to.len() <= from.len() {
+                for id in to { if mcp_holds(from, links.previous[id]) { found.push(id) } }
+                return found
+            }
+            for id in from { if mcp_holds(to, links.next[id]) { found.push(links.next[id]) } }
+        },
+        _ => {
+            // Only the first element of each family counts, and `from` has it first.
+            let families: Vec<(u64, u64)> = []
+            for id in from { families.push((links.parent[id], id)) }
+            families.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+            for f in 0..families.len() {
+                let (parent, id) = families[f]
+                if f > 0 && families[f - 1].0 == parent { continue }
+                let i = mcp_from(to, id + 1)
+                while i < to.len() && to[i] <= links.last[parent] {
+                    if links.parent[to[i]] == parent { found.push(to[i]) }
+                    i += 1
+                }
+            }
+        },
+    }
+    found.sort()
+    found
+}
+
+/// The end of a plain ASCII name at `at`, or `at` when there is none.
+priv fn mcp_name_end(text: str, at: u64) -> u64 {
+    if at >= text.len() || !(std.text.is_ascii_alpha(text.byte(at)) || text.byte(at) == '_') { return at }
+    let end = at + 1
+    while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) is '-' | '_') { end += 1 }
+    end
+}
+
+/// Reads a selector in the common subset: plain names, no escapes, comments or attribute flags.
+/// `ok` turns false at anything else.
+@derive(Copy)
+priv struct McpReader {
+    text: view str
+    at: u64 = 0
+    parts: u64 = 0
+    ok: bool = true
+}
+
+priv fn McpReader.peek(r: McpReader) -> u8 {
+    if r.at < r.text.len() { r.text.byte(r.at) } else { 0 }
+}
+
+priv fn McpReader.eat(mut r: McpReader, byte: u8) -> bool {
+    if r.peek() != byte || r.at >= r.text.len() { return false }
+    r.at += 1
+    true
+}
+
+priv fn McpReader.space(mut r: McpReader) -> bool {
+    let start = r.at
+    while std.text.is_ascii_space(r.peek()) { r.at += 1 }
+    r.at > start
+}
+
+priv fn McpReader.name(mut r: McpReader) -> str {
+    let start = r.at
+    r.at = mcp_name_end(r.text, start)
+    if r.at == start { r.ok = false }
+    r.text[start..r.at].clone()
+}
+
+priv fn McpReader.attribute(mut r: McpReader) -> McpPart {
+    let part = McpPart { operator: 0, group: std.text.ascii_lower_str(r.name()) }
+    if r.eat(']') { return part }
+    part.operator = r.peek()
+    if part.operator is '~' | '|' | '^' | '$' | '*' { r.at += 1 }
+    if !r.eat('=') { r.ok = false }
+    let quote = r.peek()
+    if quote is '"' | '\'' {
+        r.at += 1
+        let start = r.at
+        while r.at < r.text.len() && r.peek() != quote {
+            if r.peek() is '\\' | 10 | 12 | 13 { r.ok = false }
+            r.at += 1
+        }
+        part.want = r.text[start..r.at].clone()
+        if !r.eat(quote) { r.ok = false }
+    } else {
+        part.want = r.name()
+    }
+    if !r.eat(']') { r.ok = false }
+    if ignores_case(part.group) { part.want = std.text.ascii_lower_str(part.want) }
+    part
+}
+
+/// Reads up to nine digits.
+priv fn McpReader.number(mut r: McpReader) -> i64 {
+    let value: i64 = 0
+    let start = r.at
+    while std.text.is_ascii_digit(r.peek()) && r.at - start < 10 {
+        value = value * 10 + (r.peek() - '0').to_i64()
+        r.at += 1
+    }
+    if r.at == start || r.at - start > 9 { r.ok = false }
+    value
+}
+
+/// Reads `odd`, `even`, `3`, `2n`, `-n+3` and the like, without spaces.
+priv fn McpReader.nth(mut r: McpReader) -> McpPart {
+    let part = McpPart { operator: 'n' }
+    if r.text[r.at..].starts_with("odd") || r.text[r.at..].starts_with("even") {
+        part.step = 2
+        part.offset = if r.peek() == 'o' { 1 } else { 0 }
+        r.at += if r.peek() == 'o' { 3 } else { 4 }
+        return part
+    }
+    let sign: i64 = if r.eat('-') { -1 } else { 1 }
+    let number: i64 = if r.peek() == 'n' { 1 } else { r.number() }
+    if !r.eat('n') {
+        part.offset = number * sign
+        return part
+    }
+    part.step = number * sign
+    if r.peek() is '+' | '-' {
+        let way: i64 = if r.peek() == '-' { -1 } else { 1 }
+        r.at += 1
+        part.offset = r.number() * way
+    }
+    part
+}
+
+priv fn McpReader.pseudo(mut r: McpReader, mut parts: Vec<McpPart>, nested: bool) {
+    let name = r.name()
+    match name {
+        "first-child" => parts.push(McpPart { operator: 'n', offset: 1 }),
+        "last-child" => parts.push(McpPart { operator: 'l' }),
+        "only-child" => {
+            parts.push(McpPart { operator: 'n', offset: 1 })
+            parts.push(McpPart { operator: 'l' })
+        },
+        "nth-child" => {
+            if !r.eat('(') { r.ok = false }
+            r.space()
+            parts.push(r.nth())
+            r.space()
+            if !r.eat(')') { r.ok = false }
+        },
+        "not" | "is" | "where" => {
+            if nested || !r.eat('(') { r.ok = false }
+            let part = McpPart { operator: if name == "not" { '!' } else { '&' } }
+            while r.ok {
+                r.space()
+                part.inner.push(r.compound(true))
+                r.space()
+                if !r.eat(',') { break }
+            }
+            if !r.eat(')') { r.ok = false }
+            parts.push(move part)
+        },
+        _ => { r.ok = false },
+    }
+}
+
+/// Reads one compound such as `a.item[href]:not(.old)`. `*` alone has no parts.
+priv fn McpReader.compound(mut r: McpReader, nested: bool) -> Vec<McpPart> {
+    let parts: Vec<McpPart> = []
+    let start = r.at
+    if !r.eat('*') && mcp_name_end(r.text, r.at) > r.at {
+        parts.push(McpPart { operator: '=', want: std.text.ascii_lower_str(r.name()) })
+    }
+    while r.ok && r.peek() is '#' | '.' | '[' | ':' {
+        r.parts += 1
+        if r.parts > MCP_MAX_PARTS { r.ok = false }
+        let kind = r.peek()
+        r.at += 1
+        match kind {
+            '#' => parts.push(McpPart { operator: '=', group: "id", want: r.name() }),
+            '.' => parts.push(McpPart { operator: '=', group: ".", want: r.name() }),
+            '[' => parts.push(r.attribute()),
+            _ => r.pseudo(mut parts, nested),
+        }
+    }
+    if r.at == start { r.ok = false }
+    parts
+}
+
+/// The alternatives of a selector list, or `.None` when `select_nodes` has to decide.
+priv fn mcp_steps(text: str) -> Option<Vec<Vec<McpStep>>> {
+    if text.len() > SELECTOR_MAX_BYTES { return .None }
+    let r = McpReader { text }
+    let list: Vec<Vec<McpStep>> = []
+    while true {
+        let steps: Vec<McpStep> = []
+        let combinator: u8 = ' '
+        r.space()
+        while r.ok {
+            r.parts += 1
+            steps.push(McpStep { combinator, parts: r.compound(false) })
+            let spaced = r.space()
+            if r.at == text.len() || r.peek() == ',' { break }
+            combinator = ' '
+            if r.peek() is '>' | '+' | '~' {
+                combinator = r.peek()
+                r.at += 1
+                r.space()
+            } else if !spaced {
+                r.ok = false
+            }
+        }
+        if !r.ok || r.parts > MCP_MAX_PARTS { return .None }
+        list.push(move steps)
+        if !r.eat(',') { break }
+    }
+    .Some(list)
+}
+
+/// The same elements and errors as `select_nodes`. With `first`, only the first has to be right.
+priv fn mcp_select(mut view: McpView, selector: str, first: bool) -> Result<Vec<u64>, str> needs { std.sys.Random } {
+    let steps = mcp_steps(selector)
+    if !view.ordered || steps is .None { return select_nodes(view.tree, selector) }
+    let found: Vec<u64> = []
+    if steps is .Some(list) {
+        for steps in list {
+            let reached: Vec<u64> = []
+            for i in 0..steps.len() {
+                view.prepare(steps[i].parts)
+                let low = if i == 0 { 1 } else { reached[0] + 1 }
+                let high = if i == 0 { view.links.last[0] } else { view.links.reach(reached, steps[i].combinator) }
+                let matches = view.compound(steps[i].parts, low, high, first && steps.len() == 1)
+                reached = if i == 0 { matches } else { view.links.join(reached, steps[i].combinator, matches) }
+                if reached.is_empty() { break }
+            }
+            if list.len() == 1 { return .Ok(reached) }
+            for id in reached { found.push(id) }
+        }
+    }
+    found.sort()
+    found.dedup()
+    .Ok(found)
+}
