@@ -1,0 +1,138 @@
+namespace ichor
+
+/// RFC 9309 asks for at least 500 KiB.
+priv const MAX_ROBOTS_BYTES: u64 = 500 * 1024
+
+priv struct RobotsRule {
+    allow: bool
+    pattern: str
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+/// True when `agent`'s leading product token is a whole word of `user_agent`.
+priv fn agent_matches(agent: str, user_agent: str) -> bool {
+    let end = std.text.find_byte_from(agent, 0, |b| !is_token_byte(b)) ?? agent.len()
+    if end == 0 { return false }
+    let start: u64 = 0
+    while start < user_agent.len() {
+        let stop = std.text.find_byte_from(user_agent, start, |b| !is_token_byte(b)) ?? user_agent.len()
+        if std.text.eq_ignore_ascii_case(user_agent[start..stop], agent[0..end]) { return true }
+        start = stop + 1
+    }
+    false
+}
+
+priv fn hex_value(b: u8) -> u8 {
+    if std.text.is_ascii_digit(b) { b - '0' } else { std.text.ascii_lower(b) - 'a' + 10 }
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(digits.byte((b / 16).to_u64()))
+    out.push_byte(digits.byte((b % 16).to_u64()))
+}
+
+/// Gives a rule and a URL the same percent-encoding, so equal paths compare equal.
+/// Only a rule keeps `*` and a final `$` bare, as wildcards.
+priv fn robots_encode(raw: [u8], rule: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '%' && i + 2 < raw.len() && std.text.is_ascii_hexdigit(raw[i + 1]) && std.text.is_ascii_hexdigit(raw[i + 2]) {
+            let value = hex_value(raw[i + 1]) * 16 + hex_value(raw[i + 2])
+            if is_token_byte(value) || value == '.' || value == '~' { out.push_byte(value) } else { push_escaped(mut out, value) }
+            i += 3
+            continue
+        }
+        let wildcard = rule && (b == '*' || (b == '$' && i + 1 == raw.len()))
+        if b <= 32 || b >= 127 || ((b == '*' || b == '$') && !wildcard) { push_escaped(mut out, b) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Rules for this agent: every group naming it, or else every `*` group.
+priv fn parse_robots(body: [u8], user_agent: str) -> Vec<RobotsRule> {
+    let end = body.len()
+    if end > MAX_ROBOTS_BYTES {
+        // A cut rule could allow too much, so drop the partial last line.
+        end = MAX_ROBOTS_BYTES
+        while end > 0 && body[end - 1] != '\n' && body[end - 1] != '\r' { end -= 1 }
+    }
+    let at: u64 = if end >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF { 3 } else { 0 }
+    let named: Vec<RobotsRule> = []
+    let general: Vec<RobotsRule> = []
+    let any_named = false
+    let in_agents = false
+    let is_named = false
+    let is_general = false
+    while at < end {
+        let stop = std.bytes.find_byte2(body, at, end, '\n', '\r')
+        let line = body[at..std.bytes.find_byte(body, at, stop, '#')]
+        at = stop + 1
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { continue }
+        let key = std.text.from_utf8_slice(std.bytes.trim_ascii(line[0..colon])) ?? ""
+        let value = std.bytes.trim_ascii(line[colon + 1..line.len()])
+        if std.text.eq_ignore_ascii_case(key, "user-agent") {
+            if !in_agents {
+                is_named = false
+                is_general = false
+            }
+            in_agents = true
+            let agent = std.text.from_utf8_slice(value) ?? ""
+            if agent.starts_with("*") { is_general = true }
+            if agent_matches(agent, user_agent) {
+                is_named = true
+                any_named = true
+            }
+            continue
+        }
+        let allow = std.text.eq_ignore_ascii_case(key, "allow")
+        if !allow && !std.text.eq_ignore_ascii_case(key, "disallow") { continue }
+        in_agents = false
+        if value.is_empty() { continue }
+        if is_named { named.push(RobotsRule { allow, pattern: robots_encode(value, true) }) }
+        if is_general { general.push(RobotsRule { allow, pattern: robots_encode(value, true) }) }
+    }
+    if any_named { named } else { general }
+}
+
+/// Finds each literal run in turn, so many wildcards cannot cause backtracking.
+priv fn robots_match(pattern: str, target: str) -> bool {
+    let anchored = pattern.ends_with("$")
+    let body = pattern[0..if anchored { pattern.len() - 1 } else { pattern.len() }].clone()
+    let runs = body.split("*")
+    if !target.starts_with(runs[0]) { return false }
+    let at = runs[0].len()
+    if runs.len() == 1 { return !anchored || at == target.len() }
+    for i in 1..runs.len() {
+        if anchored && i + 1 == runs.len() {
+            return target.len() - at >= runs[i].len() && target.ends_with(runs[i])
+        }
+        at = (std.text.find_from(target, runs[i], at) catch { NotFound => return false }) + runs[i].len()
+    }
+    true
+}
+
+/// The longest matching rule wins and Allow wins a tie.
+priv fn robots_allow(rules: Vec<RobotsRule>, url: std.url.Url) -> bool {
+    if url.path == "/robots.txt" { return true }
+    let query = if url.query is .Some(q) { "?$q" } else { "" }
+    let target = robots_encode("${url.path}$query", false)
+    let best: u64 = 0
+    let allowed = true
+    for rule in rules {
+        let size = rule.pattern.len()
+        if (size > best || (size == best && rule.allow)) && robots_match(rule.pattern, target) {
+            best = size
+            allowed = rule.allow
+        }
+    }
+    allowed
+}

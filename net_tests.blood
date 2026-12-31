@@ -1,0 +1,149 @@
+namespace ichor
+
+/// Appends the Cookie header to the request URL, so a stub route proves exactly what was sent.
+priv layer CookieInUrl: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let seen = http.ClientRequest.get("${req.url}#${(req.headers.get("Cookie") ?? "").replace("; ", "&")}")
+        http.Client.open(seen)?
+    }
+    ..
+}
+
+priv fn reply(url: str, status: u16, headers: Vec<(str, str)>, body: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    for pair in headers { h.append(pair.0, pair.1)? }
+    http.StubRoute { matcher: .Url { url: url.clone() }, reply: .Ok { status, headers: move h, body: std.bytes.of_str(body) } }
+}
+
+priv fn outcome(result: Result<Page, str>) -> str {
+    match result {
+        .Ok(page) => page.url.clone(),
+        .Err(reason) => "error: $reason",
+    }
+}
+
+test "cookies follow redirects only to the exact host, matching path and scheme" {
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("https://a.test/in#", 302, [
+                ("Location", "/in/two"), ("Set-Cookie", "all=1; Path=/"), ("Set-Cookie", "safe=2; Secure; HttpOnly; Path=/"),
+                ("Set-Cookie", "wide=3; Domain=a.test; Path=/"), ("Set-Cookie", "deep=4; Path=/in/two"), ("Set-Cookie", "evil=5; Domain=b.test"),
+            ], "")?,
+            reply("https://a.test/in/two#deep=4&all=1&safe=2&wide=3", 302, [("Location", "https://b.test/"), ("Set-Cookie", "deep=; Max-Age=0; Path=/in/two")], "")?,
+            reply("https://b.test/#", 302, [("Location", "https://sub.a.test/")], "")?,
+            reply("https://sub.a.test/#", 302, [("Location", "http://a.test/plain")], "")?,
+            reply("http://a.test/plain#all=1&wide=3", 302, [("Location", "/end"), ("Set-Cookie", "safe=stolen; Path=/"), ("Set-Cookie", "late=6; Secure")], "")?,
+            reply("http://a.test/end#all=1&wide=3", 200, [], "ok")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), CookieInUrl } {
+        let result = follow_test("https://a.test/in", "test", false)
+        assert outcome(result) == "http://a.test/end"
+        if result is .Ok(page) {
+            let names: Vec<str> = []
+            for line in page.cookies.lines() {
+                if line.contains("\"name\"") || line.contains("\"value\"") { names.push(line.trim()) }
+            }
+            assert std.text.join(names, " ") == "\"name\": \"all\", \"value\": \"1\", \"name\": \"safe\", \"value\": \"2\", \"name\": \"wide\", \"value\": \"3\","
+        }
+    }
+}
+
+test "cookie dump is a JSON array covering every path, and empty without cookies" {
+    let cookies = Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) }
+    assert dump_cookies(cookies, 0) == "[]"
+    let url = std.url.parse("https://a.test/d/page?q")?
+    store_cookie(mut cookies, url, "a=x\"y; HttpOnly; Max-Age=60; SameSite=Strict", 0)
+    store_cookie(mut cookies, url, "b=2; Path=/other; Secure; SameSite=None", 0)
+    store_cookie(mut cookies, url, "b=3; Path=/other", 0)
+    let first = "{\"name\":\"a\",\"value\":\"x\\\"y\",\"domain\":\"a.test\",\"path\":\"/d\",\"secure\":false,\"httpOnly\":true,\"sameSite\":\"Strict\",\"expires\":60}"
+    let second = "{\"name\":\"b\",\"value\":\"3\",\"domain\":\"a.test\",\"path\":\"/other\",\"secure\":false,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expires\":null}"
+    assert dump_cookies(cookies, 0) == std.json.format_pretty("[$first,$second]")?
+    assert dump_cookies(cookies, 60) == std.json.format_pretty("[$second]")?
+}
+
+test "cookies never reach a sibling, parent or child host, whatever their Domain says" {
+    let cookies = Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) }
+    let shop = std.url.parse("https://shop.co.uk/")?
+    store_cookie(mut cookies, shop, "suffix=1; Domain=co.uk", 0)
+    store_cookie(mut cookies, shop, "own=2; Domain=.SHOP.co.uk", 0)
+    store_cookie(mut cookies, shop, "foreign=3; Domain=bank.co.uk", 0)
+    assert cookie_header(cookies, shop, 0) == .Some("suffix=1; own=2")
+    for other in ["https://bank.co.uk/", "https://www.shop.co.uk/", "https://co.uk/"] {
+        assert cookie_header(cookies, std.url.parse(other)?, 0) is .None
+    }
+    assert !dump_cookies(cookies, 0).contains("\"domain\": \"co.uk\"")
+}
+
+priv fn allowed(robots: str, agent: str, target: str) -> bool {
+    let url = std.url.parse("https://a.test$target") catch { std.Malformed { .. } => return false }
+    robots_allow(parse_robots(std.bytes.of_str(robots), agent), url)
+}
+
+test "robots groups pick the named agent, merge repeats and fall back to the wildcard" {
+    let robots = "\u{feff}Disallow: /orphan\r\nUser-agent: other\rUSER-AGENT : Ichor/9 # us\nCrawl-delay: 1\nDisallow: /a # note\n\nUser-agent: *\nDisallow: /\n\nuser-agent: ichor\nDisallow: /b\nDisallow:\n"
+    assert allowed(robots, "ichor/0.1.0", "/orphan")
+    assert !allowed(robots, "ichor/0.1.0", "/a/x")
+    assert !allowed(robots, "Mozilla/5.0 (compatible; Ichor/1)", "/b")
+    assert !allowed(robots, "ichorus/1", "/c")
+    assert allowed(robots, "ichorus/1", "/robots.txt")
+    assert allowed("", "ichor", "/a")
+    assert allowed("User-agent: ichor\n\nUser-agent: *\nDisallow:", "ichor", "/a")
+}
+
+test "robots rules use the longest match, wildcards, anchors and equal encodings" {
+    let robots = "User-agent: *\nDisallow: /a\nAllow: /a/ok\nDisallow: /tie\nAllow: /tie\nDisallow: /*.pdf$$\nDisallow: /q?*id=\nDisallow: /%7euser/caf\u{e9}\nDisallow: /star%2A\nDisallow: /cash$$x\nDisallow: /s*b*b$$"
+    for target in ["/a", "/abc", "/a/no", "/x/y.pdf", "/q?z=1&id=2", "/~user/caf%c3%a9/x", "/star*", "/cash$$x", "/s/b/b"] {
+        assert !allowed(robots, "t", target)
+    }
+    for target in ["/", "/A", "/a/ok/x", "/tie", "/x.pdf?v", "/q?z", "/starx", "/cash", "/s/b"] {
+        assert allowed(robots, "t", target)
+    }
+}
+
+test "robots parsing stops at 500 KiB without using a cut rule" {
+    let body = "User-agent: *\nDisallow: /a\n#"
+    while body.len() < MAX_ROBOTS_BYTES - 10 { body.push("x") }
+    body.push("\nAllow: /a/secret\nDisallow: /b")
+    assert !allowed(body, "t", "/a")
+    assert !allowed(body, "t", "/a/b")
+    assert allowed(body, "t", "/b")
+}
+
+test "robots.txt is checked per origin on every hop, without cookies, and fails closed" {
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("https://a.test/robots.txt#", 200, [("Set-Cookie", "r=1; Path=/")], "User-agent: *\nDisallow: /no")?,
+            reply("https://a.test/go#", 302, [("Location", "/ok"), ("Set-Cookie", "c=1; Path=/")], "")?,
+            reply("https://a.test/ok#c=1", 200, [], "ok")?,
+            reply("https://a.test/no#", 200, [], "must not be fetched")?,
+            reply("https://a.test/away#", 302, [("Location", "https://b.test:8443/no")], "")?,
+            reply("https://b.test:8443/robots.txt#", 301, [("Location", "https://c.test/rules")], "")?,
+            reply("https://c.test/rules#", 200, [], "User-agent: *\nDisallow: /no")?,
+            reply("https://none.test/robots.txt#", 404, [], "")?,
+            reply("https://none.test/#", 200, [], "ok")?,
+            reply("https://busy.test/robots.txt#", 429, [], "")?,
+            reply("https://down.test/robots.txt#", 503, [], "")?,
+            reply("https://coded.test/robots.txt#", 200, [("Content-Encoding", "br")], "")?,
+            reply("https://loop.test/robots.txt#", 302, [("Location", "/robots.txt")], "")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), CookieInUrl } {
+        assert outcome(follow_test("https://a.test/go", "test", true)) == "https://a.test/ok"
+        assert outcome(follow_test("https://a.test/no", "test", false)) == "https://a.test/no"
+        assert outcome(follow_test("https://a.test/no", "test", true)) == "error: blocked by robots.txt"
+        assert outcome(follow_test("https://a.test/away", "test", true)) == "error: blocked by robots.txt"
+        assert outcome(follow_test("https://none.test/", "test", true)) == "https://none.test/"
+        for host in ["busy", "down", "coded", "loop"] {
+            assert outcome(follow_test("https://$host.test/", "test", true)) == "error: robots.txt unavailable"
+        }
+        assert outcome(follow_test("https://gone.test/", "test", true)) == "error: HTTP request failed"
+        assert outcome(follow_test("https://u:secret@a.test/ok", "test", true)) == "error: invalid HTTP or HTTPS URL"
+    }
+}
+
+test "robots requests keep the private network block" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, tls.Disabled } {
+        assert outcome(fetch_with_policy("http://127.0.0.1/", false, "test", 1, true)).contains("private network blocked")
+    }
+}

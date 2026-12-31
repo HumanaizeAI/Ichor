@@ -1,0 +1,84 @@
+namespace ichor
+
+/// Cookies set by one exact host. `paths` holds a path that matches each stored cookie,
+/// because `http.CookieJar` can only list cookies by request.
+priv struct HostCookies {
+    host: str
+    jar: http.CookieJar
+    paths: Vec<str> = []
+}
+
+/// Cookies for one fetch. Each host has its own jar, so a cookie returns only to the host that set it.
+/// This is stricter than RFC 6265: without the Public Suffix List, honoring a Domain attribute
+/// could share cookies between unrelated sites such as two names under co.uk.
+priv struct Cookies {
+    key: std.crypto.SipKey
+    hosts: Vec<HostCookies> = []
+}
+
+priv fn host_index(c: Cookies, host: str) -> Option<u64> {
+    for i in 0..c.hosts.len() {
+        if c.hosts[i].host == host { return .Some(i) }
+    }
+    .None
+}
+
+priv fn store_cookie(mut c: Cookies, url: std.url.Url, header: str, now: i64) {
+    let at = host_index(c, url.host) ?? c.hosts.len()
+    if at == c.hosts.len() {
+        c.hosts.push(HostCookies { host: url.host.clone(), jar: http.CookieJar.with_key(c.key) })
+    }
+    if !c.hosts[at].jar.store_set_cookie(url.host, url.path, url.scheme == "https", header, now) { return }
+    let paths: Vec<str> = [url.path.clone()]
+    for part in header.split(";") {
+        let eq = part.find("=") catch { NotFound => continue }
+        if std.text.eq_ignore_ascii_case(part[0..eq].trim(), "path") { paths.push(part[eq + 1..part.len()].trim()) }
+    }
+    for path in move paths {
+        if !c.hosts[at].paths.contains(path) { c.hosts[at].paths.push(move path) }
+    }
+}
+
+priv fn cookie_header(c: Cookies, url: std.url.Url, now: i64) -> Option<str> {
+    let .Some(at) = host_index(c, url.host) else { return .None }
+    c.hosts[at].jar.cookie_header(url.host, url.path, url.scheme == "https", now)
+}
+
+/// Secure cookies are included because the dump goes to the user, not to a server.
+/// `domain` is the host the cookie is limited to.
+priv fn dump_cookies(c: Cookies, now: i64) -> str {
+    let items: Vec<str> = []
+    for i in 0..c.hosts.len() {
+        let found: Vec<http.StoredCookie> = []
+        let taken: Set<u64> = Set.new<u64>()
+        for path in c.hosts[i].paths {
+            for cookie in move c.hosts[i].jar.matching_cookies(c.hosts[i].host, path, true, now) {
+                if taken.insert(cookie.creation_seq) { found.push(move cookie) }
+            }
+        }
+        std.sort.sort_by_key(mut found, |cookie| cookie.creation_seq)
+        for cookie in found { items.push(cookie_json(c.hosts[i].host, cookie)) }
+    }
+    if items.is_empty() { return "[]" }
+    "[\n${std.text.join(items, ",\n")}\n]"
+}
+
+priv fn cookie_json(host: str, cookie: http.StoredCookie) -> str {
+    let same_site = match cookie.same_site {
+        .Some(.Strict) => "Strict",
+        .Some(.None) => "None",
+        _ => "Lax",
+    }
+    let expires = if cookie.expires_at is .Some(at) { "$at" } else { "null" }
+    let lines: Vec<str> = [
+        "\"name\": ${std.json.encode(cookie.name)}",
+        "\"value\": ${std.json.encode(cookie.value)}",
+        "\"domain\": ${std.json.encode(host)}",
+        "\"path\": ${std.json.encode(cookie.path)}",
+        "\"secure\": ${cookie.secure}",
+        "\"httpOnly\": ${cookie.http_only}",
+        "\"sameSite\": \"$same_site\"",
+        "\"expires\": $expires",
+    ]
+    "  {\n    ${std.text.join(lines, ",\n    ")}\n  }"
+}

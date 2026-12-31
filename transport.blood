@@ -25,58 +25,130 @@ priv fn fetch_error(error: http.ClientError) -> str {
 /// One fetched document. `url` is the final URL after redirects.
 pub struct Page {
     url: str
+    /// The final response's HTTP status, or 0 when the page did not come from the network.
+    status: u16 = 0
     content_type: str = ""
     body: Vec<u8>
+    /// JSON array of every cookie the fetch stored. It holds secrets, so never log it.
+    cookies: str = "[]"
 }
 
 priv const MAX_REDIRECTS: u64 = 10
 
-/// Follows redirects one hop at a time so `http.Client` applies the network policy to every hop.
-/// Requests carry no credentials, so nothing needs stripping when the origin changes.
-priv fn follow(start: str, user_agent: str, timeout: u64) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
-    let began = std.sys.Clock.now()
-    let url = start.clone()
+priv const INVALID_URL: str = "invalid HTTP or HTTPS URL"
+
+/// One deadline and User-Agent shared by every request of a fetch.
+priv struct Session {
+    user_agent: str
+    began: u64
+    timeout: u64
+}
+
+/// The only place a request is sent.
+priv fn send(s: Session, url: str, cookie: Option<str>) -> Result<http.ClientResponse, str> needs { http.Client, std.sys.Clock } {
+    let spent = (std.sys.Clock.now() - s.began) / 1_000_000
+    if spent >= s.timeout * 1000 { return .Err("request timed out") }
+    let ms = s.timeout * 1000 - spent
+    let limits = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+    let request = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(MAX_PAGE_BYTES)
+    request = try { (move request).with_header("User-Agent", s.user_agent)? } catch {
+        _ => return .Err("invalid User-Agent"),
+    }
+    if cookie is .Some(value) {
+        request = try { (move request).with_header("Cookie", value)? } catch { _ => return .Err("invalid cookie") }
+    }
+    let result: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+    match move result {
+        .Ok(response) => .Ok(move response),
+        .Err(e) => .Err(fetch_error(e)),
+    }
+}
+
+/// The next URL when `response` redirects, or `None` when it is final.
+priv fn next_hop(url: std.url.Url, response: http.ClientResponse) -> Result<Option<std.url.Url>, str> {
+    if !http.is_redirect(response.status) { return .Ok(.None) }
+    let .Some(location) = response.header("Location") else { return .Ok(.None) }
+    let next = std.url.Url.resolve(url, location) catch {
+        std.Malformed { .. } => return .Err("invalid redirect location"),
+    }
+    if next.scheme != "http" && next.scheme != "https" { return .Err("redirect to a non-HTTP URL") }
+    .Ok(.Some(move next))
+}
+
+/// Decompress removes the header after decoding, so a leftover coding is one it cannot decode.
+priv fn is_decoded(response: http.ClientResponse) -> bool {
+    let coding = response.header("Content-Encoding") ?? ""
+    coding.trim().is_empty() || std.text.eq_ignore_ascii_case(coding.trim(), "identity")
+}
+
+/// Fetches one origin's rules without cookies. A 4xx other than 429 means there are none.
+/// Any other failure blocks the page, as RFC 9309 requires for an unreachable file.
+priv fn load_robots(s: Session, origin: str) -> Result<Vec<RobotsRule>, str> needs { http.Client, std.sys.Clock } {
+    let url = std.url.parse("$origin/robots.txt") catch { std.Malformed { .. } => return .Err(INVALID_URL) }
     for _ in 0..MAX_REDIRECTS + 1 {
-        let spent = (std.sys.Clock.now() - began) / 1_000_000
-        if spent >= timeout * 1000 { return .Err("request timed out") }
-        let ms = timeout * 1000 - spent
-        let limits = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
-        let request = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(MAX_PAGE_BYTES)
-        request = try { (move request).with_header("User-Agent", user_agent)? } catch {
-            _ => return .Err("invalid User-Agent"),
+        let response = send(s, url.href(), .None)?
+        if next_hop(url, response)? is .Some(next) {
+            url = next.clone()
+            continue
         }
-        let result: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
-        match move result {
-            .Err(e) => return .Err(fetch_error(e)),
-            .Ok(response) => {
-                if http.is_redirect(response.status) && response.header("Location") is .Some(location) {
-                    let next = std.url.resolve(url, location) catch {
-                        std.Malformed { .. } => return .Err("invalid redirect location"),
-                    }
-                    if next.scheme != "http" && next.scheme != "https" { return .Err("redirect to a non-HTTP URL") }
-                    url = next.href()
-                    continue
-                }
-                if !response.is_ok() { return .Err("HTTP status ${response.status}") }
-                // Decompress removes the header after decoding, so a leftover coding is one it cannot decode.
-                let coding = response.header("Content-Encoding") ?? ""
-                if !coding.trim().is_empty() && !std.text.eq_ignore_ascii_case(coding.trim(), "identity") {
-                    return .Err("unsupported content encoding")
-                }
-                let content_type = response.header("Content-Type") ?? ""
-                return .Ok(Page { url: move url, content_type, body: response.bytes().to_vec() })
-            },
+        if response.is_ok() && is_decoded(response) { return .Ok(parse_robots(response.bytes(), s.user_agent)) }
+        if response.status >= 400 && response.status < 500 && response.status != 429 { return .Ok([]) }
+        break
+    }
+    .Err("robots.txt unavailable")
+}
+
+/// Follows redirects one hop at a time so the network policy, cookie rules and robots.txt apply to every hop.
+/// Cookies are the only credentials sent, and only to the exact host that set them.
+priv fn follow(start: str, s: Session, key: std.crypto.SipKey, obey_robots: bool) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
+    let url = std.url.parse(start) catch { std.Malformed { .. } => return .Err(INVALID_URL) }
+    let cookies = Cookies { key }
+    let robots: Map<str, Vec<RobotsRule>> = Map.new<str, Vec<RobotsRule>>()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        if obey_robots {
+            if (url.scheme != "http" && url.scheme != "https") || !url.userinfo.is_empty() { return .Err(INVALID_URL) }
+            let port = if url.port is .Some(p) { ":$p" } else { "" }
+            let origin = "${url.scheme}://${url.host}$port"
+            if !robots.contains(origin) {
+                let rules = load_robots(s, origin)?
+                robots.insert(origin.clone(), move rules)
+            }
+            if robots.get_view(origin) is .Some(rules) {
+                if !robots_allow(rules, url) { return .Err("blocked by robots.txt") }
+            }
         }
+        let response = send(s, url.href(), cookie_header(cookies, url, wall_seconds()))?
+        for header in response.headers.get_all("Set-Cookie") { store_cookie(mut cookies, url, header, wall_seconds()) }
+        if next_hop(url, response)? is .Some(next) {
+            url = next.clone()
+            continue
+        }
+        if !response.is_ok() { return .Err("HTTP status ${response.status}") }
+        if !is_decoded(response) { return .Err("unsupported content encoding") }
+        let content_type = response.header("Content-Type") ?? ""
+        return .Ok(Page { url: url.href(), status: response.status, content_type, body: response.bytes().to_vec(), cookies: dump_cookies(cookies, wall_seconds()) })
     }
     .Err("too many redirects")
 }
 
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
 pub fn fetch_url(url: str, allow_private: bool, user_agent: str, timeout: u64) -> Result<Page, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    fetch_with_policy(url, allow_private, user_agent, timeout, false)
+}
+
+/// Like `fetch_url`. With `obey_robots`, every hop must also be allowed by its origin's robots.txt.
+pub fn fetch_with_policy(url: str, allow_private: bool, user_agent: str, timeout: u64, obey_robots: bool) -> Result<Page, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if timeout == 0 || timeout > 86_400 { return .Err("timeout must be 1 to 86400 seconds") }
+    let key = std.crypto.SipKey.random() catch { _ => return .Err("random source failed") }
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
     provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
-        follow(url, user_agent, timeout)
+        let session = Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout }
+        follow(url, session, key, obey_robots)
     }
 }
 
@@ -105,12 +177,16 @@ priv fn stub_reply(url: str, status: u16, name: str, value: str) -> http.StubRou
     http.StubRoute { matcher: .Url { url: url.clone() }, reply: .Ok { status, headers: move headers, body: [111, 107] } }
 }
 
+priv fn follow_test(url: str, user_agent: str, obey_robots: bool) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
+    follow(url, Session { user_agent: user_agent.clone(), began: std.sys.Clock.now(), timeout: 1 }, std.crypto.SipKey.from_bytes([1; 16]), obey_robots)
+}
+
 test "redirects resolve each hop, keep the final URL and stop at the limit" {
     let config = http.ClientStubConfig {
         routes: [
             stub_reply("https://a.test/start", 302, "Location", "/d/next")?,
             stub_reply("https://a.test/d/next", 307, "Location", "//b.test/x/end")?,
-            stub_reply("https://b.test/x/end", 200, "Content-Type", "text/html")?,
+            stub_reply("https://b.test/x/end", 202, "Content-Type", "text/html")?,
             stub_reply("https://a.test/loop", 301, "Location", "/loop")?,
             stub_reply("https://a.test/file", 302, "Location", "file:///etc/hosts")?,
             stub_reply("https://a.test/bare", 302, "X-Other", "none")?,
@@ -118,18 +194,19 @@ test "redirects resolve each hop, keep the final URL and stop at the limit" {
         ],
     }
     provide { std.sys.Clock.Fixed, http.Client.Stub(move config) } {
-        match follow("https://a.test/start", "test", 1) {
+        match follow_test("https://a.test/start", "test", false) {
             .Ok(page) => {
                 assert page.url == "https://b.test/x/end"
+                assert page.status == 202
                 assert page.content_type == "text/html"
                 assert page.body == [111, 107]
             },
             .Err(reason) => { assert reason == "" },
         }
-        assert fetch_error_of(follow("https://a.test/loop", "test", 1)) == .Some("too many redirects")
-        assert fetch_error_of(follow("https://a.test/file", "test", 1)) == .Some("redirect to a non-HTTP URL")
-        assert fetch_error_of(follow("https://a.test/bare", "test", 1)) == .Some("HTTP status 302")
-        assert fetch_error_of(follow("https://a.test/br", "test", 1)) == .Some("unsupported content encoding")
-        assert fetch_error_of(follow("https://a.test/start", "bad\nvalue", 1)) == .Some("invalid User-Agent")
+        assert fetch_error_of(follow_test("https://a.test/loop", "test", false)) == .Some("too many redirects")
+        assert fetch_error_of(follow_test("https://a.test/file", "test", false)) == .Some("redirect to a non-HTTP URL")
+        assert fetch_error_of(follow_test("https://a.test/bare", "test", false)) == .Some("HTTP status 302")
+        assert fetch_error_of(follow_test("https://a.test/br", "test", false)) == .Some("unsupported content encoding")
+        assert fetch_error_of(follow_test("https://a.test/start", "bad\nvalue", false)) == .Some("invalid User-Agent")
     }
 }
