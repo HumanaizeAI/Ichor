@@ -17,14 +17,24 @@ constexpr int32_t kTooMany = 6;
 class LibraryCode {
  public:
   v8::MaybeLocal<v8::Script> Compile(v8::Local<v8::Context> context, v8::Local<v8::String> code) {
+#ifdef ICHOR_WEB_CODE
+    return CompileWeb(context, code, true);
+#else
     using Cached = v8::ScriptCompiler::CachedData;
     const Cached* ready = ready_.load(std::memory_order_acquire);
     // The source owns this view, which does not own the bytes.
     v8::ScriptCompiler::Source source(code, ready ? new Cached(ready->data, ready->length) : nullptr);
     return v8::ScriptCompiler::Compile(context, &source,
         ready ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions);
+#endif
   }
-  bool missing() const { return ready_.load(std::memory_order_acquire) == nullptr; }
+  bool missing() const {
+#ifdef ICHOR_WEB_CODE
+    return false;
+#else
+    return ready_.load(std::memory_order_acquire) == nullptr;
+#endif
+  }
   // Call after a page has used `script`, so the functions it needed are compiled.
   void Save(v8::Local<v8::UnboundScript> script) {
     const v8::ScriptCompiler::CachedData* none = nullptr;
@@ -45,6 +55,8 @@ struct Session {
   v8::Global<v8::Context> context;
   v8::Global<v8::Function> command;
   v8::Global<v8::UnboundScript> library;  // Only while library_code is missing.
+  // One thread for each open session, from its first call until it is destroyed.
+  std::optional<Watchdog> watchdog;
 
   explicit Session(uint64_t page) {
     v8::Isolate::CreateParams params;
@@ -54,6 +66,7 @@ struct Session {
     if (iso == nullptr) return;
     host.iso = iso;
     host.page = page;
+    watchdog.emplace(iso);
     v8::Locker lock(iso);
     v8::Isolate::Scope isolate_scope(iso);
     v8::HandleScope handles(iso);
@@ -65,6 +78,7 @@ struct Session {
 
   ~Session() {
     if (host.iso == nullptr) return;
+    watchdog.reset();  // Joins its thread, which must not outlive the isolate.
     {
       v8::Locker lock(host.iso);
       v8::Isolate::Scope isolate_scope(host.iso);
@@ -97,8 +111,8 @@ struct Session {
     v8::Local<v8::Context> here = context.Get(iso);
     v8::Context::Scope context_scope(here);
     v8::TryCatch caught(iso);
-    Watchdog watchdog(iso, timeout_ms);
-    iso->AddNearHeapLimitCallback(Watchdog::NearHeapLimit, &watchdog);
+    watchdog->Arm(timeout_ms);  // The Locker admits one call at a time.
+    iso->AddNearHeapLimitCallback(Watchdog::NearHeapLimit, &*watchdog);
     v8::Local<v8::Value> value;
     bool ok = work(iso, here).ToLocal(&value);
     if (!ok) value = caught.Exception();
@@ -108,7 +122,7 @@ struct Session {
       if (*text) ichor_live_result(host.page, Bytes(*text), text.length());
     }
     iso->RemoveNearHeapLimitCallback(Watchdog::NearHeapLimit, 0);
-    Status limit = watchdog.Finish();
+    Status limit = watchdog->Disarm();
     if (limit == kDone) return ok ? kDone : kThrew;
     iso->CancelTerminateExecution();  // So a late stop does not hit the next command.
     return limit;
@@ -199,6 +213,7 @@ extern "C" int32_t ichor_v8_session_call(uint64_t page, const uint8_t* command, 
 }
 
 // Frees a session once no call uses it. An unknown handle is fine.
-extern "C" void ichor_v8_session_close(uint64_t page) {
-  if (auto session = AllSessions().Remove(page)) session->SaveLibrary();
+extern "C" void ichor_v8_session_close(uint64_t page, uint64_t save_code) {
+  auto session = AllSessions().Remove(page);
+  if (session && save_code) session->SaveLibrary();
 }

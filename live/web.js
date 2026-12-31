@@ -5,9 +5,9 @@
 'use strict';
 const NONE = 0xffffffff;
 const VIRTUAL_MS = 5000; // Timers due later than this after load do not run.
-const wrappers = new Map();
+const wrappers = []; // By index.
 const started = new Set(); // Scripts that ran, or that innerHTML created and so never run.
-const CHANGES = { __proto__: null, insert: true, remove: true, setData: true, setAttr: true, removeAttr: true };
+const CHANGES = { __proto__: null, insert: true, remove: true, setText: true, setData: true, setAttr: true, removeAttr: true };
 let version = 0; // Counts changes to the page.
 const call = (op, a = 0, b = 0, c = NONE, s = '', t = '') => {
   if (CHANGES[op]) version++;
@@ -126,7 +126,7 @@ class EventTarget {
       if (path.at(-1) === document && event.type !== 'load') path.push(window);
     }
     // Outside a shadow tree its host stands for everything in it.
-    const inShadow = shadowsAround(this).length > 0, retargets = inShadow || shadowsAround(related).length > 0;
+    const retargets = hosts.size && (shadowsAround(this).length > 0 || shadowsAround(related).length > 0);
     let targets = null;
     if (retargets) {
       targets = path.map(n => retarget(this, n));
@@ -168,6 +168,8 @@ function inlineHandler(target, type) {
   if (target === window && type === 'error') return null;
   const own = target['on' + type];
   if (typeof own === 'function') return own;
+  // The property getter has already checked for the corresponding attribute.
+  if (own === null && target !== window) return null;
   const element = target === window && type === 'load' ? document.body : target;
   if (handlers.get(element)?.has('on' + type)) return null; // Set to null by the page.
   const code = element instanceof Element ? element.getAttribute('on' + type) : null;
@@ -189,16 +191,16 @@ const defineHandlers = Type => {
       get() {
         const own = handlers.get(this);
         if (own?.has(name)) return own.get(name);
-        const code = this instanceof Element ? this.getAttribute(name) : null;
-        if (code === null) return null;
-        if (!compiled.has(this)) compiled.set(this, new Map());
-        const made = compiled.get(this);
-        if (made.get(name)?.code !== code) {
-          let handler = null;
-          try { handler = new Function('event', code); } catch (e) { report(e); }
-          made.set(name, { code, handler });
-        }
-        return made.get(name).handler;
+        if (!(this instanceof Element)) return null;
+        let made = compiled.get(this);
+        if (made?.has(name)) return made.get(name);
+        const code = this.getAttribute(name);
+        if (!made) compiled.set(this, made = new Map());
+        if (code === null) { made.set(name, null); return null; }
+        let handler = null;
+        try { handler = new Function('event', code); } catch (e) { report(e); }
+        made.set(name, handler);
+        return handler;
       },
       set(value) {
         if (!handlers.has(this)) handlers.set(this, new Map());
@@ -213,7 +215,9 @@ function notify(target, event, capture) {
     const handler = attempt(() => inlineHandler(target, event.type));
     if (handler && attempt(() => handler.call(target, event)) === false) event.preventDefault();
   }
-  for (const l of [...listeners.get(target) ?? []]) {
+  const list = listeners.get(target);
+  if (!list?.length) return;
+  for (const l of list.slice()) {
     if (event.stopped) return;
     if (l.removed || l.type !== event.type || l.capture !== capture) continue;
     if (l.once) target.removeEventListener(l.type, l.callback, l.capture);
@@ -232,12 +236,12 @@ const KEY = Symbol('node');
 let idOf;
 const wrapAs = (id, Type) => {
   const node = new Type(KEY, id);
-  wrappers.set(id, node);
+  wrappers[id] = node;
   return node;
 };
 const wrap = id => {
   if (id === null) return null;
-  const node = wrappers.get(id);
+  const node = wrappers[id];
   if (node) return node;
   const tag = tagOf(id);
   if (tag && foreign) return makeElement(id, spaceOf(id), tag);
@@ -256,7 +260,7 @@ const spaceOf = id => {
     const tag = tagOf(at);
     if (at !== id) {
       if (/^(foreignobject|desc|title|annotation-xml|m[inos]|mtext)$/.test(tag)) return HTML;
-      const known = wrappers.get(at);
+      const known = wrappers[at];
       if (known instanceof Element) return known.namespaceURI === SVG || known.namespaceURI === MATHML ? known.namespaceURI : HTML;
     }
     if (tag === 'svg') return SVG;
@@ -290,7 +294,12 @@ const checkName = (space, name) => {
 // Queries work on indexes and only wrap what they return, because each `dom` call is costly.
 // An index keeps its type for good, so types are remembered: an element's tag or another node's number.
 const types = [];
-const typeOf = id => types[id] ??= call('type', id);
+const typeOf = id => types[id] ?? learnTypes(id);
+// Nodes that were parsed together are mostly read together, so one call brings the types of several.
+const learnTypes = id => {
+  call('types', id).split(' ').forEach((type, i) => { types[id + i] ??= /^\d/.test(type) ? +type : type; });
+  return types[id];
+};
 const tagOf = id => { const type = typeOf(id); return typeof type === 'string' ? type : ''; };
 // Blood replaces lone surrogates, so only a plain tag is sure to be stored as given.
 const PLAIN_TAG = /^[a-z][\w-]*$/;
@@ -303,23 +312,33 @@ const attrOf = (id, name) => {
   const known = classes[id];
   return known !== undefined ? known : classes[id] = call('attr', id, 0, NONE, name);
 };
+const makeNode = (id, type, Type) => { types[id] = type; return wrapAs(id, Type); };
 const parentElementOf = id => { const p = call('parent', id); return p !== null && tagOf(p) ? p : null; };
 const elementFrom = (id, step) => { while (id !== null && !tagOf(id)) id = call(step, id); return id; };
 const besideOf = (id, step) => elementFrom(call(step, id), step);
-const childElementsOf = id => {
-  const found = [];
-  for (let n = elementFrom(call('first', id), 'next'); n !== null; n = besideOf(n, 'next')) found.push(n);
-  return found;
-};
+/** Indexes of all children, in order. */
+const childrenOf = id => { const found = call('children', id); return found === '' ? [] : found.split(' ').map(Number); };
+const childElementsOf = id => childrenOf(id).filter(tagOf);
 const need = node => { if (!(node instanceof Node)) throw new TypeError('argument is not a Node'); return idOf(node); };
-/** Indexes of the elements under `id` with this tag, and with this class unless it is ''. */
-const idsIn = (id, tag = '*', name = '') => {
-  const found = withText('elements', id, tag, name);
+/** Indexes of the elements under `id` with this tag, and with this class unless it is ''. An array
+    given as `parents` receives the index of each one's parent, as text, for comparing only. */
+const idsIn = (id, tag = '*', name = '', parents = null) => {
+  const found = withText(parents ? 'placed' : 'elements', id, tag, name);
   if (found === '') return [];
   const parts = found.split(' ');
-  if (tag !== '*') return parts.map(PLAIN_TAG.test(tag) ? n => { types[n = +n] = tag; return n; } : Number);
-  const ids = []; // Each index is followed by its tag, which saves asking for it later.
-  for (let i = 0; i < parts.length; i += 2) types[ids[i / 2] = +parts[i]] ??= parts[i + 1];
+  const ids = [];
+  const plain = tag !== '*' && PLAIN_TAG.test(tag);
+  let parent;
+  for (let i = 0; i < parts.length;) {
+    if (parents && parts[i][0] === ':') parent = parts[i++];
+    const n = +parts[i++];
+    ids.push(n);
+    if (tag === '*') {
+      const name = parts[i++];
+      types[n] ??= name;
+    } else if (plain) types[n] = tag;
+    if (parents) parents.push(parent);
+  }
   return ids;
 };
 /** The first of idsIn(id, tag, name), or null. */
@@ -389,33 +408,28 @@ class Node extends EventTarget {
   get lastChild() { return wrap(call('last', this.#id)); }
   get previousSibling() { return wrap(call('prev', this.#id)); }
   get nextSibling() { return wrap(call('next', this.#id)); }
-  get childNodes() {
-    const list = new NodeList();
-    for (let n = this.firstChild; n; n = n.nextSibling) list.push(n);
-    return list;
-  }
+  get childNodes() { return listOf(childrenOf(this.#id).map(wrap)); }
   get isConnected() { return topOf(this.#id) === 0; }
   get textContent() { return this === document ? null : call('textContent', this.#id); }
   set textContent(value) {
     if (this === document) return;
-    value = value === null ? '' : `${value}`;
-    const text = value === '' ? null : withText('text', 0, value);
-    this.#clear();
-    if (text !== null) call('insert', this.#id, text);
+    withText('setText', this.#id, value ?? '');
   }
-  #clear() { for (let n; (n = call('first', this.#id)) !== null;) call('remove', n); }
   getRootNode(options) { return wrap(options?.composed ? topOf(this.#id) : call('root', this.#id)); }
   hasChildNodes() { return this.firstChild !== null; }
   contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
   insertBefore(node, before) {
     const id = movable(node);
-    const inserted = node instanceof DocumentFragment ? node.childNodes : [node];
-    for (const root of shadowsAround(this)) {
+    // Blood does not see through shadow roots, so only a page with some needs a walk from here.
+    const inserted = !hosts.size ? null : node instanceof DocumentFragment ? node.childNodes : [node];
+    if (inserted) for (const root of shadowsAround(this)) {
       const host = wrap(hosts.get(root));
       if (inserted.some(n => n.contains(host))) throw new DOMException('a node cannot contain itself', 'HierarchyRequestError');
     }
-    call('insert', this.#id, id, before == null ? NONE : need(before));
-    inserted.forEach(runInserted);
+    const scripts = call('insert', this.#id, id, before == null ? NONE : need(before));
+    if (inserted) inserted.forEach(runInserted);
+    else if (tagOf(id) === 'script') runInserted(node);
+    else if (scripts !== null) scripts.split(' ').map(n => wrap(+n)).forEach(startScript);
     return node;
   }
   appendChild(node) { return this.insertBefore(node, null); }
@@ -465,7 +479,7 @@ class Node extends EventTarget {
   prepend(...nodes) { this.insertBefore(gather(nodes), this.firstChild); }
   replaceChildren(...nodes) {
     const added = gather(nodes);
-    this.#clear();
+    call('setText', this.#id); // Removes every child.
     this.insertBefore(added, null);
   }
   get children() { return listOf(childElementsOf(this.#id).map(wrap)); }
@@ -579,7 +593,7 @@ function attach(host, init) {
   if (shadows.has(host)) throw new DOMException('this element already has a shadow root', 'NotSupportedError');
   const id = call('fragment');
   const root = new ShadowRoot(KEY, id, settings);
-  wrappers.set(id, root);
+  wrappers[id] = root;
   hosts.set(id, host);
   shadows.set(host, root);
   if (settings.mode === 'closed') closed.add(id);
@@ -692,6 +706,17 @@ const parseInto = (element, html) => {
   elementsIn(idOf(fragment), 'script').forEach(s => started.add(idOf(s)));
   return fragment;
 };
+// Pages use few different names, so each is checked and changed to lowercase once.
+const attributeNames = new Map();
+const attributeName = given => {
+  const known = attributeNames.get(given);
+  if (known !== undefined) return known;
+  if (!/^[^\s"'<>/=\0]+$/.test(given)) throw new DOMException('invalid attribute name', 'InvalidCharacterError');
+  const name = lower(given);
+  if (attributeNames.size < 1000) attributeNames.set(given, name);
+  return name;
+};
+const plainTags = new Map(); // The lowercase form of each plain tag given to createElement.
 let nameElement, givenName, attributeSpace;
 class Element extends Node {
   #classList; #style; #dataset;
@@ -713,17 +738,16 @@ class Element extends Node {
   get namespaceURI() { return this.#space; }
   getAttribute(name) { return attrOf(idOf(this), lower(name)); }
   setAttribute(name, value) {
-    if (!/^[^\s"'<>/=\0]+$/.test(name)) throw new DOMException('invalid attribute name', 'InvalidCharacterError');
-    name = lower(name);
+    name = attributeName(`${name}`);
     value = `${value}`; // This can run page code, so it comes before the cached class is dropped.
     if (name === 'class') classes[idOf(this)] = undefined;
-    if (name.startsWith('on')) handlers.get(this)?.delete(name);
+    if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
     call('setAttr', idOf(this), 0, NONE, name, value);
   }
   removeAttribute(name) {
     name = lower(name);
     if (name === 'class') classes[idOf(this)] = undefined;
-    if (name.startsWith('on')) handlers.get(this)?.delete(name);
+    if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
     this.#spaces?.delete(name);
     call('removeAttr', idOf(this), 0, NONE, name);
   }
@@ -941,8 +965,17 @@ class Document extends Node {
   getElementById(id) { return wrap(withText('byId', 0, id)); }
   getElementsByName(name) { return listOf(elementsIn(0).filter(e => e.getAttribute('name') === `${name}`)); }
   createElement(tag) {
+    tag = `${tag}`;
+    const known = plainTags.get(tag);
+    if (known !== undefined) {
+      const id = call('element', 0, 0, NONE, known.name);
+      types[id] = known.name;
+      return wrapAs(id, known.Type);
+    }
+    const given = tag;
     if (!/^[A-Za-z][^\s/>\0]*$/.test(tag)) throw new DOMException('invalid tag name', 'InvalidCharacterError');
     tag = lower(tag);
+    if (PLAIN_TAG.test(tag) && plainTags.size < 1000) plainTags.set(given, { name: tag, Type: ELEMENTS[tag] ?? HTMLElement });
     return makeElement(learnTag(withText('element', 0, tag), tag), HTML, tag);
   }
   createElementNS(space, name) {
@@ -951,9 +984,9 @@ class Document extends Node {
     const tag = lower(name);
     return makeElement(learnTag(withText('element', 0, tag), tag), space, name);
   }
-  createTextNode(text) { return wrapAs(withText('text', 0, text), Text); }
-  createComment(text) { return wrapAs(withText('comment', 0, text), Comment); }
-  createDocumentFragment() { return wrapAs(call('fragment'), DocumentFragment); }
+  createTextNode(text) { return makeNode(withText('text', 0, text), 3, Text); }
+  createComment(text) { return makeNode(withText('comment', 0, text), 8, Comment); }
+  createDocumentFragment() { return makeNode(call('fragment'), 11, DocumentFragment); }
   importNode(node, deep) { return node.cloneNode(deep); }
   createEvent() { throw new DOMException('use the Event constructor', 'NotSupportedError'); }
 }
@@ -1117,21 +1150,23 @@ function select(root, selector, first) {
   const last = list[0].at(-1);
   // Only elements with the last step's tag and class can match, so ask Blood for just those.
   const one = list.length === 1 ? list[0] : null;
-  const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name) : idsIn(idOf(root));
   // idsIn already checked the last tag and class. For child and descendant
   // selectors the remaining answer is identical for siblings in this query.
   const byParent = one && !last.tests.length && (last.link === ' ' || last.link === '>');
+  const parents = byParent ? [] : null;
+  const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name, parents) : idsIn(idOf(root));
   let previous, matches;
-  for (const id of ids) {
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
     if (byParent) {
-      const parent = call('parent', id);
+      const parent = parents[i];
       if (parent !== previous) {
         previous = parent;
         matches = matchesFrom(id, one, one.length - 1, null, true);
       }
       if (!matches) continue;
     } else if (!(one ? matchesFrom(id, one, one.length - 1, null, true) : matchesAny(id, list))) continue;
-    found.push(wrap(id));
+    found[found.length] = wrappers[id] ?? wrap(id);
     if (first) break;
   }
   return found;
@@ -1144,6 +1179,8 @@ let scriptNumber = 0;
 let loadScript = null; // How live/session.js loads an external script. Without it none are loaded.
 function startScript(element) {
   const id = idOf(element);
+  // Other namespaces can have elements with this name that hold no script.
+  if (!(element instanceof HTMLScriptElement || element instanceof SVGScriptElement)) return;
   if (started.has(id) || !element.isConnected) return;
   const type = element.getAttribute('type') ?? '';
   if (loadScript && element instanceof HTMLScriptElement && element.hasAttribute('src') && CLASSIC.test(type)) {

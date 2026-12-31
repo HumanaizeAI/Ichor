@@ -29,7 +29,8 @@ pub struct Page {
     status: u16 = 0
     content_type: str = ""
     body: Vec<u8>
-    /// JSON array of every cookie the fetch stored. It holds secrets, so never log it.
+    /// JSON array of every cookie the fetch stored, or "[]" when the caller holds them, as in `fetch_with_cookies`.
+    /// It holds secrets, so never log it.
     cookies: str = "[]"
 }
 
@@ -44,6 +45,8 @@ priv struct Session {
     timeout: u64
     /// Return an error page such as a 404 instead of failing.
     any_status: bool = false
+    /// Fill `Page.cookies`. A long session would otherwise list all its cookies on every fetch.
+    list_cookies: bool = true
     /// Headers from the client, already checked. They may hold credentials.
     headers: Vec<(str, str)> = []
 }
@@ -66,11 +69,38 @@ priv fn send(s: Session, url: str, cookie: Option<str>, extra: bool = false) -> 
     if cookie is .Some(value) {
         request = try { (move request).with_header("Cookie", value)? } catch { _ => return .Err("invalid cookie") }
     }
-    let result: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+    let result: Result<http.ClientResponse, http.ClientError> = try receive(request)
     match move result {
         .Ok(response) => .Ok(move response),
         .Err(e) => .Err(fetch_error(e)),
     }
+}
+
+/// Like `http.Client.execute`, but asks for the rest of the body at once. The client already holds the whole
+/// body, and `execute` copies it out 16 KiB at a time.
+priv fn receive(request: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    let opened = http.Client.open(request)?
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    let limit = request.max_response_bytes
+    let body: Vec<u8> = []
+    errdefer std.crypto.Wipe.wipe_in_place(mut body)
+    loop {
+        // One byte more than fits shows that a body is too large.
+        let chunk = http.Client.read_body(mut handle, limit - body.len() + 1)?
+        let http.ClientBodyChunk { data, done } = move chunk
+        defer std.crypto.Wipe.wipe_in_place(mut data)
+        let seen = body.len() + data.len()
+        if seen > limit {
+            fail http.ClientError.Response {
+                method: request.method, url: request.url.clone(), status, headers: move headers, body: [],
+                kind: http.ResponseError.BodyTooLarge { seen, max: limit },
+            }
+        }
+        if body.is_empty() { std.crypto.Wipe.wipe_transfer(mut data, mut body) } else { body.push_bytes(data) }
+        if done { break }
+    }
+    http.ClientResponse { status, headers: move headers, body: move body, method: request.method, url: request.url.clone() }
 }
 
 /// The next URL when `response` redirects, or `None` when it is final.
@@ -138,7 +168,8 @@ priv fn follow(start: str, s: Session, mut cookies: Cookies, obey_robots: bool) 
         if !response.is_ok() && !s.any_status { return .Err("HTTP status ${response.status}") }
         if !is_decoded(response) { return .Err("unsupported content encoding") }
         let content_type = response.header("Content-Type") ?? ""
-        return .Ok(Page { url: url.href(), status: response.status, content_type, body: response.bytes().to_vec(), cookies: dump_cookies(cookies, wall_seconds()) })
+        let listed = if s.list_cookies { dump_cookies(cookies, wall_seconds()) } else { "[]" }
+        return .Ok(Page { url: url.href(), status: response.status, content_type, body: std.mem.take(mut response.body), cookies: listed })
     }
     .Err("too many redirects")
 }
@@ -179,7 +210,7 @@ priv fn fetch_page(url: str, allow_private: bool, user_agent: str, timeout: u64,
 priv fn fetch_with_cookies(url: str, allow_private: bool, agent: str, timeout: u64, mut cookies: Cookies, headers: Vec<(str, str)> = []) -> Result<Page, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     check_headers(headers)?
-    let session = Session { user_agent: agent.clone(), began: std.sys.Clock.now(), timeout, headers: headers.clone() }
+    let session = Session { user_agent: agent.clone(), began: std.sys.Clock.now(), timeout, list_cookies: false, headers: headers.clone() }
     fetch_in_session(url, allow_private, session, false, mut cookies)
 }
 

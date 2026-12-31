@@ -34,8 +34,9 @@ static:
 	python3 scripts/gate.py
 
 # Offline checks of the automation benchmarks. NODE_PATH is unset because they may use only Node's own modules.
-bench-self-test: $(SELF_TESTS) benchmarks/losses.py
+bench-self-test: $(SELF_TESTS) benchmarks/losses.py benchmarks/peers.py
 	python3 benchmarks/losses.py --self-test
+	python3 benchmarks/peers.py --self-test
 	@node -e 'process.exit(parseInt(process.versions.node) < 22 ? 1 : 0)' || { echo "benchmark self-tests need Node 22 or later on PATH" >&2; exit 1; }
 	@for file in $(SELF_TESTS); do echo "== $$file --self-test"; env -u NODE_PATH node $$file --self-test || exit 1; done
 

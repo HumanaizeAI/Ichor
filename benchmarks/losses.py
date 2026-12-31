@@ -226,7 +226,7 @@ def inventory(folder):
     report = dict(inputs={}, losses=[], other=[], failures=[], unmeasured=[], diagnostics=[], summary_only=[],
                   profile_losses=[], profile_other=[])
     seen = {}
-    for path in sorted([*folder.glob("*.json"), *folder.glob("profiles/*.json")]):
+    for path in sorted([*folder.glob("*.json"), *folder.glob("profiles/*.json"), *folder.glob("catalog/*.json")]):
         name = path.relative_to(folder).as_posix()
         raw = path.read_bytes()
         data = json.loads(raw)
@@ -263,10 +263,10 @@ def inventory(folder):
         "Positive raw median(Ichor) minus median(peer) in ms is an observed loss, even when the interval spans zero.",
         f"Deterministic {DRAWS}-draw percentile bootstrap, seeded by file/task/peer. Resample rounds jointly for paired trials.",
         "Playwright and browser suites ran in engine blocks. Independent resampling cannot correct order bias or shared-process drift.",
-        "Intervals are descriptive, especially with five obstacle trials. No multiple-comparison correction. p95 uses nearest rank.",
+        "Intervals are descriptive, especially with small samples. No multiple-comparison correction. p95 uses nearest rank.",
         "Compare within files only. Separate builds by hash. Byte-identical files count once. Timings exclude incomplete rows.",
         "Obstacle includes shutdown. Browser warm rows exclude startup. Playwright phases overlap the total and medians do not add.",
-        "Playwright Chromium uses a pipe, other engines use WebSocket. Chrome and Playwright have distinct obstacle wait policies.",
+        "Chromium uses a pipe by default. Chromium CDP and both other engines use WebSockets. Chrome and Playwright have distinct obstacle wait policies.",
         "Runtime times through last output, stdin versus file URL. Timer clocks differ. Exit medians lack raw exit samples.",
         "CPU and fixture server times are diagnostic and not additive. Render checks valid PNGs, not pixel equivalence.",
         "Profiles are separate runs. Cold measures request and output boundaries. Framework and runtime increments subtract controls and can be negative.",

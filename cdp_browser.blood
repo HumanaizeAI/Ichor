@@ -147,16 +147,17 @@ priv fn browser_parse(source: str, url: str) -> Result<(str, html.Tree, str), st
 }
 
 /// Turns a response into a document. Other text is wrapped the way browsers show it.
-priv fn browser_doc(page: Page, loader: str) -> Result<BrowserDoc, str> {
+/// HTML of a `scripted` page is left out, because `browser_start` replaces it with what its scripts made of it.
+priv fn browser_doc(page: Page, loader: str, scripted: bool = false) -> Result<BrowserDoc, str> {
     let kind = std.text.ascii_lower_str((page.content_type.split(";"))[0]).trim()
     let markup = kind.is_empty() || kind.contains("html") || kind.contains("xml")
     if !markup && !kind.starts_with("text/") && !kind.contains("json") && !kind.contains("javascript") {
         return .Err("page is not text")
     }
-    let source = match decode(page.body, page.content_type) {
+    let source = if scripted && (kind.is_empty() || kind.contains("html")) { BROWSER_BLANK.clone() } else { match decode(page.body, page.content_type) {
         .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
         .Err(reason) => return .Err(reason.clone()),
-    }
+    } }
     let (output, tree, title) = browser_parse(source, page.url)?
     .Ok(BrowserDoc {
         url: page.url.clone(), kind: if kind.is_empty() { "text/html" } else { kind }, sent: page.content_type.clone(), title, status: page.status, bytes: page.body.len(), body: if page.status == 0 { [] } else { page.body.clone() }, html: output, tree, loader: loader.clone(),
@@ -323,7 +324,7 @@ priv fn browser_fetch(store: view std.sync.Mutex<BrowserState>, context: str, ur
         fetch_url(parsed.href(), policy.allow_private, policy.agent, timeout)
     }
     match fetched {
-        .Ok(page) => match move browser_doc(page, loader) {
+        .Ok(page) => match move browser_doc(page, loader, browser_trusts(policy, page.url)) {
             .Ok(doc) => browser_start(move doc, page, policy),
             .Err(reason) => .Err(reason),
         },

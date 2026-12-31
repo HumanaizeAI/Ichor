@@ -118,13 +118,14 @@ function binaryVersion(binary) {
 
 // Playwright's executablePath() names full Chromium, but launch() uses the headless shell.
 // Pin the file on spawn in case a rebuild replaces it. Read it only after shutdown.
-async function withFingerprint(relative, run) {
+async function withFingerprint(relative, run, launched = () => {}) {
   const launches = channel("child_process");
   let file;
   function observe({ process: child }) {
     child.once("spawn", () => {
       if (relative ? child.spawnfile !== path.join(ROOT, relative)
                    : !child.spawnargs.includes("--remote-debugging-pipe")) return;
+      launched(child.spawnfile, child.spawnargs.slice(1));
       if (file !== undefined) fs.closeSync(file);
       try { file = fs.openSync(child.spawnfile, "r"); }
       catch { file = undefined; } // Let the browser shut down before failing the report.
@@ -157,7 +158,13 @@ function killServer(pid) {
 process.once("SIGINT", () => process.exit(130));
 process.once("SIGTERM", () => process.exit(143));
 
-async function start(state, chromium, engine, binary, origin) {
+// Replay the exact headless-shell executable and launch flags on a fresh profile.
+function socketArgs(flags, port, home) {
+  return flags.map(arg => arg === "--remote-debugging-pipe" ? "--remote-debugging-port=" + port :
+    arg.startsWith("--user-data-dir=") ? "--user-data-dir=" + path.join(home, "profile") : arg);
+}
+
+async function start(state, chromium, engine, binary, origin, flags) {
   if (!binary) {
     state.browser = await chromium.launch({ headless: true, timeout: LIMIT.startup - 1000 });
   } else {
@@ -166,7 +173,7 @@ async function start(state, chromium, engine, binary, origin) {
     const args = ["serve", "--port", String(port), "--allow-private-network"];
     if (engine === "Ichor") args.push("--trusted-origin", origin);
     const home = state.home = fs.mkdtempSync(path.join(os.tmpdir(), "pw-bench-"));
-    const child = spawn(binary, args, {
+    const child = spawn(binary, flags ? socketArgs(flags, port, home) : args, {
       cwd: home, detached: true, stdio: "ignore",
       env: { PATH: process.env.PATH, HOME: home, TMPDIR: home },
     });
@@ -286,12 +293,12 @@ function tracePhases(state, counts) {
   return () => { connection._protocolLogger = previous; };
 }
 
-async function benchmark(chromium, engine, relative, origin, runs, trace = false) {
+async function benchmark(chromium, engine, relative, origin, runs, trace = false, flags) {
   const binary = relative ? path.join(ROOT, relative) : null;
   const record = {
     engine,
     transport: binary ? "connectOverCDP (WebSocket)" : "launch (pipe)",
-    binary: relative ?? "playwright-bundled-chromium",
+    binary: flags ? "playwright-bundled-chromium" : relative ?? "playwright-bundled-chromium",
     binary_version: binary ? binaryVersion(binary) : null,
     browser_version: null,
     outcome: "failed",
@@ -303,7 +310,7 @@ async function benchmark(chromium, engine, relative, origin, runs, trace = false
   let untrace;
 
   try {
-    const page = await bounded(start(state, chromium, engine, binary, origin), LIMIT.startup);
+    const page = await bounded(start(state, chromium, engine, binary, origin, flags), LIMIT.startup);
     if (trace) {
       state.phase = "trace";
       record.cdp_counts = [];
@@ -365,6 +372,8 @@ async function selfTest() {
   assert.equal(series([2]).p95_ms, 2);
 
   // Verify both launch paths with a disposable stand-in, without starting a browser.
+  assert.deepEqual(socketArgs(["--headless", "--user-data-dir=/old", "--remote-debugging-pipe"], 1234, "/new"),
+    ["--headless", "--user-data-dir=/new/profile", "--remote-debugging-port=1234"]);
   const echo = "/bin/echo";
   const expected = createHash("sha256").update(fs.readFileSync(echo)).digest("hex");
   for (const relative of [null, path.relative(ROOT, echo)]) {
@@ -478,8 +487,17 @@ async function main() {
   try {
     const port = await bounded(listen(server), LIMIT.startup);
     const origin = `http://${HOST}:${port}`;
-    for (const [engine, binary] of ENGINES) {
-      const record = await withFingerprint(binary, () => benchmark(chromium, engine, binary, origin, options.runs, options.trace));
+    const engines = [...ENGINES];
+    let pipeHash;
+    for (const [engine, binary, flags] of engines) {
+      const record = await withFingerprint(binary,
+        () => benchmark(chromium, engine, binary, origin, options.runs, options.trace, flags),
+        (file, args) => {
+          if (!binary) engines.push(["Chromium CDP", path.relative(ROOT, file), args]);
+        });
+      if (!binary) pipeHash = record.binary_sha256;
+      if (flags && record.binary_sha256 !== pipeHash) throw new Error("Different Chromium executables");
+      if (record.outcome !== "passed") process.exitCode = 1;
       report.engines.push(record);
       if (record.cleanup_failed) {
         process.exitCode = 1;

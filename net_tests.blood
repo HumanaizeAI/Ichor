@@ -147,3 +147,78 @@ test "robots requests keep the private network block" {
         assert outcome(fetch_with_policy("http://127.0.0.1/", false, "test", 1, true)).contains("private network blocked")
     }
 }
+
+/// Refuses small reads, which would copy a body that is already in memory piece by piece.
+priv layer WholeReads: http.Client needs { http.Client } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if max_bytes <= MAX_PAGE_BYTES { fail http.invalid_body_handle_error(http.Method.Get, "", "small read") }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    ..
+}
+
+test "a body in memory is taken with one read, up to exactly 8 MiB" {
+    let full = Vec.filled<u8>(MAX_PAGE_BYTES, 97).into_str_lossy()
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("https://a.test/start", 302, [("Location", "/full")], "moved")?,
+            reply("https://a.test/full", 200, [], full)?,
+            reply("https://a.test/over", 200, [], "${full}b")?,
+            reply("https://a.test/empty", 200, [], "")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), WholeReads } {
+        match follow_test("https://a.test/start", "test", false) {
+            .Ok(page) => { assert page.url == "https://a.test/full" && page.body == std.bytes.of_str(full) },
+            .Err(reason) => { assert reason == "" },
+        }
+        assert outcome(follow_test("https://a.test/over", "test", false)) == "error: response exceeds 8 MiB"
+        assert outcome(follow_test("https://a.test/empty", "test", false)) == "https://a.test/empty"
+    }
+}
+
+test "a body that arrives in pieces keeps its order and its limit" {
+    let text = "0123456789abcdef"
+    let full = Vec.filled<u8>(MAX_PAGE_BYTES, 97).into_str_lossy()
+    let config = http.ClientStubConfig {
+        chunk_size: 5,
+        routes: [reply("https://a.test/", 200, [], text)?],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config) } {
+        match follow_test("https://a.test/", "test", false) {
+            .Ok(page) => { assert page.body == std.bytes.of_str(text) },
+            .Err(reason) => { assert reason == "" },
+        }
+    }
+    let large = http.ClientStubConfig {
+        chunk_size: 3 * 1024 * 1024,
+        routes: [reply("https://a.test/full", 200, [], full)?, reply("https://a.test/over", 200, [], "${full}b")?],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move large) } {
+        match follow_test("https://a.test/full", "test", false) {
+            .Ok(page) => { assert page.body == std.bytes.of_str(full) },
+            .Err(reason) => { assert reason == "" },
+        }
+        assert outcome(follow_test("https://a.test/over", "test", false)) == "error: response exceeds 8 MiB"
+    }
+}
+
+test "a session keeps its cookies without listing them on every page" {
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("https://a.test/in#", 200, [("Set-Cookie", "sid=1; Path=/")], "ok")?,
+            reply("https://a.test/next#sid=1", 200, [], "ok")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), CookieInUrl } {
+        let c = test_cookies()
+        let s = Session { user_agent: "test", began: 0, timeout: 1, list_cookies: false }
+        for url in ["https://a.test/in", "https://a.test/next"] {
+            match follow(url, s, mut c, false) {
+                .Ok(page) => { assert page.url == url && page.cookies == "[]" },
+                .Err(reason) => { assert reason == "" },
+            }
+        }
+        assert dump_cookies(c, 0).contains("\"sid\"")
+    }
+}

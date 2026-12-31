@@ -5,7 +5,7 @@ pub shareable extern service V8 {
     fn run(web: [u8], url: [u8], expression: [u8], page: u64, timeout_ms: u64) -> i32 = "ichor_v8_run"
     fn session_open(web: [u8], url: [u8], page: u64, timeout_ms: u64) -> i32 = "ichor_v8_session_open"
     fn session_call(page: u64, command: [u8], timeout_ms: u64) -> i32 = "ichor_v8_session_call"
-    fn session_close(page: u64) = "ichor_v8_session_close"
+    fn session_close(page: u64, save_code: u64) = "ichor_v8_session_close"
 }
 
 /// Runs the inline scripts of a trusted page, then `expression` when it is not empty.
@@ -14,7 +14,7 @@ pub fn run_live(source: str, url: str, expression: str, timeout_ms: u64) -> Resu
     let tree = parse_html(source) catch { e => return .Err("HTML parse failed: $e") }
     let page = std.hot.box_new<LiveDom>(LiveDom.from_page(move tree))
     let status = V8.run(
-        std.bytes.of_str(LIVE_WEB_JS), std.bytes.of_str(url), std.bytes.of_str(expression), page, timeout_ms,
+        std.bytes.of_str(LIVE_EVAL_JS), std.bytes.of_str(url), std.bytes.of_str(expression), page, timeout_ms,
     )
     let after = std.hot.box_into_inner<LiveDom>(page)
     if status != 0 { return .Err(live_error(status, after.result, timeout_ms)) }

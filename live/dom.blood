@@ -193,17 +193,68 @@ priv fn has_token(text: str, token: str) -> bool {
     false
 }
 
+/// Removes every child scripts can see and adds `text`, unless it is empty.
+priv fn LiveDom.set_text(mut d: LiveDom, id: u64, text: str) {
+    let at = d.nodes[id].first
+    if at != NIL && d.nodes[at].kind == .Fragment { at = d.nodes[at].next }
+    while at != NIL {
+        let next = d.nodes[at].next
+        d.unlink(at)
+        at = next
+    }
+    if text.is_empty() { return }
+    let made = d.add(.Text, "", text)
+    d.link(id, made, NIL)
+}
+
+/// The ids of the children scripts can see, with spaces between.
+priv fn LiveDom.children(d: LiveDom, id: u64) -> str {
+    let out = ""
+    let at = d.nodes[id].first
+    if at != NIL && d.nodes[at].kind == .Fragment { at = d.nodes[at].next }
+    while at != NIL {
+        if !out.is_empty() { out.push(" ") }
+        std.text.push_u64(mut out, at)
+        at = d.nodes[at].next
+    }
+    out
+}
+
+/// The tag of each element, or the kind of any other node, for up to 64 ids from `from` on.
+/// A tag never has a space or starts with a digit.
+priv fn LiveDom.types(d: LiveDom, from: u64) -> str {
+    let out = ""
+    let end = if d.nodes.len() - from > 64 { from + 64 } else { d.nodes.len() }
+    for id in from..end {
+        if id != from { out.push(" ") }
+        if d.nodes[id].kind == .Element {
+            out.push(d.nodes[id].tag)
+        } else {
+            std.text.push_u64(mut out, node_type(d.nodes[id].kind))
+        }
+    }
+    out
+}
+
 /// The elements under `root` with this tag, or all of them for "*". A `class` that is not empty
 /// keeps only elements with that class. Gives their ids, each followed by its tag for "*", with
-/// spaces between, because no tag has a space. `once` stops at the first element.
-priv fn LiveDom.elements(d: LiveDom, root: u64, tag: str, class: str, once: bool) -> str {
+/// spaces between, because no tag has a space. `once` stops at the first element, and `placed`
+/// prefixes each run of siblings with a colon and their parent's id.
+priv fn LiveDom.elements(d: LiveDom, root: u64, tag: str, class: str, once: bool, placed: bool) -> str {
     let out = ""
     let any = tag == "*"
+    let previous = NIL
     let at = d.step(root, root, false)
     while at != NIL {
         let kind = d.nodes[at].kind
         if kind == .Element && (any || d.nodes[at].tag == tag) && (class.is_empty() || d.has_class(at, class)) {
             if !out.is_empty() { out.push(" ") }
+            if placed && previous != d.nodes[at].parent {
+                previous = d.nodes[at].parent
+                out.push(":")
+                std.text.push_u64(mut out, previous)
+                out.push(" ")
+            }
             std.text.push_u64(mut out, at)
             if any {
                 out.push(" ")
@@ -304,30 +355,36 @@ priv fn LiveDom.duplicate(mut d: LiveDom, root: u64, deep: bool) -> u64 {
     made.lookup(root) ?? NIL
 }
 
+/// Moves `id` under `parent`. Gives the ids of the scripts below `id` when they are now in the
+/// document, because those may have to run.
 priv fn LiveDom.insert(mut d: LiveDom, parent: u64, id: u64, before: u64) -> LiveReply {
     if !(d.nodes[parent].kind is .Document | .Element | .Fragment) || d.nodes[id].kind == .Document {
         return .Fail("HierarchyRequestError: this node cannot be inserted here")
     }
     let up = parent
+    let top = parent
     while up != NIL {
         if up == id { return .Fail("HierarchyRequestError: a node cannot contain itself") }
+        top = up
         up = d.nodes[up].parent
     }
     if before != NIL && d.nodes[before].parent != parent {
         return .Fail("NotFoundError: the reference node is not a child of this node")
     }
+    let scripts = if top == 0 && d.nodes[id].first != NIL { d.elements(id, "script", "", false, false) } else { "" }
+    let reply: LiveReply = if scripts.is_empty() { .Null } else { .Text(scripts) }
     if d.nodes[id].kind == .Fragment {
         while d.nodes[id].first != NIL {
             let child = d.nodes[id].first
             d.unlink(child)
             d.link(parent, child, before)
         }
-        return .Null
+        return reply
     }
     let place = if before == id { d.nodes[id].next } else { before }
     d.unlink(id)
     d.link(parent, id, place)
-    .Null
+    reply
 }
 
 /// A neighbour as scripts see it. Template contents are not a child or a parent.
@@ -363,8 +420,7 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
         "content" => .Node(d.content(a)),
         "clone" => .Node(d.duplicate(a, b == 1)),
         "kind" => .Node(node_type(d.nodes[a].kind)),
-        // Both in one call: the tag of an element, or the kind of any other node.
-        "type" => if d.nodes[a].kind == .Element { .Text(d.nodes[a].tag.clone()) } else { .Node(node_type(d.nodes[a].kind)) },
+        "types" => .Text(d.types(a)),
         "tag" => .Text(d.nodes[a].tag.clone()),
         "parent" => {
             let up = d.nodes[a].parent
@@ -380,6 +436,7 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
             let id = d.nodes[a].first
             if id != NIL && d.nodes[id].kind == .Fragment { d.seen(d.nodes[id].next) } else { d.seen(id) }
         },
+        "children" => .Text(d.children(a)),
         "last" => d.seen(d.nodes[a].last),
         "prev" => d.seen(d.nodes[a].prev),
         "next" => d.seen(d.nodes[a].next),
@@ -394,11 +451,16 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
             d.nodes[a].text = s.clone()
             .Null
         },
+        "setText" => {
+            d.set_text(a, s)
+            .Null
+        },
         "textContent" => .Text(d.text(a)),
         "inner" => .Text(d.html(a, false)),
         "outer" => .Text(d.html(a, true)),
-        "elements" => .Text(d.elements(a, s, t, false)),
-        "find" => .Text(d.elements(a, s, t, true)),
+        "elements" => .Text(d.elements(a, s, t, false, false)),
+        "placed" => .Text(d.elements(a, s, t, false, true)),
+        "find" => .Text(d.elements(a, s, t, true, false)),
         "byId" => d.by_id(a, s),
         "attr" => if d.attr(a, s) is .Some(i) { .Text(d.nodes[a].attrs[i].value.clone()) } else { .Null },
         "setAttr" => {

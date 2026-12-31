@@ -134,7 +134,7 @@ priv fn mcp_tab_close(mut s: McpSession, args: std.json.Value) -> Result<str, st
 /// Takes over the HTML that a page's scripts left.
 priv fn mcp_replace(mut tab: McpTab, source: str) -> Result<(), str> {
     if source == tab.page.source { return .Ok(()) }
-    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    let tree = mcp_parse_tree(source)?
     tab.page.title = mcp_short((tree.title() ?? "").to_owned(), 4096)
     tab.page.source = source.clone()
     tab.parsed = .Some(mcp_view(move tree))

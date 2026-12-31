@@ -39,8 +39,8 @@ def compare(group, count, series, title):
 
 gaps = []
 body = "".join([compare(gaps, 31, browser["rows"], "Browser commands over CDP"),
-                compare(gaps, 31, form["engines"], "Playwright automation"),
-                compare(gaps, 5, cold["rows"], "Cold page loads and HTML output"),
+                compare(gaps, form["runs"], form["engines"], "Playwright automation"),
+                compare(gaps, cold["runs"], cold["rows"], "Cold page loads and HTML output"),
                 compare(gaps, 31, runtime["rows"], "JavaScript from a fresh process")])
 print("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Ichor and Obscura | Matched browser tasks</title>

@@ -31,8 +31,8 @@ pub fn live_step_for(handle: u64, source: str, url: str, command: str, allow_pri
 }
 
 /// Ends a session. An unknown handle is ignored.
-pub fn live_close(handle: u64) needs { V8 } {
-    V8.session_close(handle)
+pub fn live_close(handle: u64, save_code: bool = true) needs { V8 } {
+    V8.session_close(handle, if save_code { 1 } else { 0 })
     let _ = std.hot.try_box_drop<LiveDom>(handle)
 }
 
@@ -70,7 +70,16 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
         for request in reply.requests { waiting.push(request.clone()) }
         if answered == waiting.len() {
             if !failed.is_empty() { return .Err(failed) }
-            return .Ok(LiveUpdate { handle: page, html: reply.html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news })
+            // The DOM already lives in Blood. Serialize only the final version,
+            // without copying it to JavaScript and parsing it back out of JSON.
+            let html = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| {
+                if d.version != reply.version {
+                    d.sent = "<!DOCTYPE html>\n${d.html(0, false)}"
+                    d.version = reply.version.clone()
+                }
+                d.sent.clone()
+            }) ?? ""
+            return .Ok(LiveUpdate { handle: page, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news })
         }
         let request = waiting[answered].clone()
         answered += 1
@@ -105,7 +114,7 @@ priv struct LiveRequest {
 priv struct LiveAnswer {
     value: str
     error: str = ""
-    html: str = ""
+    version: str
     navigate: str = ""
     waiting: bool = false
     timer: Option<u64> = .None
@@ -113,32 +122,23 @@ priv struct LiveAnswer {
     requests: Vec<LiveRequest> = []
 }
 
-/// One call into the page. The reply leaves `html` out while the document is unchanged.
+/// One call into the page. The reply carries the DOM version.
 priv fn live_call(page: u64, command: str, end: u64, limit: u64) -> Result<LiveAnswer, str> needs { V8, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let left = if now < end { (end - now) / 1_000_000 + 1 } else { 1 }
-    let known = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.version.clone()) ?? "null"
-    let status = V8.session_call(page, std.bytes.of_str("{\"known\":$known,${command[1..command.len()]}"), left)
+    let status = V8.session_call(page, std.bytes.of_str(command), left)
     let text = live_text(page)
     if status != 0 { return .Err(live_error(status, text, limit)) }
-    let (answer, version) = live_answer(text) catch { std.json.Bad => return .Err("the page session sent a bad reply") }
-    if answer.html.is_empty() {
-        answer.html = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.sent.clone()) ?? ""
-    } else {
-        let _ = std.hot.try_with_box_mut<LiveDom, ()>(page, |mut d| {
-            d.sent = answer.html.clone()
-            d.version = version.clone()
-        })
-    }
+    let answer = live_answer(text) catch { std.json.Bad => return .Err("the page session sent a bad reply") }
     .Ok(answer)
 }
 
-priv fn live_answer(text: str) -> (LiveAnswer, str) fails { std.json.Bad } {
+priv fn live_answer(text: str) -> LiveAnswer fails { std.json.Bad } {
     let root = std.json.Cursor.new(std.bytes.of_str(text))
     let answer = LiveAnswer {
         value: if root.str_or("type", "")? == "undefined" { "" } else { live_raw(root, "value")? },
         error: root.opt_str("error")? ?? "",
-        html: root.opt_str("html")? ?? "",
+        version: live_raw(root, "version")?,
         navigate: root.opt_str("navigate")? ?? "",
         waiting: live_raw(root, "waiting")? == "true",
     }
@@ -156,7 +156,7 @@ priv fn live_answer(text: str) -> (LiveAnswer, str) fails { std.json.Bad } {
             answer.requests.push(move request)
         }
     }
-    (answer, live_raw(root, "version")?)
+    answer
 }
 
 /// The JSON text of one field, "null" when it is absent.

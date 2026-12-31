@@ -56,6 +56,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"ok")
             return
+        if self.path == "/timeout":
+            # The client disconnects before cleanup releases this handler.
+            self.server.release.wait(10)
+            return
         if self.path == "/slow":
             self.server.release.wait(10)
         if self.path == "/redirect":
@@ -1105,7 +1109,7 @@ class WebDriverServerTests(ServerCase):
         path = self.session({"alwaysMatch": {"timeouts": {"pageLoad": 1000}}})
         self.site.release.clear()
         self.addCleanup(self.site.release.set)
-        self.assertEqual(self.error("POST", path + "/url", {"url": self.base + "/slow"}), (500, "timeout"))
+        self.assertEqual(self.error("POST", path + "/url", {"url": self.base + "/timeout"}), (500, "timeout"))
 
     def test_elements(self):
         path = self.session()

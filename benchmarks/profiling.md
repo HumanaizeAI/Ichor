@@ -1,50 +1,74 @@
 # Browser comparison and loss profiles
 
-[View the comparison](results/comparison.html) or inspect [the cold samples](results/obstacle.json),
-[CDP](results/livebrowser.json), [Playwright](results/playwright.json) and [the JavaScript runtime](results/runtime.json).
-These four reports used the same Ichor executable, SHA-256 prefix `5422449f2802`, on one Apple M2 Max.
-All engines ran sequentially. The live Ichor build had permission to execute scripts on one trusted
-loopback origin. Claims about arbitrary public sites would need a separate test.
+[All five browser configurations](results/standings.html) · [18 comparisons with Obscura](results/comparison.html) · [Catalog extraction](results/catalog/index.html)
 
-Ichor had the lower median in 10 of 18 comparisons with Obscura 0.3.0. The DOM mutation lead was
-0.32 ms and the bootstrap interval crossed zero. No overall throughput multiplier follows from counting wins.
-The [default build](results/browser.json) cannot execute the three scripted tasks. Those failures remain in the data.
+## Browser results
+
+The [cold pages](results/obstacle.json), [CDP commands](results/livebrowser.json),
+[Playwright form](results/playwright.json) and [JavaScript tasks](results/runtime.json)
+used Ichor release `f85d07b7e5a2` with static V8 on an Apple M2 Max. Each engine ran separately.
+Scripts ran only on explicitly trusted fixtures. All timed replies passed their checks.
+The [default build](results/browser.json) cannot execute the three scripted workloads.
+
+Ichor recorded a lower median on 17 of 18 tasks against Obscura 0.3.0, up from
+10 of 18 on the [earlier build](results/before-v8-cache/comparison.html). Each task gets one vote. React's difference was within
+the uncertainty of the run. The timer test uses Ichor’s virtual clock, so elapsed time
+there includes different waiting behavior. Excluding that test leaves 16 of 17 lower medians.
+CDP and standalone JavaScript each had 31 trials, the cold pages had 11 and the form had 51.
+Browser medians alone cannot establish API compatibility.
 
 ## Where Ichor lost time
 
-Every gap is Ichor minus its peer in milliseconds. Each independently timed control estimates the
-cost of adding one operation. A difference can be negative. Medians across phases do not add up to
-the median end-to-end time. Five trials per cold page give limited information about tail latency.
+The remaining gaps below are Ichor minus the competitor in milliseconds. Intervals are
+descriptive 95% bootstrap intervals from `benchmarks/losses.py`. Summing phase medians
+will not generally reproduce a complete run. Engine order can also affect the Playwright result.
 
-| Task | Gap vs Obscura | What the controls showed |
-| --- | ---: | --- |
-| Build and query 5,000 rows | +14.11 | The incremental work after the baseline cost 11.45 ms more. Element creation and insertion still dominate. |
-| React | +4.66 | The shell cost 1.84 ms more. The small-script control added 0.38 ms more. Vendor initialization was close. |
-| Async JSON list | +2.87 | The shell cost 2.17 ms more. Adding the JSON request changed the gap by only 0.03 ms. |
-| Preact | +2.81 | The shell cost 1.95 ms more, and the vendor step cost 0.80 ms more. |
-| Static HTML with an inline query | +2.74 | The shell cost 1.84 ms more. The first HTTP request arrived sooner in Ichor. |
-| Vue | +2.73 | The shell cost 2.44 ms more. The additional rendering step cost 1.31 ms more. |
-| Local storage | +0.50 | Minimal page startup and evaluation cost 1.06 ms more, partly offset by faster process launch. |
-| Click app | +0.26 | Minimal page startup and evaluation cost 1.12 ms more. The final expression ran faster. |
+| Job | Competitor | Ichor | Peer | Gap | Interval |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Build and query 5,000 rows | Obscura | 22.831 | 21.294 | +1.537 | +0.932 to +2.491 |
+| Playwright form | Chromium over a pipe | 7.312 | 6.567 | +0.746 | +0.532 to +1.002 |
+| Playwright form | Chromium over CDP | 7.312 | 6.768 | +0.544 | +0.242 to +0.838 |
 
-The [DOM probe](results/profiles/profile-dom.json) groups operations so a millisecond clock can
-measure them without one clock read per row. It also reads innerHTML once, so its time is separate
-from the main score. Reusing the ancestor match for siblings reduced the query mean from
-[6.10 ms](results/before-sibling-cache/profile-dom.json) to 2.10 ms over 21 runs. The unmodified
-page median fell from [38.81 ms](results/before-sibling-cache/obstacle.json) to 34.78 ms.
-Next, measure the cost of object allocation and calls between V8 and Blood during creation and insertion.
+On the DOM page Ichor fell from [34.78 ms](results/before-v8-cache/obstacle.json) to 22.83 ms.
+The [cold trace](results/profiles/profile-cold.json) puts the main gap after the last HTTP response
+and before first output, at 16.45 ms against 13.71 ms. In the separate [DOM probe](results/profiles/profile-dom.json)
+the mean for creating rows and cells was 3.24 ms against 2.71 ms. Querying them took 1.52 ms
+against 0.86 ms. This probe groups operations to work around the 1 ms clock resolution.
+It reads innerHTML separately. [Framework](results/profiles/profile-frameworks.json) and
+[runtime](results/profiles/profile-runtime.json) controls report the incremental cost of each stage.
 
-In [Playwright](results/playwright.json) Ichor took 7.92 ms, Obscura 8.96 ms and bundled Chromium
-6.29 ms. Typing cost 0.79 ms more and clicking cost 0.51 ms more than Chromium. Focus and reading
-also cost 0.11 and 0.04 ms more than Obscura. The [separate trace](results/profiles/playwright-trace.json)
-shows 20 key commands and three mouse commands on each engine. Check the cost per command, including
-the V8 watchdog, before changing input handling. Chromium used a pipe. The other engines used WebSockets.
+On the form, Chromium used the same headless executable in both runs. The default pipe led
+Ichor by 0.36 ms typing, 0.33 ms clicking, 0.20 ms focusing and 0.04 ms reading. Over a WebSocket
+Chromium led by 0.33 ms clicking, 0.21 ms focusing and 0.02 ms reading. Ichor led on typing and
+navigation. Obscura led Ichor on focus by 0.12 ms and read by 0.02 ms.
+The [command trace](results/profiles/playwright-trace.json) runs separately from timings.
 
-Lightpanda led Ichor on all five small cold pages by 0.38 to 3.54 ms and trailed on the 5,000-row page.
-The [cold trace](results/profiles/profile-cold.json) separates launch, requests, time until output,
-stdout and exit. Lightpanda emitted large output over many chunks, so comparing only time to the
-first byte would miss much of the work. [Framework controls](results/profiles/profile-frameworks.json)
-and [runtime controls](results/profiles/profile-runtime.json) retain trial-level estimates and failures.
+A 100× win on the static page would require 0.115 ms from launch to shutdown. The
+[empty process control](results/integrated.json) took 2.23 ms at the median on this host.
+That target requires a different execution model. A persistent process would be a separate test.
+
+## Catalog extraction
+
+The [MCP sessions](results/catalog/index.html) used the default release `194e83db0d3b`
+with static HTML, no scripts or layout. A fresh randomized catalog and questions are shared
+by the pair each round. Whole sessions include startup, handshake, navigation, a count
+and every checked answer. For 36,000 records and 50 titles per request, 100 titles gave
+6.1×, 1,000 gave 35.9× and 5,000 gave 145.1× over Obscura. The last job took 125.55 ms
+versus 18,218.78 ms. These are medians of five runs per engine. The 24 mixed queries on
+the same size page gave 5.4× across 11 trials. No Chromium comparison was made over MCP.
+
+The [first 36,000-record run](results/catalog/before-node-limit-36000.json) hit the parser's
+node limit. MCP now allows 393,216 nodes with the same 8 MiB input cap. A large document
+can therefore use more memory. The CLI retains its old node limit. Lint checks both success
+on this catalog and recovery after exceeding the new cap.
+
+```sh
+.tools/blood/blood --frozen build --release --offline -o .tools/bench
+node benchmarks/queries.cjs --runs 11 --records 36000 --json .tools/mixed.json
+node benchmarks/queries.cjs --runs 11 --records 36000 --batch 12 --json .tools/titles.json
+node benchmarks/queries.cjs --runs 5 --records 36000 --batch 50 --lookup 5000 --json .tools/bulk.json
+python3 benchmarks/catalog.py > .tools/catalog.html  # render the committed samples
+```
 
 ## Reproduce
 
@@ -66,6 +90,8 @@ node .tools/pw/node_modules/playwright-core/cli.js install chromium
 git clone --filter=blob:none --no-checkout https://github.com/h4ckf0r0day/obscura-benchmark.git .tools/ob-bench
 git -C .tools/ob-bench fetch origin 2d7bc304fbb7ebefc44f770938192e3cede87dbd
 export LIGHTPANDA="${LIGHTPANDA:-$HOME/.cache/lightpanda-node/lightpanda}"
+# For a fresh guarded run, use python3 benchmarks/peers.py --static-v8.
+# Individual commands below reproduce the committed report layout.
 out=benchmarks/results
 mkdir -p "$out/profiles"
 node benchmarks/profile-dom.cjs --runs 21 --json "$out/profiles/profile-dom.json"
@@ -73,11 +99,12 @@ node benchmarks/profile-cold.cjs --runs 15 --json "$out/profiles/profile-cold.js
 node benchmarks/playwright.cjs --trace-phases --runs 3 --json "$out/profiles/playwright-trace.json"
 node benchmarks/profile-runtime.cjs --runs 31 --json "$out/profiles/profile-runtime.json"
 node benchmarks/profile-frameworks.cjs --runs 11 --json "$out/profiles/profile-frameworks.json"
-node benchmarks/playwright.cjs --runs 31 --json "$out/playwright.json"
+node benchmarks/playwright.cjs --runs 51 --json "$out/playwright.json"
 node benchmarks/browser.cjs --live --runs 31 --json "$out/livebrowser.json"
 node benchmarks/runtime.cjs --runs 31 --json "$out/runtime.json"
-node benchmarks/obstacle.cjs --runs 5 --json "$out/obstacle.json"
+node benchmarks/obstacle.cjs --runs 11 --json "$out/obstacle.json"
 python3 benchmarks/losses.py
+python3 benchmarks/standings.py > "$out/standings.html"
 python3 benchmarks/comparison.py > "$out/comparison.html"
 ```
 

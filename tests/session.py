@@ -204,6 +204,18 @@ class SessionTests(SessionCase):
             with self.subTest(expression=expression):
                 self.assertEqual(tab.value(expression), want)
 
+    def test_dom_snapshot_survives_errors_and_parent_changes(self):
+        tab = self.tab("/count")
+        tab.value("""document.body.innerHTML =
+            '<section><b>a</b><b>b</b></section><aside><b>c</b></aside><section><b>d</b></section>'; 1""")
+        self.assertEqual(tab.value("Array.from(document.querySelectorAll('section > b'), n => n.textContent)"), ["a", "b", "d"])
+        self.assertEqual(tab.value("Array.from(document.querySelectorAll('section *'), n => n.textContent)"), ["a", "b", "d"])
+        reply = tab.ok("Runtime.evaluate", {"expression": "document.querySelector('aside').textContent = 'é & <'; throw Error('changed')"})
+        self.assertIn("exceptionDetails", reply)
+        self.assertEqual(tab.markup("aside"), "<aside>é &amp; &lt;</aside>")
+        self.assertEqual(tab.value("document.querySelector('aside').textContent"), "é & <")
+        self.assertEqual(tab.markup("aside"), "<aside>é &amp; &lt;</aside>")
+
     def test_state_persists_between_commands(self):
         tab = self.tab("/count")
         self.assertEqual([tab.value("count += 1") for _ in range(3)], [1, 2, 3])
@@ -230,6 +242,23 @@ class SessionTests(SessionCase):
         self.assertEqual(bystander.value("bump()"), 2)
         tab.goto(self.site.base + "/count")
         self.assertEqual(tab.value("bump()"), 2)
+
+    def test_the_time_limit_covers_every_command_and_only_that_command(self):
+        """One watchdog serves all commands of a page, so a limit must not leak into the next command or get lost."""
+        tab = self.tab("/count")
+        tab.client.raw.settimeout(45)
+        calls = 0
+        for _ in range(2):  # The second round has a limit that was already hit once.
+            for _ in range(300):
+                calls += 1
+                self.assertEqual(tab.value("count += 1"), calls)
+            began = time.monotonic()
+            reply = tab.client.call("Runtime.evaluate", {"expression": "while (true) {}", "returnByValue": True}, tab.session)
+            took = time.monotonic() - began
+            self.assertIn("exceeded the", json.dumps(reply))
+            self.assertGreater(took, 5)  # The limit is 10 s from this command, not from an earlier one.
+            self.assertLess(took, 20)
+        self.assertEqual(tab.value("count"), calls)
 
     def test_navigation_and_reload_start_over(self):
         tab = self.tab("/count")

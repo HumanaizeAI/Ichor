@@ -97,7 +97,11 @@ class McpHandler(cli.Handler):
         if self.path == "/assets/cookie.png":
             self.server.sent = self.headers.get("Cookie")
         kind, body = "text/html; charset=utf-8", PAGES.get(self.path)
-        if self.path == "/plain":
+        if self.path == "/catalog":
+            body = "<main>" + '<article><b>row</b><i>text</i><em>1</em></article>\n' * 36000 + "</main>"
+        elif self.path == "/over-node-limit":
+            body = "<br>" * 393217
+        elif self.path == "/plain":
             kind, body = "text/plain", "1 <b> 2"
         elif self.path == "/changing":
             number = self.server.paths.count(self.path)
@@ -634,6 +638,20 @@ div "odd" role=generic""".splitlines()
                                 ("get_attribute", {"selector": "li[", "attribute": "id"})):
             with self.subTest(name=name):
                 self.fails("invalid selector", name, **arguments)
+
+    def test_extract_json_shape_and_escaping(self):
+        self.ok("navigate", url=self.base + "/form")
+        self.assertEqual(self.ok("extract", schema={}), "{}")
+        key = 'quote"\\é\n'
+        schema = {key: "title", "all[]": "li", "none": "video", "empty[]": "video"}
+        want = {key: "Form", "all": ["1", "2"], "none": None, "empty": []}
+        self.assertEqual(self.ok("extract", schema=schema), json.dumps(want, ensure_ascii=False, indent=2))
+
+    def test_large_catalog_and_node_limit(self):
+        self.ok("navigate", url=self.base + "/catalog")
+        self.assertEqual(self.ok("count", selector="article > b"), "36000")
+        self.fails("NodeLimit", "navigate", url=self.base + "/over-node-limit")
+        self.assertEqual(self.ok("count", selector="article > em"), "36000")
 
     def test_large_pages_give_bounded_output(self):
         self.ok("navigate", url=self.base + "/many")

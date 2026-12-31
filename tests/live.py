@@ -518,6 +518,43 @@ class LiveTests(unittest.TestCase):
             ("document.body instanceof window.HTMLIFrameElement", False),
         ])
 
+    def test_one_call_changes_keep_dom_rules(self):
+        # Insertion, text, child lists and node types each cross into Blood once for many nodes.
+        page = """<body><div id=d></div><script>
+            const log = [], d = document.getElementById('d'), make = (tag, text) => {
+              const e = document.createElement(tag); e.textContent = text; return e; };
+            const f = document.createDocumentFragment(), box = document.createElement('p');
+            box.append(make('script', 'log.push("nested", d.childNodes.length)'));
+            f.append(make('script', 'log.push("first", d.childNodes.length)'), 'text', box);
+            log.push('detached');
+            d.append(f);
+            d.append(box);
+            const math = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'script');
+            math.append('log.push("math")');
+            d.append(math);
+            log.push([...d.childNodes].map(n => n.nodeType).join(''));
+            const list = document.createElement('UL');
+            for (let i = 0; i < 150; i++) list.append(make(i % 2 ? 'li' : 'LI', i), document.createComment(i));
+            d.replaceChildren(list);
+            log.push(list.childNodes.length, list.children.length, list.lastElementChild.localName);
+            log.push(document.querySelectorAll('ul > li').length, document.querySelectorAll('p > li').length);
+            const copy = list.cloneNode(true);
+            log.push([...copy.childNodes].every((n, i) => n.nodeType === (i % 2 ? 8 : 1)));
+            const old = list.firstChild;
+            list.textContent = null;
+            log.push(old.parentNode, list.hasChildNodes(), old.textContent);
+            const t = document.createElement('template');
+            t.innerHTML = '<b>kept</b>';
+            t.textContent = 'x';
+            log.push(t.content.childNodes.length, t.childNodes.length);
+            try { d.setAttribute('a b', 1) } catch (e) { log.push(e.name) }
+            d.setAttribute('DATA-X', 1); d.setAttribute('DATA-X', 2);
+            log.push(d.getAttribute('data-x'));
+        </script>"""
+        self.assertEqual(json.loads(self.value("log", page)), [
+            "detached", "first", 3, "nested", 3, "1311", 300, 150, "li", 150, 0, True, None, False, "0", 1, 1,
+            "InvalidCharacterError", "2"])
+
     def test_event_handler_properties(self):
         page = """<body><button id=b onclick="log.push('attribute')"></button><script>
   var log = [], b = document.getElementById('b'), made = () => document.createElement('p');

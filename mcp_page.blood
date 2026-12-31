@@ -335,8 +335,15 @@ priv fn mcp_deref(refs: McpRefs, text: str) -> Result<u64, str> {
     .Err("unknown ref '${mcp_cut(text, 80)}'; call browser_snapshot first to refresh the ref table")
 }
 
-priv fn mcp_tree(page: McpPage) -> Result<html.Tree, str> {
-    let tree = html.parse(page.source) catch { e => return .Err("HTML parse failed: $e") }
+priv fn mcp_tree(page: McpPage) -> Result<html.Tree, str> { mcp_parse_tree(page.source) }
+
+/// A catalog can exceed the HTML library's node budget before hitting our page byte limit.
+/// Use the same bound for navigation, DOM updates and rebuilding a dropped tree.
+/// Keep the default depth, byte and attribute budgets.
+priv fn mcp_parse_tree(source: str) -> Result<html.Tree, str> {
+    let tree = html.parse(source, html.ParseOptions { max_nodes: 393_216 }) catch {
+        e => return .Err("HTML parse failed: $e"),
+    }
     .Ok(move tree)
 }
 
@@ -562,7 +569,9 @@ priv fn mcp_extract(mut parsed: McpView, schema: std.json.Value) -> Result<str, 
     let .Object { keys, values } = schema else { return .Err("schema must be an object") }
     if keys.len() > MCP_MAX_FIELDS { return .Err("schema must have at most 100 fields") }
     let names: Vec<str> = []
-    let rows: Vec<str> = []
+    // Emit the formatted object directly. Keys and values are always JSON-encoded,
+    // so there is no need to parse the entire result a second time.
+    let out = "{"
     let size: u64 = 0
     for k in 0..keys.len() {
         let list = keys[k].ends_with("[]")
@@ -572,7 +581,12 @@ priv fn mcp_extract(mut parsed: McpView, schema: std.json.Value) -> Result<str, 
         if spec.is_empty() { return .Err("schema values must be CSS selectors") }
         let (selector, attribute) = mcp_spec(spec)
         let found = mcp_select(mut parsed, selector, !list)?
-        let items: Vec<str> = []
+        if k != 0 { out.push(",") }
+        out.push("\n  ")
+        out.push(std.json.encode(name))
+        out.push(": ")
+        if list { out.push("[") }
+        let empty = true
         for id in found {
             let item = if attribute.is_empty() {
                 std.json.encode(parsed.tree.text_content(id).trim())
@@ -581,14 +595,18 @@ priv fn mcp_extract(mut parsed: McpView, schema: std.json.Value) -> Result<str, 
             }
             size += item.len() + 6
             if size > MCP_MAX_OUTPUT { return .Err("extract output exceeds 100000 bytes, use narrower selectors") }
-            items.push(item)
+            if list { out.push(if empty { "\n    " } else { ",\n    " }) }
+            out.push(item)
+            empty = false
             if !list { break }
         }
-        let value = if list { "[${std.text.join(items, ",")}]" } else if items.is_empty() { "null" } else { items[0].clone() }
-        rows.push("${std.json.encode(name)}:$value")
+        if list {
+            out.push(if empty { "]" } else { "\n  ]" })
+        } else if empty { out.push("null") }
         names.push(name)
     }
-    mcp_pretty("{${std.text.join(rows, ",")}}")
+    out.push(if names.is_empty() { "}" } else { "\n}" })
+    .Ok(move out)
 }
 
 /// Base64 PNG of the page. The pixel and byte caps keep one reply bounded.

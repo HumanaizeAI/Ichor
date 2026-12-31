@@ -232,7 +232,8 @@ priv fn run_trusted(move page: Page, o: Options, end: u64, settle: bool) -> Resu
     let p = LivePage { page: move page }
     if !trusted && o.eval is .None { return .Ok(Ran { page: move p.page }) }
     let done = run_steps(mut p, o, end, trusted, settle)
-    if p.live != 0 { live_close(p.live) }
+    // Only a scrape can use the compiled library again after the final page.
+    if p.live != 0 { live_close(p.live, o.command == "scrape") }
     match done {
         .Ok(found) => .Ok(Ran { page: move p.page, value: found.0.clone(), found: found.1 }),
         .Err(reason) => .Err(reason.clone()),

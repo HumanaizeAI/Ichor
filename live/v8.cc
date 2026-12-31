@@ -1,5 +1,6 @@
 // Thin C ABI over V8. Blood owns the page and live/web.js defines the Web APIs.
 // Builds with V8 12.4 and later.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -173,11 +174,47 @@ void PromiseRejected(v8::PromiseRejectMessage message) {
   (void)host->on_reject.Get(iso)->Call(iso->GetCurrentContext(), v8::Undefined(iso), 3, args);
 }
 
-// Terminates JavaScript at the deadline or when the heap is nearly full.
+// Terminates JavaScript at the deadline or when the heap is nearly full. One thread serves every call
+// into an isolate, one call at a time. It sleeps until the earliest deadline it knows of, so arming a
+// later one does not wake it and a quick call costs two short locks. Destroy it before the isolate.
 class Watchdog {
  public:
-  Watchdog(v8::Isolate* iso, uint64_t ms) : iso_(iso), thread_([this, ms] { Watch(ms); }) {}
-  ~Watchdog() { Finish(); }
+  explicit Watchdog(v8::Isolate* iso) : iso_(iso) {}
+  Watchdog(const Watchdog&) = delete;
+  Watchdog& operator=(const Watchdog&) = delete;
+
+  // After this returns, nothing touches the isolate any more.
+  ~Watchdog() {
+    {
+      std::lock_guard lock(mutex_);
+      quit_ = true;
+    }
+    wake_.notify_one();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  // Starts the limits of one call. The caller has entered the isolate and calls Disarm before it leaves.
+  void Arm(uint64_t ms) {
+    out_of_memory_ = false;
+    bool sooner;
+    {
+      std::lock_guard lock(mutex_);
+      due_ = Clock::now() + std::chrono::milliseconds(std::min(ms, kMaxMs));
+      armed_ = true;
+      late_ = false;
+      sooner = due_ < asleep_until_;
+    }
+    if (!thread_.joinable()) thread_ = std::thread([this] { Watch(); });
+    else if (sooner) wake_.notify_one();
+  }
+
+  // Ends them. Once this returns, the thread cannot terminate a later call because of this one. Unless
+  // the status is kDone, a termination may be pending, which the caller has to cancel to go on.
+  Status Disarm() {
+    std::lock_guard lock(mutex_);
+    armed_ = false;
+    return out_of_memory_ ? kOutOfMemory : late_ ? kTimedOut : kDone;
+  }
 
   static size_t NearHeapLimit(void* self, size_t current, size_t) {
     auto* dog = static_cast<Watchdog*>(self);
@@ -186,36 +223,43 @@ class Watchdog {
     return current + (128u << 20);  // Lent so the script can unwind.
   }
 
-  Status Finish() {
-    {
-      std::lock_guard lock(mutex_);
-      done_ = true;
-    }
-    wake_.notify_one();
-    if (thread_.joinable()) thread_.join();
-    return out_of_memory_ ? kOutOfMemory : late_ ? kTimedOut : kDone;
-  }
-
  private:
-  void Watch(uint64_t ms) {
+  using Clock = std::chrono::steady_clock;
+  static constexpr uint64_t kMaxMs = uint64_t{1} << 38;  // Years, and far from overflowing the clock.
+
+  void Watch() {
     std::unique_lock lock(mutex_);
-    auto done = [this] { return done_; };
-    if (wake_.wait_for(lock, std::chrono::milliseconds(ms), done)) return;
-    late_ = true;
-    iso_->TerminateExecution();
-    // V8 cannot interrupt native work, so a page stuck in it ends the process.
-    if (wake_.wait_for(lock, std::chrono::seconds(5), done)) return;
-    std::fputs("ichor: page scripts did not stop at their time limit\n", stderr);
-    std::_Exit(1);
+    while (!quit_) {
+      if (!armed_) {
+        asleep_until_ = Clock::time_point::max();
+        wake_.wait(lock);
+      } else if (Clock::now() < due_) {
+        asleep_until_ = due_;
+        wake_.wait_until(lock, asleep_until_);
+      } else if (!late_) {
+        // Under the lock, so the call that is late cannot have been disarmed.
+        late_ = true;
+        iso_->TerminateExecution();
+        due_ = Clock::now() + std::chrono::seconds(5);
+      } else {
+        // V8 cannot interrupt native work, so a page stuck in it ends the process.
+        std::fputs("ichor: page scripts did not stop at their time limit\n", stderr);
+        std::_Exit(1);
+      }
+    }
   }
 
-  v8::Isolate* iso_;
-  std::mutex mutex_;
+  v8::Isolate* const iso_;
+  std::mutex mutex_;  // Guards the fields up to late_.
   std::condition_variable wake_;
-  bool done_ = false;
+  Clock::time_point due_;
+  // When the thread looks at due_ again by itself. It looks once before its first sleep.
+  Clock::time_point asleep_until_ = Clock::time_point::min();
+  bool quit_ = false;
+  bool armed_ = false;
   bool late_ = false;
-  bool out_of_memory_ = false;  // Only touched by the thread that runs JavaScript.
-  std::thread thread_;  // Last, so the state it uses exists before it starts.
+  bool out_of_memory_ = false;  // Only touched by the thread that has entered the isolate.
+  std::thread thread_;  // Started by the first Arm.
 };
 
 struct Text {
@@ -227,11 +271,28 @@ struct Text {
 };
 
 // web.js is one function expression. It runs the page and returns the result as a string.
+#ifdef ICHOR_WEB_CODE
+#include "web-code.inc"
+#endif
+
+// V8 falls back to source compilation if it rejects this build's cached data.
+v8::MaybeLocal<v8::Script> CompileWeb(v8::Local<v8::Context> context, v8::Local<v8::String> code, bool session) {
+#ifdef ICHOR_WEB_CODE
+  auto* cached = new v8::ScriptCompiler::CachedData(session ? session_code : eval_code,
+      session ? sizeof session_code : sizeof eval_code);
+  v8::ScriptCompiler::Source source(code, cached);
+  return v8::ScriptCompiler::Compile(context, &source, v8::ScriptCompiler::kConsumeCodeCache);
+#else
+  return v8::Script::Compile(context, code);
+#endif
+}
+
 Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text expression,
            uint64_t timeout_ms) {
   v8::Isolate* iso = host->iso;
   v8::TryCatch caught(iso);
-  Watchdog watchdog(iso, timeout_ms);
+  Watchdog watchdog(iso);
+  watchdog.Arm(timeout_ms);
   iso->AddNearHeapLimitCallback(Watchdog::NearHeapLimit, &watchdog);
   auto native = [&](v8::FunctionCallback call) {
     return v8::Function::New(context, call).ToLocalChecked().As<v8::Value>();
@@ -241,7 +302,7 @@ Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text 
   v8::Local<v8::Value> main, value;
   bool ok = web.In(iso).ToLocal(&code) && url.In(iso).ToLocal(&page_url) &&
             expression.In(iso).ToLocal(&wanted) &&
-            v8::Script::Compile(context, code).ToLocal(&script) && script->Run(context).ToLocal(&main);
+            CompileWeb(context, code, false).ToLocal(&script) && script->Run(context).ToLocal(&main);
   if (ok) {
     v8::Local<v8::Value> args[] = {native(Dom), native(RunScript), native(Microtasks),
                                    native(OnReject), page_url, wanted};
@@ -255,7 +316,7 @@ Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text 
     if (*text) ichor_live_result(host->page, Bytes(*text), text.length());
   }
   iso->RemoveNearHeapLimitCallback(Watchdog::NearHeapLimit, 0);
-  Status limit = watchdog.Finish();
+  Status limit = watchdog.Disarm();
   return limit != kDone ? limit : ok ? kDone : kThrew;
 }
 

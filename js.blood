@@ -23,7 +23,7 @@ pub fn live_step_for(_handle: u64, _source: str, _url: str, _command: str, _allo
 }
 
 /// Ends a page session. An unknown handle is ignored.
-pub fn live_close(_handle: u64) {}
+pub fn live_close(_handle: u64, _save_code: bool = true) {}
 
 test "the default build refuses page scripts" {
     assert run_live("<script>1</script>", "", "", 1000) is .Err(_)

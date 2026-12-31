@@ -200,3 +200,29 @@ test "selectors isolate templates and duplicate ids across fast paths" {
         std.test.assert_eq(bad, select_nodes(tree, bad) is .Err(_), true)
     }
 }
+
+test "descendant :has() needs no tables and agrees with the general engine" {
+    let source = "<div id=a><div id=b><i id=c class=x></i></div><div id=d><p id=e><b id=f></b></p></div><p id=g></p></div><template id=t><i id=u class=x></i></template><section id=h><p id=j></p><ul id=k><li id=l><i id=m></i></li><li id=n class=x></li></ul></section><i id=o></i>"
+    let deep = ""
+    for _ in 0..60 { deep.push("<div class=x><p></p>") }
+    deep.push("<i></i>")
+    for _ in 0..60 { deep.push("</div>") }
+    deep.push("<div></div><i></i>")
+    for selector in [":has(i)", "div:has(i)", ":has(.x)", ":has(*)", ":has(b)", "template:has(i)", ":has(nope)", ":has(:hover)",
+        ":has(i, b)", ":has(> i, b)", ":has(> p > b, .x)", ":has(:hover, b)", "div:not(:has(i))", ":is(section, :has(b))", ":has(i):has(b)",
+        ":has(i:not(.x))", ":has(p:empty)", ":has(:root)", "div:has(i) > p", "section li:has(i) + li", "div:has(b):first-child", "li:nth-child(1 of :has(i))"] {
+        // The added part matches nothing, but only the general engine can run it.
+        for page in [source.clone(), deep.clone()] {
+            std.test.assert_eq(selector, picked(page, selector)?, picked(page, "$selector, :has(i nope)")?)
+        }
+    }
+    expect_all(source, [
+        (":has(i)", "a b h k l"), ("div:has(b)", "a d"), (":has(> i, b)", "a b d e l"), ("div:not(:has(i))", "d"), ("template:has(i)", ""),
+    ])?
+    for selector in [":has(i)", "div:not(:has(.x, > p))", ":is(p, :has(b)) > i"] {
+        let plan = parse_selector(selector)?
+        std.test.assert_eq(selector, plan.lists[plan.root][0].frontier_ok, true)
+    }
+    let general = parse_selector(":has(i nope)")?
+    assert !general.lists[general.root][0].frontier_ok
+}

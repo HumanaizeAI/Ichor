@@ -119,7 +119,7 @@ def static_v8():
     return home
 
 
-def static_ffi(home, target):
+def static_ffi(home, target, one_shot, web):
     """Compile the glue with the library's own C++ headers and return the manifest block."""
     vendor = target / "vendor/lib"
     vendor.mkdir(parents=True)
@@ -128,6 +128,17 @@ def static_ffi(home, target):
              '-DICHOR_V8_BUILD="static"', "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
              "-isystem", source / "buildtools/third_party/libc++", "-isystem", libcxx,
              "-isystem", source / "third_party/libc++abi/src/include", f"-I{source / 'v8/include'}"]
+    compiler = vendor / "compile-web"
+    subprocess.run(["c++", *flags, ROOT / "scripts/compile-web.cc", home / "libichor_v8.a",
+                    home / "libtemporal_capi.a", "-framework", "CoreFoundation", "-o", compiler], check=True)
+    with (target / "live/web-code.inc").open("w") as out:
+        for name, script in (("eval_code", one_shot), ("session_code", web)):
+            code = subprocess.check_output([compiler], input=script.encode())
+            print(f"alignas(8) static const uint8_t {name}[] = {{", file=out)
+            for i in range(0, len(code), 64):
+                print(",".join(map(str, code[i:i + 64])) + ",", file=out)
+            print("};", file=out)
+    flags.append("-DICHOR_WEB_CODE")
     subprocess.run(["c++", *flags, "-c", target / "live/v8.cc", "-o", vendor / "v8.o"], check=True)
     subprocess.run(["ar", "-rcs", vendor / "libichor_glue.a", vendor / "v8.o"], check=True)
     # -c clones the files where the disk allows it. Blood does not follow links out of a package.
@@ -288,6 +299,8 @@ def assemble(target, home, tests=False):
     apis = (ROOT / "live/platform.js").read_text(encoding="utf-8")
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
                        apis, "live/web.js")
+    # One-shot evaluation never enters the session command loop.
+    one_shot = web
     if sessions:
         session = (ROOT / "live/session.js").read_text(encoding="utf-8")
         if "//! live/cdp.js" in session:
@@ -299,8 +312,11 @@ def assemble(target, home, tests=False):
         web = replace_once(web, "//! live/session.js", session, "live/web.js")
     if '"#' in web:
         sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")
-    (live / "web.blood").write_text(f'namespace ichor\n\nconst LIVE_WEB_JS: str = r#"{web}"#\n', encoding="utf-8")
-    ffi = static_ffi(home, target) if home else shared_ffi()
+    library = f'namespace ichor\n\nconst LIVE_EVAL_JS: str = r#"{one_shot}"#\n'
+    if sessions:
+        library += f'const LIVE_WEB_JS: str = r#"{web}"#\n'
+    (live / "web.blood").write_text(library, encoding="utf-8")
+    ffi = static_ffi(home, target, one_shot, web) if home else shared_ffi()
     sources["package.blood"] = manifest[:-2] + ffi + "}\n"
     for name, text in sources.items():
         (target / name).write_text(text, encoding="utf-8")

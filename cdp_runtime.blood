@@ -24,10 +24,13 @@ priv fn cdp_live_keeping(store: view std.sync.Mutex<BrowserState>, mut c: CdpCli
     let allow = c.policy.allow_private
     // The page lays itself out for the viewport of the session that asks.
     let full = "${command[0..command.len() - 1]},\"width\":${c.sessions[at].width},\"height\":${c.sessions[at].height}}"
+    let (loader, news) = ("", 0u64)
     let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
         let base = doc.base
         let shape = if keep { cdp_shape(doc.tree) } else { [] }
         let done = browser_run(mut doc, full, allow)
+        loader = doc.loader.clone()
+        news = doc.news
         if keep && doc.base == 0 && cdp_shape(doc.tree) == shape {
             doc.base = base
             if done is .Some(.Ok(run)) {
@@ -38,7 +41,7 @@ priv fn cdp_live_keeping(store: view std.sync.Mutex<BrowserState>, mut c: CdpCli
     })
     let .Some(result) = ran ?? .None else { return .None }
     for i in 0..c.sessions.len() {
-        if c.sessions[i].target != tab { continue }
+        if c.sessions[i].target != tab || cdp_informed(c.sessions[i], loader, news) { continue }
         if cdp_drain(store, mut c, i, tab) && cdp_look(store, tab) is .Some(v) { cdp_finished(mut c, i, v) }
     }
     match result {
@@ -57,6 +60,28 @@ priv fn cdp_live_keeping(store: view std.sync.Mutex<BrowserState>, mut c: CdpCli
             .Some(.Ok(run.clone()))
         },
     }
+}
+
+/// Whether a session has nothing to hear from the page load `loader`, whose `news` stands at that number.
+priv fn cdp_informed(s: CdpSession, loader: str, news: u64) -> bool {
+    if s.loading { return false }
+    (!s.runtime && s.bindings.is_empty() && s.pauses is .None) || (s.told_page == loader && s.told == news)
+}
+
+test "a session is asked about only when it listens and something is new" {
+    let s = CdpSession { id: "S", target: "T" }
+    assert cdp_informed(s, "L", 3)
+    s.runtime = true
+    assert !cdp_informed(s, "L", 0)
+    s.told_page = "L"
+    s.told = 3
+    assert cdp_informed(s, "L", 3) && !cdp_informed(s, "L", 4) && !cdp_informed(s, "M", 3)
+    s.loading = true
+    assert !cdp_informed(s, "L", 3)
+    s = CdpSession { id: "S", target: "T", bindings: ["tell"] }
+    assert !cdp_informed(s, "L", 0)
+    s = CdpSession { id: "S", target: "T", pauses: .Some([]) }
+    assert !cdp_informed(s, "L", 0)
 }
 
 /// Queues what a trusted page did that session `at` listens for. Returns whether the page has loaded.

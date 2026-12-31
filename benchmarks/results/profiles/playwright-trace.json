@@ -175,7 +175,7 @@
       ],
       "passed": 3,
       "skipped": 0,
-      "binary_sha256": "5422449f2802bddeee21a60b37e9f3ae704b9596a86826edbe69f4a38c3a0203"
+      "binary_sha256": "f85d07b7e5a258b1a818df8e937c7924aa5152fdaa47d10afb57bbabf2f239f3"
     },
     {
       "engine": "Obscura",
@@ -412,6 +412,189 @@
               "Network.responseReceivedExtraInfo": 1,
               "Network.responseReceived": 1,
               "Page.lifecycleEvent": 3,
+              "Runtime.executionContextsCleared": 1,
+              "Page.frameNavigated": 1,
+              "Network.policyUpdated": 1,
+              "Network.dataReceived": 1,
+              "Runtime.executionContextCreated": 2,
+              "Network.loadingFinished": 1,
+              "Page.domContentEventFired": 1,
+              "Page.loadEventFired": 1
+            },
+            "focus": {
+              "Page.frameStoppedLoading": 1
+            }
+          }
+        },
+        {
+          "iteration": 2,
+          "commands": {
+            "navigate": {
+              "Page.navigate": 1
+            },
+            "focus": {
+              "Runtime.evaluate": 1
+            },
+            "type": {
+              "Input.dispatchKeyEvent": 20
+            },
+            "click": {
+              "Input.dispatchMouseEvent": 3
+            },
+            "read": {
+              "Runtime.evaluate": 1
+            }
+          },
+          "events": {
+            "navigate": {
+              "Page.frameStartedNavigating": 1,
+              "Page.frameStartedLoading": 1,
+              "Network.requestWillBeSent": 1,
+              "Network.requestWillBeSentExtraInfo": 1,
+              "Network.responseReceivedExtraInfo": 1,
+              "Network.responseReceived": 1,
+              "Page.lifecycleEvent": 3,
+              "Runtime.executionContextsCleared": 1,
+              "Page.frameNavigated": 1,
+              "Network.policyUpdated": 1,
+              "Network.dataReceived": 1,
+              "Runtime.executionContextCreated": 2,
+              "Network.loadingFinished": 1,
+              "Page.domContentEventFired": 1,
+              "Page.loadEventFired": 1
+            },
+            "focus": {
+              "Page.frameStoppedLoading": 1
+            }
+          }
+        },
+        {
+          "iteration": 3,
+          "commands": {
+            "navigate": {
+              "Page.navigate": 1
+            },
+            "focus": {
+              "Runtime.evaluate": 1
+            },
+            "type": {
+              "Input.dispatchKeyEvent": 20
+            },
+            "click": {
+              "Input.dispatchMouseEvent": 3
+            },
+            "read": {
+              "Runtime.evaluate": 1
+            }
+          },
+          "events": {
+            "navigate": {
+              "Page.frameStartedNavigating": 1,
+              "Page.frameStartedLoading": 1,
+              "Network.requestWillBeSent": 1,
+              "Network.requestWillBeSentExtraInfo": 1,
+              "Network.responseReceivedExtraInfo": 1,
+              "Network.responseReceived": 1,
+              "Page.lifecycleEvent": 3,
+              "Runtime.executionContextsCleared": 1,
+              "Page.frameNavigated": 1,
+              "Network.policyUpdated": 1,
+              "Network.dataReceived": 1,
+              "Runtime.executionContextCreated": 2,
+              "Network.loadingFinished": 1,
+              "Page.domContentEventFired": 1,
+              "Page.loadEventFired": 1
+            },
+            "focus": {
+              "Page.frameStoppedLoading": 1
+            }
+          }
+        }
+      ],
+      "passed": 3,
+      "skipped": 0,
+      "binary_sha256": "a9752d8852a3972a07e4cddf63fa37019606336de0201631147519c732fa3040"
+    },
+    {
+      "engine": "Chromium CDP",
+      "transport": "connectOverCDP (WebSocket)",
+      "binary": "playwright-bundled-chromium",
+      "binary_version": "141.0.7390.37",
+      "browser_version": "141.0.7390.37",
+      "outcome": "passed",
+      "warmup": "passed",
+      "requested": 3,
+      "cdp_counts": [
+        {
+          "iteration": 0,
+          "commands": {
+            "navigate": {
+              "Page.navigate": 1
+            },
+            "focus": {
+              "Runtime.evaluate": 1
+            },
+            "type": {
+              "Input.dispatchKeyEvent": 20
+            },
+            "click": {
+              "Input.dispatchMouseEvent": 3
+            },
+            "read": {
+              "Runtime.evaluate": 1
+            }
+          },
+          "events": {
+            "navigate": {
+              "Page.frameStartedNavigating": 1,
+              "Page.frameStartedLoading": 1,
+              "Network.requestWillBeSent": 1,
+              "Network.requestWillBeSentExtraInfo": 1,
+              "Network.responseReceivedExtraInfo": 1,
+              "Network.responseReceived": 1,
+              "Page.lifecycleEvent": 3,
+              "Runtime.executionContextsCleared": 1,
+              "Page.frameNavigated": 1,
+              "Network.policyUpdated": 1,
+              "Network.dataReceived": 1,
+              "Runtime.executionContextCreated": 2,
+              "Network.loadingFinished": 1,
+              "Page.domContentEventFired": 1,
+              "Page.loadEventFired": 1
+            },
+            "focus": {
+              "Page.frameStoppedLoading": 1
+            }
+          }
+        },
+        {
+          "iteration": 1,
+          "commands": {
+            "navigate": {
+              "Page.navigate": 1
+            },
+            "focus": {
+              "Runtime.evaluate": 1
+            },
+            "type": {
+              "Input.dispatchKeyEvent": 20
+            },
+            "click": {
+              "Input.dispatchMouseEvent": 3
+            },
+            "read": {
+              "Runtime.evaluate": 1
+            }
+          },
+          "events": {
+            "navigate": {
+              "Page.frameStartedNavigating": 1,
+              "Page.frameStartedLoading": 1,
+              "Network.requestWillBeSent": 1,
+              "Network.requestWillBeSentExtraInfo": 1,
+              "Network.responseReceivedExtraInfo": 1,
+              "Network.responseReceived": 1,
+              "Page.lifecycleEvent": 6,
               "Runtime.executionContextsCleared": 1,
               "Page.frameNavigated": 1,
               "Network.policyUpdated": 1,

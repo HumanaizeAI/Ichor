@@ -45,7 +45,7 @@ class Fail extends Error {}
 class Dead extends Fail {}
 const reason = (e) => (e instanceof Fail ? e.message : `internal error: ${e?.code ?? e?.name ?? "unknown"}`);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-const round = (n) => Math.round(n * 1000) / 1000;
+const round = (n) => Math.round(n * 1e6) / 1e6;
 
 // Catalog and questions
 
@@ -74,7 +74,7 @@ function pageOf(records) {
 }
 
 /** Shuffled questions with their answers. Values come from real records, so no answer is trivially empty. */
-function makeQuestions(records) {
+function makeQuestions(records, batch = 0) {
   const used = new Set();
   const questions = [];
   const add = (task, times, make) => {
@@ -108,6 +108,7 @@ function makeQuestions(records) {
   add("warm_complex", 2, (r) => extract("titles[]", `.cat-${r.cat}[data-price^="${r.price[0]}"] .title`,
     records.filter((o) => o.cat === r.cat && o.price[0] === r.price[0]).map((o) => o.title)));
 
+  if (batch) questions.push(...batches(records, 6 * batch, batch, used));
   for (let i = questions.length - 1; i > 0; i--) {
     const j = randomInt(i + 1);
     [questions[i], questions[j]] = [questions[j], questions[i]];
@@ -115,10 +116,38 @@ function makeQuestions(records) {
   return questions;
 }
 
+// Input is an unordered list of product IDs. Select without replacement, sharing
+// exactly the same IDs, field names and call order between the two browsers.
+function batches(records, total, width, used = new Set()) {
+  const pool = records.filter(r => !used.has(`#${r.id} .title`));
+  if (total > pool.length || width < 1) throw new Error("not enough distinct records for batch");
+  const questions = [];
+  for (let offset = 0; offset < total; offset += width) {
+    const schema = {}, want = {};
+    for (let i = 0; i < Math.min(width, total - offset); i++) {
+      const index = randomInt(pool.length);
+      const r = pool[index];
+      pool[index] = pool[pool.length - 1];
+      pool.pop();
+      schema["title" + i] = `#${r.id} .title`;
+      want["title" + i] = r.title;
+    }
+    questions.push({task:"warm_batch", tool:"browser_extract", args:{schema}, want});
+  }
+  return questions;
+}
+
 /** Accepts harmless differences in wrapping, such as words around a count or a quoted string. */
-function check({ tool, args, want }, text) {
+function check({ task, tool, args, want }, text) {
   const odd = () => new Fail(`${tool} reply has an unexpected format`);
   let got;
+  if (task === "warm_batch") {
+    try { got = JSON.parse(text); } catch { throw odd(); }
+    if (!got || typeof got !== "object" || Array.isArray(got) ||
+        Object.keys(got).length !== Object.keys(want).length ||
+        Object.keys(want).some(key => got[key] !== want[key])) throw odd();
+    return;
+  }
   if (tool === "browser_count") {
     const numbers = text.match(/\d+/g) ?? [];
     if (numbers.length !== 1) throw odd();
@@ -195,7 +224,7 @@ class Client {
 /** Asks everything and returns one result per planned sample, whatever goes wrong. */
 async function interview(client, url, records, questions, began) {
   const results = [];
-  const until = began + SESSION_MS;
+  const until = began + (questions.every(q => q.task === "warm_batch") ? 90000 : SESSION_MS);
   let dead = null;
   const attempt = async (task, from, work) => {
     try {
@@ -310,11 +339,13 @@ function summarize(task, engine, results) {
   };
 }
 
-async function main({ runs, json, records: count }) {
+async function main({ runs, json, records: count, batch = 0, lookup = 0 }) {
   refuseCompany();
   const versions = Object.fromEntries([...ENGINES.map((engine) => [engine.name, version(engine)]), ["Node", process.versions.node]]);
   let pageBytes = 0;
   const notes = [...NOTES, `Host: ${os.platform()} ${os.arch()}, ${os.cpus().length} CPUs, load average ${os.loadavg()[0].toFixed(1)} at start.`];
+  if (lookup) notes.push(`Bulk job only. Read ${lookup} distinct titles, up to ${batch} per browser_extract. No mixed questions. All fields checked. Each session has 90 s, each call 5 s.`);
+  else if (batch) notes.push(`Six additional warm_batch calls per round each extract ${batch} distinct titles with one browser_extract. Every field is checked. Whole sessions now have 30 warm calls.`);
   const results = Object.fromEntries(ENGINES.map(({ name }) => [name, []]));
   let html = Buffer.alloc(0);
   const server = http.createServer((request, response) => {
@@ -326,9 +357,9 @@ async function main({ runs, json, records: count }) {
   try {
     for (let trial = 0; trial < runs; trial++) {
       // Only whole rounds count, so both engines always have the same questions.
-      if (performance.now() - began > RUN_MS) { notes.push(`Stopped after ${trial} of ${runs} rounds: the run passed ${RUN_MS / 1000} s.`); break; }
+      if (!lookup && performance.now() - began > RUN_MS) { notes.push(`Stopped after ${trial} of ${runs} rounds: the run passed ${RUN_MS / 1000} s.`); break; }
       const records = makeRecords(count);
-      const questions = makeQuestions(records);
+      const questions = lookup ? batches(records, lookup, batch) : makeQuestions(records, batch);
       html = pageOf(records);
       pageBytes = Math.max(pageBytes, html.length);
       for (const engine of trial % 2 ? [...ENGINES].reverse() : ENGINES) {
@@ -339,9 +370,9 @@ async function main({ runs, json, records: count }) {
       }
     }
   } finally { server.closeAllConnections(); server.close(); }
-  const rows = [COLD, ...WARM, SESSION].flatMap((task) => ENGINES.map(({ name }) => ({ ...summarize(task, name, results[name]), records: count })));
+  const rows = [COLD, ...(lookup ? [] : WARM), ...(batch ? ["warm_batch"] : []), SESSION].flatMap((task) => ENGINES.map(({ name }) => ({ ...summarize(task, name, results[name]), records: count })));
   notes.unshift(`${count} records per page, at most ${(pageBytes / 1e6).toFixed(2)} MB of HTML.`);
-  if (json) fs.writeFileSync(json, `${JSON.stringify({ versions, notes, records: count, page_bytes: pageBytes, rows }, null, 2)}\n`);
+  if (json) fs.writeFileSync(json, `${JSON.stringify({ versions, notes, ...(batch ? { batch, lookup } : {}), records: count, page_bytes: pageBytes, rows }, null, 2)}\n`);
   console.table(rows.map(({ samples_ms, errors, ...row }) => ({ ...row, errors: errors.join("; ") })));
   return rows.every((row) => row.median_ms !== null) ? 0 : 1;
 }
@@ -356,6 +387,22 @@ async function selfTest() {
   assert.throws(() => pageOf(makeRecords(50000)), /over 8 MiB/);
 
   const records = makeRecords(400);
+  const job = batches(records, 399, 50);
+  assert.equal(job.length, 8);
+  assert.equal(Object.keys(job.at(-1).want).length, 49);
+  assert.equal(new Set(job.flatMap(q => Object.values(q.args.schema))).size, 399);
+  assert.throws(() => options(["--lookup", "10"]));
+  assert.throws(() => options(["--batch", "20", "--lookup", "7000"]));
+  const grouped = makeQuestions(records, 12).filter(q => q.task === "warm_batch");
+  assert.equal(grouped.length, 6);
+  assert.equal(new Set(grouped.flatMap(q => Object.values(q.args.schema))).size, 72);
+  const one = grouped[0];
+  check(one, JSON.stringify(Object.fromEntries(Object.entries(one.want).reverse())));
+  assert.throws(() => check(one, JSON.stringify({...one.want, title11: "bad"})));
+  assert.throws(() => check(one, JSON.stringify({...one.want, extra: "bad"})));
+  assert.throws(() => check(one, JSON.stringify({...one.want, title1: undefined})));
+  assert.throws(() => makeQuestions(records, 100));
+  assert.throws(() => options(["--batch", "101"]));
   const html = toHtml(records);
   const questions = makeQuestions(records);
   assert.strictEqual(questions.length, 24);
@@ -434,9 +481,12 @@ function options(args) {
     const value = args[i + 1];
     if (args[i] === "--runs" && /^[1-9]\d?$/.test(value ?? "")) found.runs = Number(value);
     else if (args[i] === "--records" && /^[1-9]\d{2,4}$/.test(value ?? "")) found.records = Number(value);
+    else if (args[i] === "--lookup" && /^[1-9]\d{0,4}$/.test(value ?? "")) found.lookup = Number(value);
+    else if (args[i] === "--batch" && /^(?:[2-9]|[1-9]\d|100)$/.test(value ?? "")) found.batch = Number(value);
     else if (args[i] === "--json" && value) found.json = value;
-    else throw new Error("usage: queries.cjs [--runs 1-99] [--records 100-99999] [--json FILE] | --self-test");
+    else throw new Error("usage: queries.cjs [--runs 1-99] [--records 100-99999] [--batch 2-100 [--lookup COUNT]] [--json FILE] | --self-test");
   }
+  if (found.lookup && (!found.batch || found.lookup > found.records)) throw new Error("--lookup needs --batch and enough records");
   return found;
 }
 

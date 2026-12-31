@@ -429,6 +429,7 @@ class Benchmarks(unittest.TestCase):
             shutil.copy(gate.ROOT / "Makefile", folder)
             (folder / "benchmarks/results").mkdir(parents=True)
             (folder / "benchmarks/losses.py").touch()
+            (folder / "benchmarks/peers.py").touch()
             for name in ("browser", "runtime", "http", "queries", "load", "report", "playwright", "obstacle",
                          "profile-cold", "profile-dom", "profile-frameworks", "profile-runtime"):
                 (folder / f"benchmarks/{name}.cjs").touch()
@@ -463,8 +464,12 @@ class Benchmarks(unittest.TestCase):
 
     def test_every_self_test_runs(self):
         ran = [line for line in self.make("bench-self-test") if "--self-test" in line]
-        self.assertIn("python3 benchmarks/losses.py --self-test", ran)
-        ran.remove("python3 benchmarks/losses.py --self-test")
+        for name in ("losses", "peers"):
+            cmd = f"python3 benchmarks/{name}.py --self-test"
+            self.assertIn(cmd, ran)
+            ran.remove(cmd)
+            with self.subTest(missing=name), self.assertRaises(subprocess.CalledProcessError):
+                self.make("bench-self-test", without=f"benchmarks/{name}.py")
         self.assertEqual(sorted(ran), [f"node benchmarks/{name}.cjs --self-test" for name in
                                        ("browser", "http", "load", "obstacle", "playwright", "profile-cold", "profile-dom",
                                         "profile-frameworks", "profile-runtime", "queries", "report", "runtime")])

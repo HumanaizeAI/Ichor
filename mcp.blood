@@ -129,7 +129,7 @@ priv fn mcp_parsed(move page: Page) -> Result<(McpPage, html.Tree), str> {
         .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
         .Err(_) => return .Err("unsupported page charset"),
     }
-    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    let tree = mcp_parse_tree(source)?
     let title = mcp_short((tree.title() ?? "").to_owned(), 4096)
     .Ok((McpPage { url: page.url.clone(), title, source }, move tree))
 }

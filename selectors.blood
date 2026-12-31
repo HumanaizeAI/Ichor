@@ -80,6 +80,10 @@ priv struct SelectorPlan {
     lists: Vec<Vec<ComplexSel>>
     root: u64
     needs_previous: bool = false
+    /// The `:has()` lists that `is_local_has_list` accepts.
+    local_has: Vec<u64> = []
+    /// For each of those, by list, what its descendant items match anywhere, in document order.
+    has_hits: Vec<Vec<u64>> = []
 }
 
 priv struct SelectorParser {
@@ -91,6 +95,7 @@ priv struct SelectorParser {
     in_has: bool = false
     lists: Vec<Vec<ComplexSel>> = []
     needs_previous: bool = false
+    local_has: Vec<u64> = []
 }
 
 /// Indices into `tree.nodes()` of the elements `selector` matches, unique and in document order.
@@ -108,6 +113,8 @@ pub fn select_nodes(tree: html.Tree, selector: str) -> Result<Vec<u64>, str> {
     }
     let nodes: [html.Node] = tree.nodes()
     if nodes.len <= 1 { return .Ok([]) }
+    let has_hits = find_has_hits(nodes, plan)
+    plan.has_hits = move has_hits
     .Ok(execute_plan(tree, nodes, plan))
 }
 
@@ -123,6 +130,7 @@ priv fn parse_selector(selector: str) -> SelectorPlan fails { SelectorError } {
         lists: p.lists,
         root,
         needs_previous: p.needs_previous,
+        local_has: p.local_has,
     }
 }
 
@@ -331,11 +339,13 @@ priv fn is_local_list(lists: [Vec<ComplexSel>], lid: u64) -> bool {
     true
 }
 
-priv fn is_child_chain_has_list(lists: [Vec<ComplexSel>], lid: u64) -> bool {
+/// Each item is a chain of children, as in `:has(> a > b)`, or one descendant, as in `:has(a)`.
+priv fn is_local_has_list(lists: [Vec<ComplexSel>], lid: u64) -> bool {
     let items: view Vec<ComplexSel> = lists[lid]
     for i in 0..items.len() {
         let c: view ComplexSel = items[i]
         if c.never { continue }
+        if c.steps.len() == 1 && c.steps[0].combinator == ' ' && c.steps[0].compound.local_only { continue }
         for s in 0..c.steps.len() {
             if c.steps[s].combinator != '>' || !c.steps[s].compound.local_only { return false }
         }
@@ -409,7 +419,7 @@ priv fn SelectorParser.parse_compound(mut p: SelectorParser) -> CompoundSel fail
                 if !is_local_list(p.lists.view_of(), lid) { non_local = true }
             },
             .Has(lid) => {
-                if !is_child_chain_has_list(p.lists.view_of(), lid) { non_local = true }
+                if !is_local_has_list(p.lists.view_of(), lid) { non_local = true }
             },
             .FirstChild | .LastChild | .OnlyChild => {
                 pos_count += 1
@@ -520,6 +530,7 @@ priv fn SelectorParser.parse_pseudo(mut p: SelectorParser, mut c: CompoundSel) f
                 p.in_has = true
                 let lid = p.parse_list(true, true)?
                 p.in_has = false
+                if is_local_has_list(p.lists.view_of(), lid) { p.local_has.push(lid) }
                 c.pseudos.push(.Has(lid))
             },
             "nth-child" => p.parse_nth(mut c, false, false)?,
@@ -938,7 +949,7 @@ priv fn matches_local_pseudos(plan: SelectorPlan, nodes: [html.Node], id: u64, c
             .Never => false,
             .Is(lid) => matches_local_list(plan, nodes, id, lid),
             .Not(lid) => !matches_local_list(plan, nodes, id, lid),
-            .Has(lid) => matches_child_chain_has(plan, nodes, id, lid),
+            .Has(lid) => matches_local_has(plan, nodes, id, lid),
             _ => false,
         }
         if !ok { return false }
@@ -990,15 +1001,65 @@ priv fn matches_child_chain_step(plan: SelectorPlan, nodes: [html.Node], id: u64
     false
 }
 
-priv fn matches_child_chain_has(plan: SelectorPlan, nodes: [html.Node], id: u64, lid: u64) -> bool {
+/// Finds what the descendant items of every local `:has()` match, each with one scan of the page.
+priv fn find_has_hits(nodes: [html.Node], plan: SelectorPlan) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if plan.local_has.is_empty() { return out }
+    for lid in 0..plan.lists.len() {
+        let hits: Vec<u64> = []
+        if plan.local_has.contains(lid) {
+            let items: view Vec<ComplexSel> = plan.lists[lid]
+            for i in 0..items.len() {
+                let item: view ComplexSel = items[i]
+                if item.never || item.steps[0].combinator != ' ' { continue }
+                let part: Vec<u64> = []
+                scan_single_local_into(plan, nodes, item.steps[0].compound, 1, nodes.len, mut part)
+                if hits.is_empty() {
+                    hits = move part
+                } else {
+                    hits = merge_sorted_unique(hits, part)
+                }
+            }
+        }
+        out.push(move hits)
+    }
+    out
+}
+
+/// Whether one of `hits`, in document order, is a descendant of `id`. Descendants follow their
+/// ancestor without a gap, so only the first hit after `id` can decide. The walk down the last
+/// children is bounded by the parser's nesting limit and allocates nothing.
+priv fn has_descendant_hit(nodes: [html.Node], id: u64, hits: Vec<u64>) -> bool {
+    let low: u64 = 0
+    let high = hits.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if hits[middle] <= id { low = middle + 1 } else { high = middle }
+    }
+    if low == hits.len() || is_template_tag(nodes[id].tag) { return false }
+    let hit = hits[low]
+    let last = id
+    while last < hit {
+        let kids: [u64] = nodes[last].children.view_of()
+        if kids.len == 0 { return false }
+        last = kids[kids.len - 1]
+    }
+    true
+}
+
+priv fn matches_local_has(plan: SelectorPlan, nodes: [html.Node], id: u64, lid: u64) -> bool {
     let items: view Vec<ComplexSel> = plan.lists[lid]
+    let descendants = false
     for i in 0..items.len() {
         let item: view ComplexSel = items[i]
-        if !item.never && matches_child_chain_step(plan, nodes, id, item.steps.view_of(), 0) {
+        if item.never { continue }
+        if item.steps[0].combinator == ' ' {
+            descendants = true
+        } else if matches_child_chain_step(plan, nodes, id, item.steps.view_of(), 0) {
             return true
         }
     }
-    false
+    descendants && has_descendant_hit(nodes, id, plan.has_hits[lid])
 }
 
 // ---------------------------------------------------------------------------

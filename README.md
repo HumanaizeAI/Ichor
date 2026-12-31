@@ -298,7 +298,7 @@ node benchmarks/queries.cjs --runs 7 --records 24000 --json benchmarks/results/q
 node benchmarks/report.cjs benchmarks/results/queries-{1000,6000,24000}.json > benchmarks/results/queries.html
 ```
 
-The [browser comparison](benchmarks/results/comparison.html) and [loss profiles](benchmarks/profiling.md) include cold framework pages, Playwright and separate phase timings.
+Compare [Chromium, Chrome, Lightpanda, Obscura and Ichor](benchmarks/results/standings.html), [18 tasks against Obscura](benchmarks/results/comparison.html), [large catalog lookups](benchmarks/results/catalog/index.html) and [individual timing phases](benchmarks/profiling.md).
 
 `make bench-browser` runs six suites: static CDP, live CDP, local JavaScript, HTTP, queries and load. The
 [browser chart](benchmarks/results/browser.html) shows the suites saved in its last run.
