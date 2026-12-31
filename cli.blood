@@ -6,8 +6,8 @@ pub struct Options {
     command: str,
     @cli.Command(positional: true, help: "HTTP(S) URL or - for UTF-8 HTML on stdin")
     urls: Vec<str>,
-    @cli.Command(help: "html, original, text, markdown, links, assets or cookies", default: "html")
-    dump: str,
+    @cli.Command(help: "html, original, text, markdown, links, assets or cookies (default html)")
+    dump: Option<str>,
     @cli.Command(help: "Time limit per URL in seconds", default: "30")
     timeout: u64,
     @cli.Command(help: "Permit private network requests")
@@ -30,12 +30,16 @@ pub struct Options {
     obey_robots: bool,
     @cli.Command(help: "Fail unless this CSS selector matches an element")
     selector: Option<str>,
-    @cli.Command(short: "s", help: "Also write a PNG of the page to this file")
+    @cli.Command(short: "s", help: "Write a PNG of the page to this file. The page itself is output only with --dump or --output")
     screenshot: Option<str>,
     @cli.Command(help: "Screenshot width in pixels, 1 to 4096", default: "1280")
     width: u64,
     @cli.Command(help: "Screenshot height in pixels, 1 to 4096", default: "720")
     height: u64,
+    @cli.Command(help: "Seconds to pause between loading the page and output, 0 to 300")
+    wait: Option<u64>,
+    @cli.Command(help: "load, domcontentloaded or networkidle. Without scripts or subresources, a page reaches all three once parsed")
+    wait_until: Option<str>,
     @cli.Command(help: "Run the scripts in HTML from stdin. Use only with HTML you trust")
     trusted_scripts: bool,
     @cli.Command(short: "e", help: "Print the result of this JavaScript instead of the page. Needs --trusted-scripts")
@@ -69,9 +73,21 @@ test "global and fetch flags" {
     assert o.command == "fetch"
     assert o.urls.len() == 1
     assert o.urls[0] == "-"
-    assert o.dump == "text"
+    assert dump_mode(o) == "text"
     assert o.quiet
     assert o.allow_private_network
+}
+
+pub fn dump_mode(o: Options) -> str {
+    match o.dump {
+        .Some(mode) => mode.clone(),
+        .None => "html",
+    }
+}
+
+/// A screenshot replaces the page unless the page is asked for too.
+pub fn wants_page(o: Options) -> bool {
+    o.screenshot is .None || o.dump is .Some(_) || o.output is .Some(_)
 }
 
 /// Commands that load no page of their own. Page options they would ignore are errors.
@@ -81,7 +97,7 @@ priv fn service_usage_error(o: Options) -> Option<str> {
         if !o.urls.is_empty() { return .Some("${o.command} takes no URL") }
         if o.user_agent is .Some(_) { return .Some("--user-agent requires fetch, scrape or identity") }
     }
-    if o.dump != "html" || o.obey_robots || o.trusted_scripts || o.file is .Some(_) || o.output is .Some(_) ||
+    if o.dump is .Some(_) || o.wait is .Some(_) || o.wait_until is .Some(_) || o.obey_robots || o.trusted_scripts || o.file is .Some(_) || o.output is .Some(_) ||
         o.base_url is .Some(_) || o.selector is .Some(_) || o.screenshot is .Some(_) || o.eval is .Some(_) || o.identity is .Some(_) {
         return .Some("page options require fetch or scrape")
     }
@@ -95,6 +111,21 @@ priv fn service_usage_error(o: Options) -> Option<str> {
     .None
 }
 
+/// Ichor loads no subresources, so a page without scripts reaches every milestone as soon as it is parsed.
+/// Trusted scripts run on a virtual clock that has finished before a real delay could start.
+priv fn wait_usage_error(o: Options) -> Option<str> {
+    if o.wait is .None && o.wait_until is .None { return .None }
+    if o.command != "fetch" { return .Some("--wait and --wait-until require fetch") }
+    if o.trusted_scripts { return .Some("--wait and --wait-until cannot be used with --trusted-scripts") }
+    if dump_mode(o) == "original" { return .Some("--wait and --wait-until cannot be used with --dump original") }
+    if (o.wait ?? 0) > 300 { return .Some("--wait must be between 0 and 300 seconds") }
+    if o.wait_until is .Some(milestone) {
+        let known: Vec<str> = ["load", "domcontentloaded", "networkidle"]
+        if !known.contains(milestone) { return .Some("--wait-until must be load, domcontentloaded or networkidle") }
+    }
+    .None
+}
+
 /// Options that need a parsed page, a screenshot or a script engine.
 priv fn page_usage_error(o: Options) -> Option<str> {
     if o.width == 0 || o.width > 4096 || o.height == 0 || o.height > 4096 {
@@ -102,16 +133,17 @@ priv fn page_usage_error(o: Options) -> Option<str> {
     }
     let from_stdin = o.command == "fetch" && o.urls.len() == 1 && o.urls[0] == "-"
     if o.trusted_scripts && !from_stdin { return .Some("--trusted-scripts requires fetch from stdin") }
-    if o.dump == "cookies" && from_stdin { return .Some("--dump cookies requires a URL") }
-    if (o.dump == "original" || o.dump == "cookies") &&
+    if dump_mode(o) == "cookies" && from_stdin { return .Some("--dump cookies requires a URL") }
+    if (dump_mode(o) == "original" || dump_mode(o) == "cookies") &&
         (o.trusted_scripts || o.selector is .Some(_) || o.screenshot is .Some(_)) {
         return .Some("--selector, --screenshot and --trusted-scripts cannot be used with --dump original or cookies")
     }
     if o.screenshot is .Some(_) && o.command != "fetch" { return .Some("--screenshot requires fetch") }
+    if wait_usage_error(o) is .Some(reason) { return .Some(reason) }
     if o.eval is .Some(expression) {
         if !o.trusted_scripts { return .Some("--eval requires --trusted-scripts") }
         if expression.trim().is_empty() { return .Some("--eval requires an expression") }
-        if o.dump != "html" || o.selector is .Some(_) || o.screenshot is .Some(_) {
+        if dump_mode(o) != "html" || o.selector is .Some(_) || o.screenshot is .Some(_) {
             return .Some("--eval cannot be used with --dump, --selector or --screenshot")
         }
     }
@@ -128,8 +160,8 @@ pub fn usage_error(o: Options) -> Option<str> {
     if o.http || o.slim { return .Some("--http and --slim require mcp") }
     if o.file is .Some(_) {
         if o.command != "fetch" || !o.urls.is_empty() { return .Some("--file requires fetch without a URL") }
-        if (o.dump != "html" && o.dump != "original") || o.output is .Some(_) || o.base_url is .Some(_) ||
-            o.selector is .Some(_) || o.screenshot is .Some(_) {
+        if (dump_mode(o) != "html" && dump_mode(o) != "original") || o.output is .Some(_) || o.base_url is .Some(_) ||
+            o.selector is .Some(_) || o.screenshot is .Some(_) || o.wait is .Some(_) || o.wait_until is .Some(_) {
             return .Some("--file prints only status lines, so page and output options do not apply")
         }
     } else if o.urls.is_empty() || (o.command == "fetch" && o.urls.len() != 1) {
@@ -142,7 +174,7 @@ pub fn usage_error(o: Options) -> Option<str> {
         return .Some("--concurrency must be between 1 and 64")
     }
     let modes: Vec<str> = ["html", "original", "text", "markdown", "links", "assets", "cookies"]
-    if !modes.contains(o.dump) {
+    if !modes.contains(dump_mode(o)) {
         return .Some("unknown --dump mode")
     }
     if page_usage_error(o) is .Some(reason) { return .Some(reason) }
@@ -178,7 +210,7 @@ test "valid scrape and stdin command lines" {
     let batch = parse_options(["scrape", "u", "v"])?
     assert batch.timeout == 30
     assert !batch.allow_private_network
-    assert batch.dump == "html"
+    assert dump_mode(batch) == "html"
     assert usage_error(batch) is .None
     let input = parse_options(["fetch", "--base-url=https://example.org", "--output", "result", "-"])?
     assert usage_error(input) is .None
@@ -212,5 +244,21 @@ test "page options reject combinations they cannot honor" {
     }
     for line in ["fetch --file f url", "fetch --file f --dump text", "scrape --file f", "scrape --screenshot p url", "fetch --width 0 -", "fetch --height 4097 -", "fetch --dump original --selector p -"] {
         assert line_error(line)? is .Some(_)
+    }
+}
+
+test "waiting applies to one fetched page without scripts" {
+    for line in ["fetch --wait 0 url", "fetch --wait 300 -", "fetch --wait-until networkidle url", "fetch --wait 1 --wait-until load --dump cookies url"] {
+        assert line_error(line)? is .None
+    }
+    for line in ["fetch --wait 301 url", "fetch --wait-until idle url", "fetch --wait 1 --dump original url", "scrape --wait 1 url", "fetch --file f --wait 1", "mcp --wait-until load", "fetch --trusted-scripts --wait 1 -"] {
+        assert line_error(line)? is .Some(_)
+    }
+}
+
+test "a screenshot outputs the page only on request" {
+    assert !wants_page(parse_options(["fetch", "--screenshot", "p", "url"])?)
+    for line in ["fetch url", "fetch --screenshot p --dump html url", "fetch --screenshot p --output f url"] {
+        assert wants_page(parse_options(line.split(" "))?)
     }
 }

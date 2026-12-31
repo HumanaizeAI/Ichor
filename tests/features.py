@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 import cli
@@ -97,6 +98,13 @@ class FeatureTests(cli.Case):
         self.fails(self.stdin("--selector", "p.missing"), 1, "no element matches --selector")
         self.fails(self.stdin("--selector", "p["), 1, "ichor: ")
         self.ok(self.fetch("/open", "--selector", "p"))
+        # The README example, then a page with a title and text but no heading, as example.com is now.
+        heading = ("--selector", "h1", "--dump", "text")
+        self.assertEqual(self.ok(self.stdin(*heading, page=b"<h1>Hello</h1>")), "Hello\n")
+        plain = (b"<!doctype html><html><head><title>Example Domain</title></head>"
+                 b"<body><div><p>This domain is for use in examples.</p></div></body></html>")
+        self.fails(self.stdin(*heading, page=plain), 1, "no element matches --selector")
+        self.assertEqual(self.ok(self.stdin("--dump", "text", page=plain)), "This domain is for use in examples.\n")
 
     def test_screenshot(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -110,6 +118,43 @@ class FeatureTests(cli.Case):
             path.unlink()
             self.fails(self.stdin("--selector", "table", "--screenshot", str(path)), 1, "no element matches")
             self.assertFalse(path.exists())
+
+    def test_screenshot_prints_the_page_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            png, page = pathlib.Path(folder, "page.png"), pathlib.Path(folder, "page.html")
+            for args, printed in (([], ""), (["--dump", "text"], "open\n"),
+                                  (["--dump", "html"], self.ok(self.fetch("/open")))):
+                with self.subTest(args=args):
+                    self.assertEqual(self.ok(self.fetch("/open", "--screenshot", str(png), *args)), printed)
+                    self.assertEqual(png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                    png.unlink()
+            self.assertEqual(self.ok(self.fetch("/open", "-s", str(png), "-o", str(page))), "")
+            self.assertTrue(png.exists())
+            self.assertIn("<p>open</p>", page.read_text(), "--output asks for the page")
+
+    def test_wait_until_accepts_static_milestones(self):
+        for milestone in ("load", "domcontentloaded", "networkidle"):
+            with self.subTest(milestone=milestone):
+                self.server.paths.clear()
+                self.assertEqual(self.ok(self.fetch("/open", "--dump", "text", "--wait-until", milestone)), "open\n")
+                self.assertEqual(self.server.paths, ["/open"])
+        self.server.paths.clear()
+        for milestone in ("", "LOAD", "commit", "bogus"):
+            with self.subTest(milestone=milestone):
+                self.fails(self.fetch("/open", "--wait-until", milestone), 2, "--wait-until must be")
+        self.assertEqual(self.server.paths, [])
+
+    def test_wait_is_a_fixed_delay(self):
+        def timed(*args):
+            start = time.monotonic()
+            self.assertEqual(self.ok(self.fetch("/open", "--dump", "text", *args)), "open\n")
+            return time.monotonic() - start
+
+        self.assertGreaterEqual(timed("--wait", "1"), 1)
+        self.assertLess(timed("--wait", "0"), 1)
+        start = time.monotonic()
+        self.fails(self.fetch("/missing", "--wait", "30"), 1, "HTTP status 404")
+        self.assertLess(time.monotonic() - start, 10, "a failed fetch must not wait")
 
     def has_engine(self):
         """The default build must refuse scripts. The build from make live must run them."""
@@ -181,6 +226,11 @@ class FeatureTests(cli.Case):
             ["fetch", "--dump", "cookies", "-"], ["fetch", "--dump", "original", "--selector", "p", "-"],
             ["fetch", "--width", "0", "-"], ["fetch", "--height", "4097", "-"],
             ["scrape", "--screenshot", "x", self.base], ["fetch", "--trusted-scripts", "--eval", "", "-"],
+            ["fetch", "--wait", "301", "-"], ["fetch", "--wait=-1", "-"], ["fetch", "--wait", "x", "-"],
+            ["fetch", "--dump", "original", "--wait", "1", "-"], ["scrape", "--wait", "1", self.base],
+            ["fetch", "--file", "x", "--wait-until", "load"], ["serve", "--wait", "1"],
+            ["fetch", "--trusted-scripts", "--wait", "1", "-"],
+            ["fetch", "--trusted-scripts", "--wait-until", "load", "-"],
         ):
             with self.subTest(args=args):
                 result = execute(BINARY, *args)

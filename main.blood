@@ -55,15 +55,15 @@ priv fn capture(page: Page, o: Options) -> Result<Vec<u8>, str> {
 
 /// `original` keeps the exact bytes and `cookies` has its own JSON. Other modes decode and parse the page.
 priv fn extract(move page: Page, o: Options) -> Result<Vec<u8>, str> {
-    if o.dump == "original" { return .Ok(move page.body) }
-    if o.dump == "cookies" { return .Ok(std.bytes.of_str(page.cookies)) }
+    if dump_mode(o) == "original" { return .Ok(move page.body) }
+    if dump_mode(o) == "cookies" { return .Ok(std.bytes.of_str(page.cookies)) }
     let from_stdin = page.url.is_empty()
     let source = match page_source(page) {
         .Ok(text) => text.clone(),
         .Err(reason) => return .Err(reason.clone()),
     }
     let base: view str = if from_stdin { o.base_url ?? "" } else { page.url }
-    let output = render(source, base, o.dump) catch { e => return .Err("HTML parse failed: $e") }
+    let output = render(source, base, dump_mode(o)) catch { e => return .Err("HTML parse failed: $e") }
     .Ok(std.bytes.of_str(output))
 }
 
@@ -72,7 +72,7 @@ priv fn write_fetch(output: [u8], o: Options) needs { std.sys.Fs, std.sys.Stdio 
         std.sys.Fs.write_atomic(path, output)?
     } else {
         std.sys.Stdio.write_out(output)?
-        if o.dump != "original" { std.sys.Stdio.write_out("\n")? }
+        if dump_mode(o) != "original" { std.sys.Stdio.write_out("\n")? }
     }
 }
 
@@ -108,7 +108,7 @@ priv fn write_batch(start: u64, results: [Result<str, str>]) -> u8 needs { std.s
 
 pub fn request(url: str, o: Options) -> Result<Page, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if o.obey_robots || o.dump == "cookies" {
+    if o.obey_robots || dump_mode(o) == "cookies" {
         return fetch_with_policy(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout, o.obey_robots)
     }
     fetch_url(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout)
@@ -154,12 +154,14 @@ priv fn fetch_one(o: Options) -> Result<(), str>
     }
     match move prepare_result(move fetched, o) {
         .Ok(page) => {
+            if o.wait is .Some(seconds) { std.sys.Clock.sleep(std.time.millis((seconds * 1000).to_i64())) }
             if o.screenshot is .Some(path) {
                 match capture(page, o) {
                     .Ok(png) => std.sys.Fs.write_atomic(path, png)?,
                     .Err(reason) => return .Err(reason.clone()),
                 }
             }
+            if !wants_page(o) { return .Ok(()) }
             match extract(move page, o) {
                 .Ok(output) => write_fetch(output, o)?,
                 .Err(reason) => return .Err(reason.clone()),

@@ -5,53 +5,52 @@ browser, in original [Blood](https://github.com/anomalyco/blood). Every area is 
 work runs in parallel. A lane waits only for the code listed under
 [Hard dependencies](#hard-dependencies).
 
-Status is as of 2026-12-31, as the first set of parallel lanes is being integrated.
+Status is as of 2026-12-31. The first set of parallel lanes was integrated in `96d5e1d`.
 
 ## Where it stands
 
-"Integrating" means the code exists but `make check` has not yet passed with all lanes together.
-
 | Part | State |
 | --- | --- |
-| Static `fetch` and `scrape` | Passed `make check` on Ubuntu 24.04 and macOS 15 in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53040678951), before this integration |
-| Exact-host cookies, robots.txt, `--selector`, `--file`, user-agent identities | Integrating |
-| JSON worker, and MCP over stdio and loopback HTTP | Integrating, static pages only |
-| Screenshots | Integrating. First styles and layout, using only CSS inside the page. |
-| CDP and WebDriver | Integrating. Loopback subsets for static pages, without scripts, input or screenshots. |
-| V8 | Integrating as a separate local build for inline scripts in trusted HTML from stdin |
-| Feature coverage | [`tests/coverage.py`](tests/coverage.py) compares the build with recorded Obscura 0.3.0 results |
-| Benchmarks | A [static baseline](benchmarks/results/baseline.html) from before the integration. Combined results are planned at `benchmarks/results/integrated.html`. |
+| Tests | `96d5e1d` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53044185766). Linux arm64 is untested. |
+| Static pages | `fetch`, `scrape`, `--file`, `--selector`, robots.txt, exact-host cookies and user-agent identities. `--wait` is a fixed delay, and `--wait-until` accepts milestones that a static page has already reached. Both came after `96d5e1d`. |
+| HTML | An original parser based on the HTML Standard's insertion modes. All 37 [recorded outputs](tests/html_mismatches.py), including the original 19, match Obscura 0.3.0. No `html5lib-tests` run yet. |
+| Agents | JSON worker, and MCP over stdio and loopback HTTP, for static pages |
+| Screenshots | PNG from CSS and `data:` images inside the page. CDP and WebDriver capture came after `96d5e1d` and are tested only locally. |
+| CDP and WebDriver | Loopback subsets without scripts or input. Playwright's `connectOverCDP`, `newPage` and `goto` work for `http:` and `data:` URLs. `page.title()` fails because it needs scripts. |
+| V8 | A separate build for inline scripts in trusted HTML from stdin. The heap limit is 512 MiB. TurboFan is off so that deadlines work, which can slow long scripts. Untested on Linux. |
+| Benchmarks | [Static pages](benchmarks/results/integrated.html) and [screenshots](benchmarks/results/render.json) on one busy macOS arm64 machine, and static pages on [hosted Linux x86-64](benchmarks/results/ubuntu-96d5e1d.json) |
 
-**Still needed for this integration:** `make check` on macOS and Linux, `make parity` and the static
-benchmark on Linux, `make check-live` locally, and the combined benchmark.
+On the three screenshot test pages, 0% (boxes), 0.5% (layout) and 2.8% (text) of pixels differ from
+Obscura's. Three small pages do not show general rendering parity. `tests/coverage.py` prints the current
+count of advertised and matching features.
 
 ## What still prevents switching
 
 1. Pages from the network cannot run JavaScript, and there is no isolated process to run it in.
-2. There is no page that stays live between commands, so there are no waits, clicks, typing or form
-   submission.
-3. The HTML parser does not follow the HTML5 algorithm.
-4. Screenshots do not load linked stylesheets, images or fonts, and have not been compared with
-   Obscura's.
+2. There is no scripted page that stays live between commands, so waiting for script changes, clicks,
+   typing and form submission do not work.
+3. HTML5 conformance is unmeasured beyond the recorded cases.
+4. Screenshots do not load linked stylesheets, images or fonts.
 5. There are no proxies, saved cookies or saved storage.
-6. Puppeteer and Playwright suites have not been run.
+6. Most CDP methods are missing. Playwright works only for basic navigation, and Puppeteer has not been
+   tested.
 7. There is no license, release package or release build of V8.
 
-Items 1, 3, 4, 5 and 7 can progress in parallel now. Item 2 needs a V8 page that outlives one script.
-Client suites in item 6 can run now to find gaps, but need item 2 to pass.
+All of these can progress in parallel, except that item 2 needs a V8 page that outlives one script, and
+the script and input parts of item 6 need item 2.
 
 The rest is large. At the pinned commit, Obscura has 265,941 lines of Rust and 29,234 of
 JavaScript, including tests and excluding vendored libraries. Rendering is 94,279 of the Rust
 lines, the JavaScript runtime 64,428, CDP 34,961, browser and page 20,552, and WebGL 14,901.
 It also relies on html5ever, V8 and Taffy.
 
-## Lanes being integrated
+## File owners
 
-Each file has one owner until its lane is merged.
+Parallel lanes use these boundaries, so each file has one owner at a time.
 
 | Lane | Owns |
 | --- | --- |
-| HTML | `document.blood`, `document_tests.blood`, `tests/html_mismatches.py` |
+| HTML | `parser*.blood`, `document.blood`, `document_tests.blood`, `tests/html_mismatches.py` |
 | Selectors | `selectors.blood`, `selectors_tests.blood` |
 | Navigation | `transport.blood`, `charset.blood`, `net_*.blood` |
 | Agents | `mcp*.blood`, `worker.blood`, `tests/mcp.py`, `tests/worker.py` |
@@ -72,17 +71,17 @@ different files.
 
 | Area | Work packages |
 | --- | --- |
-| Document | HTML5 tree builder and editable DOM, forms and tables, shadow roots, templates, iframes with `srcdoc` and sandboxing |
+| Document | `html5lib-tests` run and fixes, one editable DOM for all modules, shadow roots, iframes with `srcdoc` and sandboxing |
 | Network | HTTP proxies, SOCKS5 proxies, remaining encodings and Brotli, cookies shared across subdomains, referrer and origin rules, tracker blocking, request interception |
 | JavaScript core | Pages that outlive one script, external and module scripts, real-time event loop, observers |
 | Web APIs | Fetch and XHR, Web Crypto, storage and IndexedDB, workers |
-| Live CLI | `--eval` on web pages, `--wait`, `--wait-until`, adaptive settling |
-| CDP | One package per missing group of domains, input, screenshots, child frames, file inputs, tokens, worker recycling, ready file |
+| Live CLI | `--eval` on web pages, waits that follow scripts and network activity, adaptive settling |
+| CDP | One package per missing group of domains, input, child frames, file inputs, tokens, worker recycling, ready file |
 | Profiles | Saved cookies and localStorage, isolation between connections |
 | MCP | Live and input tools, access tokens, PDF |
 | Layout | Linked stylesheets, remaining CSS, scrolling, animation, DOM geometry |
 | Paint | Network images, web fonts and text shaping, PDF, screencast |
-| WebDriver | Scripts, input, cookies, windows and screenshots from the reference's single-session subset |
+| WebDriver | Scripts, input, cookies and windows from the reference's single-session subset |
 | Stealth | Matching TLS, HTTP and `navigator` profiles for each `--platform` |
 | WebGL | Opt-in WebGL 1 on Linux in its own process |
 | Library | Public Blood API for browser, page, element and cookies |
@@ -95,10 +94,9 @@ Anything not listed here can start now against fixtures.
 
 | Work | Needs | Until then |
 | --- | --- | --- |
-| DOM bindings on web pages, live geometry | HTML5 tree builder and editable DOM | Extend the trusted-only DOM in `live/`, and layout over the parsed tree |
+| DOM bindings on web pages, live geometry | One editable DOM for all modules | Extend the trusted-only DOM in `live/`, and layout over the parsed tree |
 | `fetch` in JavaScript | V8 page and guarded request path | Test with inline scripts |
 | Live waits, input, CDP `Runtime`, live MCP tools | V8 page that outlives one script | Build protocol handling and static methods |
-| Screenshots over CDP and WebDriver | PNG capture merged | Return a protocol error |
 | JavaScript on web pages | Isolation | Trusted HTML from stdin only, in a separate build |
 
 Four shared interfaces keep the lanes compatible. Whoever needs one first writes the smallest
@@ -160,8 +158,9 @@ specification.
   platform.
 - **V8 threads.** Blood tasks move between threads, and an isolate must not be used from two at
   once without a lock. One process per page or connection solves this along with isolation.
-- **HTML parsing.** `html.parse` is not an HTML5 parser, fails past 128 levels and returns a tree
-  that cannot be edited. Fixing known differences does not replace the new tree builder.
+- **HTML parsing.** Extraction uses Ichor's own parser. Selectors, screenshots and the protocol servers
+  still read trees from the `html` package, which does not follow HTML5 and cannot be edited. Both
+  parsers limit how deeply a page can nest.
 - **TLS.** Blood's own TLS is unaudited, so releases use `tls.awslc`.
 - **Blood is pre-alpha.** Stay on the last working version if an upgrade fails.
 
@@ -170,14 +169,16 @@ specification.
 | Command | Contract |
 | --- | --- |
 | `make setup` | Installs the pinned, checksummed Blood toolchain and packages |
-| `make check` | Compiles, lints and tests on loopback, without the internet or the oracle, then reports coverage |
+| `make check` or `make lint` | One gate: compiles, lints and runs every offline test on loopback, then reports coverage |
 | `make setup-oracle` | Installs the pinned, checksummed Obscura 0.3.0 binary |
 | `make parity` | Compares static output with that binary, or with `OBSCURA=/absolute/path` |
 | `make bench` | Times static pages against the same binary |
 | `make check-live` | Builds and tests the opt-in V8 version. `make check` does not run it. |
 
 - A bug fix starts with a test that fails for the original reason and stays in the
-  [regression gate](tests/regressions.json).
+  [regression gate](tests/regressions.json). The gate records new failures itself, a recorded test must
+  exist and pass, and hosted CI rejects removing one from the list.
+- The lint gate also checks that the original malformed-HTML cases have not been changed.
 - `tests/coverage.py` reports advertised and matching features separately. Only IDs under `verified` in
   [tests/obscura.json](tests/obscura.json) count as done, and losing one fails `make check`.
 - Compare bytes. Normalize only named, unstable fields such as ports and dates.

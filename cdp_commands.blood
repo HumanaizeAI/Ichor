@@ -9,6 +9,9 @@ priv struct CdpSession {
     lifecycle: bool = false
     runtime: bool = false
     network: bool = false
+    /// The viewport that screenshots use.
+    width: u64 = BROWSER_WIDTH
+    height: u64 = BROWSER_HEIGHT
     auto_attach: bool = false
     discover: bool = false
     filter: std.json.Value = .Null
@@ -56,7 +59,7 @@ priv fn cdp_inert(method: str) -> bool {
     method is "Log.enable" | "Log.disable" | "Performance.enable" | "Performance.disable" |
         "Inspector.enable" | "Security.enable" | "Audits.enable" | "Runtime.runIfWaitingForDebugger" | "Page.bringToFront" |
         "Page.stopLoading" | "Target.activateTarget" | "Emulation.setFocusEmulationEnabled" | "DOM.enable" | "DOM.disable" |
-        "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride" | "Emulation.setTouchEmulationEnabled" |
+        "Emulation.setTouchEmulationEnabled" |
         "Emulation.setEmulatedMedia" | "Page.setInterceptFileChooserDialog" | "Browser.setDownloadBehavior"
 }
 
@@ -314,6 +317,12 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     }
     if method.starts_with("Page.") { return cdp_page(store, mut c, at, view_now, method, params) }
     match method {
+        "Emulation.setDeviceMetricsOverride" => cdp_metrics(mut c.sessions[at], params),
+        "Emulation.clearDeviceMetricsOverride" => {
+            c.sessions[at].width = BROWSER_WIDTH
+            c.sessions[at].height = BROWSER_HEIGHT
+            .Ok("{}")
+        },
         "Runtime.enable" => {
             if !c.sessions[at].runtime {
                 c.sessions[at].runtime = true
@@ -347,6 +356,46 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
             }
         },
         _ => missing,
+    }
+}
+
+priv fn cdp_number(params: std.json.Value, key: str, fallback: f64) -> Option<f64> {
+    if params.get_view(key) is .Some(value) { value.as_f64() } else { .Some(fallback) }
+}
+
+/// Sets the viewport for this session. A width or height of 0 keeps the default, as in Chrome.
+priv fn cdp_metrics(mut session: CdpSession, params: std.json.Value) -> Result<str, CdpError> {
+    let scale = cdp_number(params, "deviceScaleFactor", 0.0) ?? -1.0
+    if scale != 0.0 && scale != 1.0 { return cdp_invalid("only deviceScaleFactor 1 is supported") }
+    let sizes: Vec<u64> = []
+    for (key, usual) in [("width", BROWSER_WIDTH), ("height", BROWSER_HEIGHT)] {
+        let given: Option<u64> = if params.get_view(key) is .Some(value) { value.as_u64() } else { .None }
+        let .Some(n) = given else { return cdp_invalid("$key must be a non-negative integer") }
+        sizes.push(if n == 0 { usual } else { n })
+    }
+    if !browser_size_ok(sizes[0], sizes[1]) {
+        return cdp_invalid("viewport must be at most $RENDER_MAX_SIDE pixels per side and $BROWSER_MAX_PIXELS pixels")
+    }
+    session.width = sizes[0]
+    session.height = sizes[1]
+    .Ok("{}")
+}
+
+/// Draws the viewport. A clip must cover exactly that, because the page is never drawn beyond it.
+priv fn cdp_capture(store: view std.sync.Mutex<BrowserState>, s: CdpSession, tab: str, params: std.json.Value) -> Result<str, CdpError> needs { std.sys.Clock } {
+    if params.get_view("format") is .Some(value) {
+        if (value.as_str() ?? "") != "png" { return cdp_invalid("only the png format is supported") }
+    }
+    if params.get_view("clip") is .Some(clip) {
+        let whole = cdp_number(clip, "x", 0.0) == .Some(0.0) && cdp_number(clip, "y", 0.0) == .Some(0.0) && cdp_number(clip, "scale", 1.0) == .Some(1.0) &&
+            cdp_number(clip, "width", 0.0) == .Some(s.width.to_f64()) && cdp_number(clip, "height", 0.0) == .Some(s.height.to_f64())
+        if !whole { return cdp_invalid("clip must cover exactly the viewport at scale 1") }
+    } else if cdp_flag(params, "captureBeyondViewport") {
+        return cdp_invalid("captureBeyondViewport is not supported")
+    }
+    match browser_shot(store, tab, s.width, s.height) {
+        .Ok(data) => .Ok("{\"data\":\"$data\"}"),
+        .Err(reason) => cdp_fail(reason),
     }
 }
 
@@ -589,6 +638,7 @@ priv fn cdp_page(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at:
             c.before = std.mem.take(mut c.after)
             .Ok("{\"executionContextId\":$id}")
         },
+        "Page.captureScreenshot" => cdp_capture(store, c.sessions[at], v.id, params),
         "Page.close" => {
             let _ = cdp_close(store, mut c, v.id)
             .Ok("{}")

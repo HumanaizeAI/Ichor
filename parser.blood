@@ -1300,6 +1300,8 @@ priv fn TreeBuilder.declaration(mut b: TreeBuilder, data: [u8], at: u64) -> u64 
     let n = data.len()
     let rest = data[at..]
     b.skip_newline = false
+    // ponytail: this splits the text around `</>` in two, so inside <table> each half is placed alone.
+    // Join the halves if a real page ever does it.
     if rest.starts_with(b"</>") { return at + 3 }
     if rest.starts_with(b"<!--") {
         let text = ""

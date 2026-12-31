@@ -5,6 +5,11 @@ namespace ichor
 priv const BROWSER_MAX_TABS: u64 = 64
 priv const BROWSER_MAX_HISTORY: u64 = 50
 priv const BROWSER_BLANK: str = "<!DOCTYPE html>\n<html><head></head><body></body></html>"
+priv const BROWSER_WIDTH: u64 = 1280
+priv const BROWSER_HEIGHT: u64 = 720
+priv const BROWSER_MAX_PIXELS: u64 = 16_777_216
+/// Each one can hold a full canvas, so only a few are drawn at once and the rest wait.
+priv const BROWSER_MAX_DRAWING: u64 = 4
 priv const BROWSER_NO_PAGE: str = "page was closed"
 
 /// One loaded document. `tree` is parsed from `html`, so it always has html, head and body.
@@ -48,6 +53,8 @@ priv struct BrowserState {
     tabs: Vec<BrowserTab> = []
     contexts: Vec<BrowserContext> = []
     drivers: Vec<DriverSession> = []
+    /// Screenshots being drawn now.
+    drawing: u64 = 0
     next: u64 = 1
 }
 
@@ -225,6 +232,32 @@ priv fn browser_step(tab: BrowserTab, back: bool) -> Option<(str, BrowserMove)> 
     let at = if back { tab.at - 1 } else { tab.at + 1 }
     if at >= tab.history.len() { return .None }
     .Some((tab.history[at].url.clone(), .Entry { id: tab.history[at].id }))
+}
+
+priv fn browser_size_ok(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= RENDER_MAX_SIDE && height <= RENDER_MAX_SIDE && width * height <= BROWSER_MAX_PIXELS
+}
+
+/// The viewport of a page as a base64 PNG. Drawing happens without holding the store.
+priv fn browser_shot(store: view std.sync.Mutex<BrowserState>, tab: str, width: u64, height: u64) -> Result<str, str> needs { std.sys.Clock } {
+    if !browser_size_ok(width, height) { return .Err("viewport must be 1 to $RENDER_MAX_SIDE pixels per side and at most $BROWSER_MAX_PIXELS pixels") }
+    let deadline = serve_deadline(CDP_TIMEOUT * 1_000_000_000)
+    while !store.with(|mut s: BrowserState| -> bool {
+        if s.drawing >= BROWSER_MAX_DRAWING { return false }
+        s.drawing += 1
+        true
+    }) {
+        if std.sys.Clock.now() >= deadline { return .Err("too many screenshots are being drawn") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let source = store.with(|mut s: BrowserState| -> Option<str> {
+        if browser_find(s, tab) is .Some(i) { .Some(s.tabs[i].doc.html.clone()) } else { .None }
+    })
+    let drawn: Result<Vec<u8>, str> = match source { .Some(text) => screenshot(text, width, height), .None => .Err(BROWSER_NO_PAGE) }
+    store.with(|mut s: BrowserState| -> () { s.drawing -= 1 })
+    let png = drawn?
+    if png.len() > MAX_PAGE_BYTES { return .Err("screenshot exceeds 8 MiB, use a smaller viewport") }
+    .Ok(std.enc.base64_str(png, .Standard))
 }
 
 /// Visible text with collapsed spaces and one line per block. CSS is not applied.

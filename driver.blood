@@ -24,7 +24,7 @@ priv fn driver_error(error: str, message: str) -> ServeReply {
 
 /// W3C commands that need scripts, layout, input or cookies.
 priv fn driver_unsupported(name: str) -> bool {
-    name is "execute" | "screenshot" | "cookie" | "actions" | "print" | "alert" | "frame" | "window" | "element" | "elements" | "shadow"
+    name is "execute" | "cookie" | "actions" | "print" | "alert" | "frame" | "window" | "element" | "elements" | "shadow"
 }
 
 /// The verbs of the commands this server implements, or "" for any other path.
@@ -33,7 +33,7 @@ priv fn driver_verbs(parts: [str]) -> str {
         2 => "DELETE",
         3 => match parts[2] {
             "timeouts" | "url" | "window" => if parts[2] == "window" { "GET POST DELETE" } else { "GET POST" },
-            "title" | "source" => "GET",
+            "title" | "source" | "screenshot" => "GET",
             "back" | "forward" | "refresh" | "element" | "elements" => "POST",
             _ => "",
         },
@@ -102,6 +102,10 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
         },
         "title" => driver_read(store, session, |t| cdp_json(t.doc.title)),
         "source" => driver_read(store, session, |t| cdp_json(t.doc.html)),
+        "screenshot" => match browser_shot(store, session.tab, BROWSER_WIDTH, BROWSER_HEIGHT) {
+            .Ok(data) => driver_ok("\"$data\""),
+            .Err(reason) => driver_error("unable to capture screen", reason),
+        },
         "window" => {
             if parts.len() == 4 { return driver_ok("[\"${session.tab}\"]") }
             if method == "GET" { return driver_ok("\"${session.tab}\"") }

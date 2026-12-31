@@ -264,6 +264,11 @@ class LiveTests(unittest.TestCase):
         page = "<script>var log = []</script>" + page
         self.assertEqual(json.loads(self.value("log", page)), ["external", "inserted true", "external"])
 
+    def test_platform_apis_are_ready_before_page_scripts(self):
+        page = """<script>localStorage.setItem('k', new URLSearchParams('?a=1&a=b+c').getAll('a').join());</script>"""
+        self.assertEqual(self.value("[localStorage.k, [...new TextEncoder().encode('é')], new TextDecoder().decode(new Uint8Array([226, 152, 149]))]", page),
+                         '["1,b c",[195,169],"☕"]')
+
     def test_deadline_stops_every_kind_of_loop(self):
         for source in (
             "while (true) {}", "try { while (true) {} } catch {} finally { while (true) {} }",

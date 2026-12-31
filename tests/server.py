@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -27,6 +28,7 @@ DATA_URL = "data:text/html,<title>Ichor</title><h1>Ready</h1>"
 PAGES = {
     "/one": '<!DOCTYPE html><html><head><title>One &amp; 1</title></head><body><h1 id="top" class="a b">First</h1>'
             '<p>Some <b>bold</b> text</p><a href="/two">Go two</a><input disabled value="v"><script>document.title = "ran"</script></body></html>',
+    "/paint": '<body style="margin:0;background:#00ff00"><div style="width:50px;height:40px;background:#ff0000"></div></body>',
     "/two": "<title>Two</title><p id=only>Second",
 }
 
@@ -51,6 +53,43 @@ class Fixture(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+def decode_png(data):
+    """Return width, height and an (r, g, b) reader. Every chunk checksum and every row is checked."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError("not a PNG")
+    at, chunks = 8, []
+    while at < len(data):
+        size, = struct.unpack(">I", data[at:at + 4])
+        kind, body = data[at + 4:at + 8], data[at + 8:at + 8 + size]
+        if struct.unpack(">I", data[at + 8 + size:at + 12 + size])[0] != zlib.crc32(kind + body):
+            raise AssertionError(f"bad checksum in {kind}")
+        chunks.append((kind, body))
+        at += 12 + size
+    if chunks[0][0] != b"IHDR" or chunks[-1] != (b"IEND", b""):
+        raise AssertionError([kind for kind, _ in chunks])
+    width, height, depth, color, *rest = struct.unpack(">IIBBBBB", chunks[0][1])
+    if depth != 8 or color not in (2, 6) or rest != [0, 0, 0]:
+        raise AssertionError(f"unexpected PNG layout {depth, color, rest}")
+    step = 3 if color == 2 else 4
+    stride = width * step
+    raw = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
+    if len(raw) != height * (stride + 1):
+        raise AssertionError("wrong pixel data size")
+    rows, above = [], bytes(stride)
+    for y in range(height):
+        mode, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if mode > 4:
+            raise AssertionError(f"bad filter {mode}")
+        for i in range(stride if mode else 0):
+            left, up, corner = (row[i - step], above[i], above[i - step]) if i >= step else (0, above[i], 0)
+            guess = left + up - corner
+            row[i] = row[i] + (0, left, up, (left + up) // 2,
+                               min((left, up, corner), key=lambda value: abs(guess - value)))[mode] & 255
+        rows.append(row)
+        above = row
+    return width, height, lambda x, y: tuple(rows[y][x * step:x * step + 3])
 
 
 class Running:
@@ -300,6 +339,41 @@ class CdpServerTests(ServerCase):
         for bad in ("data:text/html", "data:text/html;base64,***", "data:image/png;base64,AAAA"):
             self.assertIn("errorText", client.ok("Page.navigate", {"url": bad}, session), bad)
 
+    def test_capture_screenshot(self):
+        client, _, session = self.page(self.base + "/paint")
+
+        def capture(**params):
+            data = client.ok("Page.captureScreenshot", params, session)["data"]
+            return decode_png(base64.b64decode(data, validate=True))
+
+        for size in ((320, 200), (200, 320)):
+            client.ok("Emulation.setDeviceMetricsOverride", {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False}, session)
+            for params in ({}, {"format": "png", "clip": {"x": 0, "y": 0, "width": size[0], "height": size[1], "scale": 1}}):
+                with self.subTest(size=size, params=params):
+                    width, height, pixel = capture(**params)
+                    self.assertEqual((width, height), size)
+                    self.assertEqual([pixel(0, 0), pixel(49, 39), pixel(50, 39), pixel(49, 40), pixel(width - 1, height - 1)],
+                                     [(255, 0, 0), (255, 0, 0), (0, 255, 0), (0, 255, 0), (0, 255, 0)])
+        for params in ({"format": "jpeg"}, {"format": "webp"}, {"format": 1}, {"captureBeyondViewport": True},
+                       {"clip": {"x": 1, "y": 0, "width": 200, "height": 320, "scale": 1}}, {"clip": {"x": 0, "y": 0, "width": 10, "height": 10, "scale": 1}}):
+            with self.subTest(params=params):
+                self.assertEqual(client.call("Page.captureScreenshot", params, session)["error"]["code"], -32602)
+        for bad in ({"width": 16385, "height": 1}, {"width": 5000, "height": 5000}, {"width": -1, "height": 10}, {"width": 1 << 63, "height": 2},
+                    {"width": 100}, {"width": 100, "height": 100, "deviceScaleFactor": 2}):
+            with self.subTest(bad=bad):
+                self.assertEqual(client.call("Emulation.setDeviceMetricsOverride", bad, session)["error"]["code"], -32602)
+        self.assertEqual(capture()[:2], (200, 320))
+        client.ok("Emulation.clearDeviceMetricsOverride", session=session)
+        self.assertEqual(capture()[:2], (1280, 720))
+
+    def test_screenshots_at_once_all_finish(self):
+        clients = [self.page(self.base + "/paint") for _ in range(8)]
+        for client, _, session in clients:
+            client.raw.sendall(encode(1, json.dumps({"id": 700, "method": "Page.captureScreenshot", "sessionId": session}).encode()))
+        for client, _, _ in clients:
+            data = base64.b64decode(client.receive()["result"]["data"], validate=True)
+            self.assertEqual(struct.unpack(">II", data[16:24]), (1280, 720))
+
     def test_failed_navigation_keeps_the_page(self):
         client, target, session = self.page(self.base + "/one")
         for url in (self.base + "/missing", "file:///etc/hosts", "javascript:alert(1)", "chrome://version", "nonsense"):
@@ -325,7 +399,7 @@ class CdpServerTests(ServerCase):
         for expression in ("1 + 1", "document.title = 'x'", "fetch('/')"):
             self.assertIn("JavaScript", client.call("Runtime.evaluate", {"expression": expression}, session)["error"]["message"])
         self.assertIn("JavaScript", client.call("Page.addScriptToEvaluateOnNewDocument", {"source": "alert(1)"}, session)["error"]["message"])
-        for method in ("Page.captureScreenshot", "Input.dispatchMouseEvent", "Fetch.enable", "Nope.nope"):
+        for method in ("Page.printToPDF", "Input.dispatchMouseEvent", "Fetch.enable", "Nope.nope"):
             self.assertEqual(client.call(method, session=session)["error"]["code"], -32601, method)
         for method in ("Page.navigate", "Browser.close"):  # The first needs a page session.
             self.assertEqual(client.call(method)["error"]["code"], -32601, method)
@@ -468,9 +542,17 @@ class WebDriverServerTests(ServerCase):
         self.value("POST", path + "/refresh", {})
         self.assertEqual(self.error("GET", f"{path}/element/{link}/text"), (404, "stale element reference"))
 
+    def test_screenshot(self):
+        path = self.session()
+        self.value("POST", path + "/url", {"url": self.base + "/paint"})
+        width, height, pixel = decode_png(base64.b64decode(self.value("GET", path + "/screenshot"), validate=True))
+        self.assertEqual((width, height), (1280, 720))
+        self.assertEqual([pixel(10, 10), pixel(1279, 719)], [(255, 0, 0), (0, 255, 0)])
+        self.assertEqual(self.error("POST", path + "/screenshot", {}), (405, "unknown method"))
+
     def test_unsupported_commands_are_errors(self):
         path = self.session()
-        for method, command in (("POST", "/execute/sync"), ("GET", "/screenshot"), ("GET", "/cookie"), ("POST", "/element/x/click"), ("POST", "/actions")):
+        for method, command in (("POST", "/execute/sync"), ("GET", "/element/x/screenshot"), ("GET", "/cookie"), ("POST", "/element/x/click"), ("POST", "/actions")):
             self.assertEqual(self.error(method, path + command, {} if method == "POST" else None), (500, "unsupported operation"), command)
         self.assertEqual(self.error("GET", path + "/nothing"), (404, "unknown command"))
         self.assertEqual(self.error("GET", "/json/version"), (404, "unknown command"))
