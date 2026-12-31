@@ -100,3 +100,20 @@ test "reopened formatting cannot multiply a large attribute without bound" {
     let source = "<p><b title='$title'>${"<p>x".repeat(100)}"
     assert (render(source, "", "text") ?? "rejected") == "rejected"
 }
+
+test "markdown collapses blank lines and trims blocks across nested elements" {
+    let source = "<div>\n\n<div>\n\n\n\n<p>\n a \n</p>\n\n\n</div></div><ul>\n<li> <p>b</p>\n<ol><li>c</li></ol></li></ul><h2>\u{a0}日本\u{3000}</h2>"
+    assert render(source, "", "markdown")? == "a\n\n- b\n\n1. c\n\n## 日本"
+    assert render("<blockquote><p>a</p><blockquote>b<br><br><br>c</blockquote></blockquote>", "", "markdown")? == "> a\n> \n> > b\n> > \n> > c"
+    assert render("<table><tr> <td>\na </td><td></td><th><b>c</b></th></tr></table>", "", "markdown")? == "| a |  | **c** |"
+}
+
+test "markdown keeps only the white space of links without a label" {
+    assert render("x<a href='/y'> </a>y<a href='/y'>\u{a0}</a>z<a href='/y'></a><a href='/y'>\u{a0}é</a>", "", "markdown")? == "x y\u{a0}z[é](/y)"
+    assert render("x<a> y </a>z", "", "markdown")? == "x y z"
+}
+
+test "html escapes text and attributes next to multibyte characters" {
+    let source = "<p title='é\u{a0}\"&amp;<>Â'>é\u{a0}\"&amp;&lt;&gt;Â</p>"
+    assert render(source, "", "html")? == "<!DOCTYPE html>\n<html><head></head><body><p title=\"é&nbsp;&quot;&amp;&lt;&gt;Â\">é&nbsp;\"&amp;&lt;&gt;Â</p></body></html>"
+}

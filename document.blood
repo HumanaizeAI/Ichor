@@ -7,7 +7,12 @@ pub fn render(source: str, base: str, mode: str) -> str fails { html.ParseError 
     match mode {
         "links" => links(tree, base_of(tree, base)),
         "assets" => assets(tree, base_of(tree, base)),
-        "markdown" => trim_js(markdown(tree, body_or_frameset(tree), "")),
+        "markdown" => {
+            let output = std.text.Builder.with_capacity(source.len())
+            markdown(mut output, tree, body_or_frameset(tree), "")
+            trim_from(mut output, 0)
+            output.finish()
+        },
         "text" => {
             let output = Readable {}
             if tree.body != 0 { output.visit(tree, tree.body) }
@@ -188,89 +193,236 @@ priv fn Readable.visit(mut output: Readable, tree: HtmlTree, id: u64) {
     }
 }
 
-priv fn markdown(tree: HtmlTree, id: u64, parent: str) -> str {
-    let node: view HtmlNode = tree.nodes[id]
-    let tag: view str = node.tag
-    if tag is "head" | "script" | "style" | "noscript" | "link" || tree.is_html(id, "template") { return "" }
-    if node.kind == .Text { return node.text.clone() }
-    let inner = ""
-    let cells = false
-    let next = node.first
-    while next != 0 {
-        let child = next
-        next = tree.nodes[child].next
-        if tree.nodes[child].kind == .Comment { continue }
-        let value = markdown(tree, child, tag)
-        if tag == "tr" {
-            if tree.is_element(child) {
-                if cells { inner.push(" | ") }
-                cells = true
-                inner.push(trim_js(value))
-            }
+/// A Markdown block never holds more than one blank line, so newlines past the second in a row are dropped.
+priv fn push_markdown(mut out: std.text.Builder, s: str) {
+    if s.is_empty() { return }
+    if s.byte(0) != '\n' && !s.contains("\n\n\n") {
+        out.push_str(s)
+        return
+    }
+    let run: u64 = 0
+    while run < 2 && run < out.len() && out.byte(out.len() - 1 - run) == '\n' { run += 1 }
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '\n' {
+            if run < 2 { out.push_byte('\n') }
+            run += 1
+            at += 1
         } else {
-            inner.push(value)
+            let end = std.text.find_byte_from(s, at, |b| b == '\n') ?? s.len()
+            out.push_str_range(s, at, end - at)
+            run = 0
+            at = end
         }
     }
-    while inner.contains("\n\n\n") { inner = inner.replace("\n\n\n", "\n\n") }
+}
+
+priv fn text_from(out: std.text.Builder, start: u64) -> str {
+    std.text.from_utf8_slice(out.view_of()[start..out.len()]) ?? ""
+}
+
+/// Trims what was written since `start`. Only text with a space or a non-ASCII character at an end is copied.
+priv fn trim_from(mut out: std.text.Builder, start: u64) {
+    while out.len() > start && (out.byte(out.len() - 1) == ' ' || out.byte(out.len() - 1) == '\n') { out.truncate(out.len() - 1) }
+    if out.len() == start { return }
+    let first = out.byte(start)
+    let last = out.byte(out.len() - 1)
+    if first > 32 && first < 128 && last > 32 && last < 128 { return }
+    let trimmed = trim_js(text_from(out, start))
+    out.truncate(start)
+    out.push_str(trimmed)
+}
+
+priv fn markdown_children(mut out: std.text.Builder, tree: HtmlTree, id: u64) {
+    let tag: view str = tree.nodes[id].tag
+    let child = tree.nodes[id].first
+    while child != 0 {
+        markdown(mut out, tree, child, tag)
+        child = tree.nodes[child].next
+    }
+}
+
+/// Appends to one buffer, so nested elements do not copy their contents at every level.
+priv fn markdown(mut out: std.text.Builder, tree: HtmlTree, id: u64, parent: str) {
+    let node: view HtmlNode = tree.nodes[id]
+    if node.kind == .Comment { return }
+    if node.kind == .Text {
+        push_markdown(mut out, node.text)
+        return
+    }
+    let tag: view str = node.tag
+    if tag is "head" | "script" | "style" | "noscript" | "link" || tree.is_html(id, "template") { return }
     match tag {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let level = (tag.byte(1) - '0').to_u64()
             let hashes = "######"
-            "\n${hashes[0..level]} ${trim_js(inner)}\n\n"
+            push_markdown(mut out, "\n")
+            out.push_str(hashes[0..level])
+            out.push_str(" ")
+            let start = out.len()
+            markdown_children(mut out, tree, id)
+            trim_from(mut out, start)
+            push_markdown(mut out, "\n\n")
         },
-        "p" => "\n${trim_js(inner)}\n\n",
-        "br" => "\n",
-        "hr" => "\n---\n\n",
-        "strong" | "b" => "**$inner**",
-        "em" | "i" => "*$inner*",
-        "code" => "`$inner`",
-        "pre" => "\n```\n$inner\n```\n\n",
+        "p" => {
+            push_markdown(mut out, "\n")
+            let start = out.len()
+            markdown_children(mut out, tree, id)
+            trim_from(mut out, start)
+            push_markdown(mut out, "\n\n")
+        },
+        "br" => push_markdown(mut out, "\n"),
+        "hr" => push_markdown(mut out, "\n---\n\n"),
+        "strong" | "b" => {
+            out.push_str("**")
+            markdown_children(mut out, tree, id)
+            out.push_str("**")
+        },
+        "em" | "i" => {
+            out.push_str("*")
+            markdown_children(mut out, tree, id)
+            out.push_str("*")
+        },
+        "code" => {
+            out.push_str("`")
+            markdown_children(mut out, tree, id)
+            out.push_str("`")
+        },
+        "pre" => {
+            push_markdown(mut out, "\n```\n")
+            markdown_children(mut out, tree, id)
+            push_markdown(mut out, "\n```\n\n")
+        },
         "blockquote" => {
-            let quote = trim_js(inner).replace("\n", "\n> ")
-            "\n> $quote\n\n"
+            push_markdown(mut out, "\n> ")
+            let start = out.len()
+            markdown_children(mut out, tree, id)
+            trim_from(mut out, start)
+            let quote = text_from(out, start)
+            if quote.contains("\n") {
+                out.truncate(start)
+                out.push_str(quote.replace("\n", "\n> "))
+            }
+            push_markdown(mut out, "\n\n")
         },
         "a" => {
             let href = tree.attr(id, "href") ?? ""
-            if href.is_empty() || trim_js(inner).is_empty() { return inner }
-            "[${trim_js(inner)}]($href)"
+            if href.is_empty() {
+                markdown_children(mut out, tree, id)
+                return
+            }
+            let start = out.len()
+            out.push_str("[")
+            markdown_children(mut out, tree, id)
+            let first = if out.len() > start + 1 { out.byte(start + 1) } else { 0 }
+            if first <= 32 || first >= 128 {
+                let label = text_from(out, start + 1)
+                if trim_js(label).is_empty() {
+                    // Without a visible label only the white space remains.
+                    out.truncate(start)
+                    push_markdown(mut out, label)
+                    return
+                }
+            }
+            trim_from(mut out, start + 1)
+            out.push_str("](")
+            push_markdown(mut out, href)
+            out.push_str(")")
         },
         "img" => {
-            let src = tree.attr(id, "src") ?? ""
-            let alt = tree.attr(id, "alt") ?? ""
-            "![$alt]($src)"
+            out.push_str("![")
+            push_markdown(mut out, tree.attr(id, "alt") ?? "")
+            out.push_str("](")
+            push_markdown(mut out, tree.attr(id, "src") ?? "")
+            out.push_str(")")
         },
-        "ul" | "ol" | "table" => "\n$inner\n",
+        "ul" | "ol" | "table" => {
+            push_markdown(mut out, "\n")
+            markdown_children(mut out, tree, id)
+            push_markdown(mut out, "\n")
+        },
         "li" => {
-            let bullet = if parent == "ol" { "1." } else { "-" }
-            "$bullet ${trim_js(inner)}\n"
+            out.push_str(if parent == "ol" { "1. " } else { "- " })
+            let start = out.len()
+            markdown_children(mut out, tree, id)
+            trim_from(mut out, start)
+            push_markdown(mut out, "\n")
         },
-        "tr" => "| $inner |\n",
-        "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer" => "\n$inner",
-        _ => inner,
+        "tr" => {
+            out.push_str("| ")
+            let cells = false
+            let child = node.first
+            while child != 0 {
+                if tree.is_element(child) {
+                    if cells { out.push_str(" | ") }
+                    cells = true
+                    let start = out.len()
+                    markdown(mut out, tree, child, tag)
+                    trim_from(mut out, start)
+                }
+                child = tree.nodes[child].next
+            }
+            out.push_str(" |\n")
+        },
+        "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer" => {
+            push_markdown(mut out, "\n")
+            markdown_children(mut out, tree, id)
+        },
+        _ => markdown_children(mut out, tree, id),
     }
 }
 
+/// Appends `s` with HTML escapes. Quotes matter only inside attributes.
+priv fn push_escaped_html(mut out: str, s: str, attribute: bool) {
+    let bytes: [u8] = s
+    let done: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b > '>' && b != 0xC2 { continue }
+        let (entity, width): (str, u64) = match b {
+            '&' => ("&amp;", 1),
+            '<' => ("&lt;", 1),
+            '>' => ("&gt;", 1),
+            '"' if attribute => ("&quot;", 1),
+            0xC2 if bytes[i + 1] == 0xA0 => ("&nbsp;", 2),
+            _ => continue,
+        }
+        out.push(s[done..i])
+        out.push(entity)
+        done = i + width
+    }
+    out.push(s[done..s.len()])
+}
+
 priv fn escaped(s: str) -> str {
-    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\u{a0}", "&nbsp;")
+    let out = ""
+    push_escaped_html(mut out, s, false)
+    out
 }
 
 priv fn write_html(mut output: str, tree: HtmlTree, id: u64) {
     let node: view HtmlNode = tree.nodes[id]
     if node.kind == .Comment {
-        output.push("<!--${node.text}-->")
+        output.push("<!--")
+        output.push(node.text)
+        output.push("-->")
         return
     }
     if node.kind == .Text {
         let parent: view HtmlNode = tree.nodes[node.parent]
         let raw = parent.kind == .Html && parent.tag is "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" |
             "noscript" | "plaintext"
-        output.push(if raw { node.text } else { escaped(node.text) })
+        if raw { output.push(node.text) } else { push_escaped_html(mut output, node.text, false) }
         return
     }
-    output.push("<${node.tag}")
+    output.push("<")
+    output.push(node.tag)
     for attr in node.attrs {
-        let value = escaped(attr.value).replace("\"", "&quot;")
-        output.push(" ${attr.name}=\"$value\"")
+        output.push(" ")
+        output.push(attr.name)
+        output.push("=\"")
+        push_escaped_html(mut output, attr.value, true)
+        output.push("\"")
     }
     output.push(">")
     if node.kind == .Html && node.tag is "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame" | "hr" |
@@ -280,7 +432,9 @@ priv fn write_html(mut output: str, tree: HtmlTree, id: u64) {
         write_html(mut output, tree, child)
         child = tree.nodes[child].next
     }
-    output.push("</${node.tag}>")
+    output.push("</")
+    output.push(node.tag)
+    output.push(">")
 }
 
 // Serializer and base URL for trees from `html.parse`, which the browser and drawing modules still use.
