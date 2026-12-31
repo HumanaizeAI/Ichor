@@ -1,13 +1,34 @@
 namespace ichor
 
-priv const IDENTITY_USAGE: str = "expected identity add NAME, show NAME, remove NAME or list"
 priv const IDENTITY_MAX_NAME: u64 = 64
 priv const IDENTITY_MAX_AGENT: u64 = 1024
+priv const IDENTITY_NAME_RULE: str = "use 1-64 letters, digits, '-', '_' or '.', with no leading or trailing '.'"
+priv const IDENTITY_HELP: str = """
+Manage saved identities, used with --identity NAME
+
+Usage: ichor identity [OPTIONS] <COMMAND>
+
+Commands:
+  add NAME     Create an identity, or replace its settings with --force
+  list         List saved identities
+  show NAME    Print an identity's settings
+  remove NAME  Delete an identity
+  profiles     List the built-in browser profiles usable with --profile
+  help         Print this message
+
+Options for add:
+  --user-agent VALUE  User-Agent to send
+  --profile N         Send the User-Agent of this browser profile. --user-agent wins over it
+  --force             Replace the settings of an existing identity
+"""
 
 @derive(std.Json)
 priv struct Identity {
     name: str
-    user_agent: str
+    @std.Json(omit_empty)
+    profile: Option<u64>
+    @std.Json(omit_empty)
+    user_agent: Option<str>
 }
 
 @derive(std.Json)
@@ -15,10 +36,45 @@ priv struct IdentityFile {
     identities: Vec<Identity>
 }
 
+/// What `identity show` prints.
+@derive(std.Json)
+priv struct IdentityView {
+    @std.Json(omit_empty)
+    profile: Option<u64>
+    @std.Json(omit_empty)
+    user_agent: Option<str>
+    config: str
+}
+
+/// A profile is only a User-Agent value. Nothing else about a request changes.
+priv struct IdentityProfile {
+    system: str
+    user_agent: str
+}
+
+priv fn identity_profiles() -> Vec<IdentityProfile> {
+    let all: Vec<IdentityProfile> = []
+    for platform in [("Windows", "Windows NT 10.0; Win64; x64"), ("macOS", "Macintosh; Intel Mac OS X 10_15_7")] {
+        for version in 143..147 {
+            all.push(IdentityProfile {
+                system: platform.0.clone(),
+                user_agent: "Mozilla/5.0 (${platform.1}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version.0.0.0 Safari/537.36",
+            })
+        }
+    }
+    all
+}
+
+priv fn identity_pad(text: str, width: u64) -> str {
+    let output = text.clone()
+    while output.len() < width { output.push(" ") }
+    output
+}
+
 /// Names are keys in one JSON file and never become part of a path.
 priv fn identity_name_ok(name: str) -> bool {
-    if name.is_empty() || name.len() > IDENTITY_MAX_NAME || name.starts_with("-") { return false }
-    std.text.find_byte_from(name, 0, |b| !is_token_byte(b)) is .None
+    if name.is_empty() || name.len() > IDENTITY_MAX_NAME || name.starts_with(".") || name.ends_with(".") { return false }
+    std.text.find_byte_from(name, 0, |b| !(is_token_byte(b) || b == '.')) is .None
 }
 
 /// Printable ASCII only, so a stored value is always safe as a header and on a terminal.
@@ -42,36 +98,46 @@ priv fn identity_load(dir: str) -> Result<Vec<Identity>, str> needs { std.sys.Fs
     }
     let file = std.json.decode<IdentityFile>(text) catch { _ => return .Err("identities.json is damaged") }
     for entry in file.identities {
-        if !identity_name_ok(entry.name) || !identity_agent_ok(entry.user_agent) {
+        if !identity_name_ok(entry.name) || (entry.profile ?? 0) >= identity_profiles().len() ||
+            !identity_agent_ok(entry.user_agent ?? "-") {
             return .Err("identities.json is damaged")
         }
     }
     .Ok(move file.identities)
 }
 
-priv fn identity_change(dir: str, name: str, user_agent: Option<str>) -> Result<bool, str>
+priv fn identity_missing(dir: str, name: str) -> str {
+    "No identity named \"$name\" (looked in $dir/identities.json). Create it with `ichor identity add $name`."
+}
+
+/// Saves `entry` under `name`, or removes `name` when there is no entry. Returns the message to print.
+priv fn identity_change(dir: str, name: str, entry: Option<Identity>, force: bool) -> Result<str, str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = match move identity_load(dir) {
         .Ok(found) => found,
         .Err(reason) => return .Err(reason),
     }
-    let at = all.find_index(|entry| entry.name == name)
-    if user_agent is .Some(agent) {
-        if at is .Some(_) { return .Err("identity $name already exists") }
-        all.push(Identity { name: name.clone(), user_agent: agent.clone() })
-        std.sort.sort_by_key(mut all, |entry| entry.name.clone())
-    } else {
-        if at is .None { return .Err("no identity named $name") }
-        all.retain(|entry| entry.name != name)
+    let known = all.find_index(|saved| saved.name == name) is .Some(_)
+    if entry is .None && !known { return .Err(identity_missing(dir, name)) }
+    if entry is .Some(_) && known && !force {
+        return .Err("Identity \"$name\" already exists; pass --force to replace its settings")
+    }
+    all.retain(|saved| saved.name != name)
+    let message = "Removed identity \"$name\"\n"
+    if entry is .Some(added) {
+        all.push(added.clone())
+        std.sort.sort_by_key(mut all, |saved| saved.name.clone())
+        message = "Saved identity \"$name\" to $dir/identities.json\n"
     }
     let text = std.json.encode(IdentityFile { identities: move all })
     // Fs.write syncs a private temporary file and renames it into place.
     std.sys.Fs.write("$dir/identities.json", std.bytes.of_str("$text\n"))?
-    .Ok(true)
+    .Ok(message)
 }
 
-/// Adds when `user_agent` is set, otherwise removes. The lock keeps concurrent changes from losing entries.
-priv fn identity_update(name: str, user_agent: Option<str>) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+/// The lock keeps concurrent changes from losing entries.
+priv fn identity_update(name: str, entry: Option<Identity>, force: bool) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Env } {
     let dir = match move identity_dir() {
         .Ok(path) => path,
         .Err(reason) => return .Err(reason),
@@ -81,74 +147,129 @@ priv fn identity_update(name: str, user_agent: Option<str>) -> Result<bool, str>
             std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.make_dir_all(dir)?, // Fails if it is not a directory.
             _ => ?,
         }
-        std.sys.Fs.with_lock("$dir/identities.lock", .Exclusive, || identity_change(dir, name, user_agent)?)?
+        std.sys.Fs.with_lock("$dir/identities.lock", .Exclusive, || identity_change(dir, name, entry, force)?)?
     } catch {
         std.sys.IoError { kind, .. } => .Err("could not save identities ($kind)"),
     }
 }
 
-priv fn identity_all() -> Result<Vec<Identity>, str> needs { std.sys.Fs, std.sys.Env } {
-    match move identity_dir() {
-        .Ok(dir) => identity_load(dir),
-        .Err(reason) => .Err(reason),
+priv fn identity_find(name: str) -> Result<Identity, str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = match move identity_dir() {
+        .Ok(path) => path,
+        .Err(reason) => return .Err(reason),
     }
-}
-
-/// The User-Agent saved under `name`.
-pub fn identity_agent(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    if !identity_name_ok(name) { return .Err("invalid identity name") }
-    match move identity_all() {
+    match move identity_load(dir) {
         .Ok(all) => {
             for entry in all {
-                if entry.name == name { return .Ok(entry.user_agent.clone()) }
+                if entry.name == name { return .Ok(entry.clone()) }
             }
-            .Err("no identity named $name")
+            .Err(identity_missing(dir, name))
         },
         .Err(reason) => .Err(reason),
     }
 }
 
-priv fn identity_list() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    match move identity_all() {
-        .Ok(all) => .Ok(std.text.join(all.map(|entry| "${entry.name}\n"), "")),
+/// The User-Agent to send as `name`: its own, then its profile's, then the default.
+pub fn identity_agent(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if !identity_name_ok(name) { return .Err("Invalid identity name: $IDENTITY_NAME_RULE") }
+    match move identity_find(name) {
+        .Ok(entry) => {
+            if entry.user_agent is .Some(agent) { return .Ok(agent.clone()) }
+            if entry.profile is .Some(index) { return .Ok(identity_profiles()[index].user_agent.clone()) }
+            .Ok(DEFAULT_USER_AGENT.clone())
+        },
         .Err(reason) => .Err(reason),
     }
 }
 
-priv fn identity_usage_error(args: [str], user_agent: str) -> Option<str> {
-    if args.len() == 1 && args[0] == "list" { return .None }
-    if args.len() != 2 || !(args[0] == "add" || args[0] == "show" || args[0] == "remove") {
-        return .Some(IDENTITY_USAGE)
+/// An empty list is a note on stderr, so stdout holds only identities.
+priv fn identity_list() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let dir = match move identity_dir() {
+        .Ok(path) => path,
+        .Err(reason) => return .Err(reason),
     }
-    if !identity_name_ok(args[1]) {
-        return .Some("identity names use 1 to 64 letters, digits, - or _ and cannot start with -")
+    match move identity_load(dir) {
+        .Ok(all) => {
+            if all.is_empty() { std.sys.Stdio.eprintln("No identities in $dir/identities.json") }
+            let output = ""
+            for entry in all {
+                let profile = if entry.profile is .Some(index) { "profile=$index" } else { "" }
+                output.push("${identity_pad(entry.name, 20)} $profile\n")
+            }
+            .Ok(output)
+        },
+        .Err(reason) => .Err(reason),
     }
-    if args[0] == "add" && !identity_agent_ok(user_agent) {
+}
+
+priv fn identity_show(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let config = match move identity_dir() {
+        .Ok(dir) => "$dir/identities.json",
+        .Err(reason) => return .Err(reason),
+    }
+    match move identity_find(name) {
+        .Ok(entry) => {
+            let view = IdentityView { profile: entry.profile, user_agent: entry.user_agent.clone(), config }
+            let text = std.json.format_pretty(std.json.encode(view)) catch { _ => return .Err("could not format identity") }
+            .Ok("$text\n")
+        },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn identity_profile_list() -> str {
+    let output = ""
+    let all = identity_profiles()
+    for i in 0..all.len() { output.push("$i  ${identity_pad(all[i].system, 7)}  ${all[i].user_agent}\n") }
+    output
+}
+
+priv fn identity_usage_error(args: [str], user_agent: str, profile: Option<u64>, force: bool) -> Option<str> {
+    let command = args[0]
+    let named = command == "add" || command == "show" || command == "remove"
+    if !named && command != "list" && command != "profiles" && command != "help" {
+        return .Some("expected identity add, list, show, remove, profiles or help")
+    }
+    if named && args.len() != 2 { return .Some("identity $command requires one NAME") }
+    if !named && args.len() != 1 { return .Some("identity $command takes no arguments") }
+    if command != "add" && (force || profile is .Some(_)) { return .Some("--force and --profile require identity add") }
+    if command == "add" && !user_agent.is_empty() && !identity_agent_ok(user_agent) {
         return .Some("--user-agent must be 1 to 1024 printable ASCII characters")
     }
     .None
 }
 
-/// Runs `ichor identity ARGS`. Returns 2 for bad usage and 1 for a failed command.
-pub fn identity_main(args: Vec<str>, user_agent: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if identity_usage_error(args, user_agent) is .Some(reason) {
-        std.sys.Stdio.eprintln("ichor: $reason. See --help.")
+priv fn identity_run(args: [str], user_agent: str, profile: Option<u64>, force: bool) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let command = args[0]
+    if command == "help" { return .Ok(IDENTITY_HELP.clone()) }
+    if command == "profiles" { return .Ok(identity_profile_list()) }
+    if command == "list" { return identity_list() }
+    let name = args[1]
+    if !identity_name_ok(name) { return .Err("Invalid identity name ${std.json.encode(name)}: $IDENTITY_NAME_RULE") }
+    if command == "show" { return identity_show(name) }
+    if command == "remove" { return identity_update(name, .None, false) }
+    let count = identity_profiles().len()
+    if profile is .Some(index) {
+        if index >= count { return .Err("profile $index is out of range (0-${count - 1})") }
+    }
+    let agent: Option<str> = if user_agent.is_empty() { .None } else { .Some(user_agent.clone()) }
+    identity_update(name, .Some(Identity { name: name.clone(), profile, user_agent: agent }), force)
+}
+
+/// Runs `ichor identity ARGS`. An empty `user_agent` means none was given.
+/// Returns 2 for bad usage and 1 for a failed command.
+pub fn identity_main(args: Vec<str>, user_agent: str, profile: Option<u64> = .None, force: bool = false) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(IDENTITY_HELP.trim())
         return 2
     }
-    let result: Result<str, str> = if args[0] == "list" {
-        identity_list()
-    } else if args[0] == "show" {
-        match move identity_agent(args[1]) {
-            .Ok(agent) => .Ok("$agent\n"),
-            .Err(reason) => .Err(reason),
-        }
-    } else {
-        match move identity_update(args[1], if args[0] == "add" { .Some(user_agent.clone()) } else { .None }) {
-            .Ok(_) => .Ok(""),
-            .Err(reason) => .Err(reason),
-        }
+    if identity_usage_error(args, user_agent, profile, force) is .Some(reason) {
+        std.sys.Stdio.eprintln("ichor: $reason. See ichor identity help.")
+        return 2
     }
-    match result {
+    match move identity_run(args, user_agent, profile, force) {
         .Ok(text) => {
             std.sys.Stdio.write_out(text) catch {
                 std.sys.IoError { kind, .. } => {

@@ -52,6 +52,10 @@ pub struct Options {
     trusted_origin: Option<str>,
     @cli.Command(help: "List only the basic MCP tools. The others can still be called by name")
     slim: bool,
+    @cli.Command(help: "identity add only: browser profile index whose User-Agent to use, see identity profiles")
+    profile: Option<u64>,
+    @cli.Command(help: "identity add only: replace the settings of an existing identity")
+    force: bool,
 }
 
 pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
@@ -60,8 +64,8 @@ pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
         "ichor fetch [OPTIONS] [--base-url URL] -",
         "ichor fetch [OPTIONS] --file FILE",
         "ichor scrape [OPTIONS] URL...",
-        "ichor identity add NAME [--user-agent VALUE]",
-        "ichor identity show NAME | list | remove NAME",
+        "ichor identity add NAME [--user-agent VALUE] [--profile N] [--force]",
+        "ichor identity show NAME | remove NAME | list | profiles | help",
         "ichor worker [--allow-private-network]",
         "ichor mcp [--slim] [--http [--port PORT]] [--allow-private-network]",
         "ichor serve [--port PORT] [--allow-private-network [--trusted-origin ORIGIN]]",
@@ -175,6 +179,7 @@ test "scripts can be trusted only for one literal loopback origin" {
 }
 
 pub fn usage_error(o: Options) -> Option<str> {
+    if o.command != "identity" && (o.profile is .Some(_) || o.force) { return .Some("--profile and --force require identity add") }
     if trusted_usage_error(o) is .Some(reason) { return .Some(reason) }
     let services: Vec<str> = ["mcp", "serve", "webdriver", "worker", "identity"]
     if services.contains(o.command) { return service_usage_error(o) }
@@ -246,10 +251,10 @@ priv fn line_error(line: str) -> Option<str> fails { cli.Usage } {
 }
 
 test "service commands take only their own options" {
-    for line in ["mcp", "serve", "serve --port 9333", "webdriver --port 65535", "mcp --allow-private-network", "mcp --slim", "mcp --http --slim --port 0", "worker", "identity list", "identity add work --user-agent x", "fetch --identity work url"] {
+    for line in ["mcp", "serve", "serve --port 9333", "webdriver --port 65535", "mcp --allow-private-network", "mcp --slim", "mcp --http --slim --port 0", "worker", "identity list", "identity add work --user-agent x", "identity add work --profile 1 --force", "fetch --identity work url"] {
         assert line_error(line)? is .None
     }
-    for line in ["mcp url", "mcp --port 1", "mcp --slim --port 1", "mcp --http --port 65536", "serve --http", "worker --slim", "fetch --http url", "scrape --slim url", "serve --port 65536", "serve --obey-robots", "webdriver --file f", "fetch --port 1 url", "worker url", "worker --port 1", "mcp --identity work", "serve --user-agent x"] {
+    for line in ["mcp url", "mcp --port 1", "mcp --slim --port 1", "mcp --http --port 65536", "serve --http", "worker --slim", "fetch --http url", "scrape --slim url", "serve --port 65536", "serve --obey-robots", "webdriver --file f", "fetch --port 1 url", "worker url", "worker --port 1", "mcp --identity work", "serve --user-agent x", "fetch --profile 1 url", "scrape --force url", "mcp --force", "worker --profile 0"] {
         assert line_error(line)? is .Some(_)
     }
 }

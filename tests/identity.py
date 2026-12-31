@@ -9,10 +9,24 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import cli
+
+
+class AgentHandler(cli.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.agents.append(self.headers.get("User-Agent"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
 
 
 class IdentityTests(unittest.TestCase):
@@ -38,33 +52,80 @@ class IdentityTests(unittest.TestCase):
         self.assertIn(reason, result.stderr)
 
     def test_identity_lifecycle(self):
-        self.assertEqual(self.ok("list"), "")
+        empty = self.run_cli("list")
+        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "", f"No identities in {self.file}\n"))
         self.assertFalse(self.file.parent.exists(), "reading must not create files")
-        self.ok("add", "work", "--user-agent", 'Work/1 "x" \\')
-        self.ok("add", "home", "--user-agent", "Home/2")
-        self.assertEqual(self.ok("list"), "home\nwork\n")
-        self.assertEqual(self.ok("show", "work"), 'Work/1 "x" \\\n')
-        self.assertEqual(self.ok("show", "home"), "Home/2\n")
-        self.ok("remove", "work")
-        self.assertEqual(self.ok("list"), "home\n")
-        self.fails(1, "no identity named work", "show", "work")
-        self.fails(1, "no identity named work", "remove", "work")
+        agent = 'Work/1 "x" \\'
+        self.assertEqual(self.ok("add", "work", "--user-agent", agent), f'Saved identity "work" to {self.file}\n')
+        self.ok("add", "home.2", "--user-agent", "Home/2")
+        self.assertEqual(self.ok("list"), f"{'home.2':20} \n{'work':20} \n")
+        self.assertEqual(json.loads(self.ok("show", "work")), {"user_agent": agent, "config": str(self.file)})
+        self.assertEqual(self.ok("remove", "work"), 'Removed identity "work"\n')
+        self.assertEqual(self.ok("list"), f"{'home.2':20} \n")
+        for command in ("show", "remove"):
+            self.fails(1, 'No identity named "work"', command, "work")
 
-    def test_identity_add_never_overwrites(self):
+    def test_identity_add_never_overwrites_without_force(self):
         self.ok("add", "foo", "--user-agent", "First/1")
+        self.ok("add", "bar", "--user-agent", "Bar/1")
         before = self.file.read_bytes()
-        self.fails(1, "already exists", "add", "foo", "--user-agent", "Second/2")
+        self.fails(1, "already exists; pass --force", "add", "foo", "--user-agent", "Second/2")
         self.assertEqual(self.file.read_bytes(), before)
+        self.ok("add", "foo", "--force", "--user-agent", "Second/2")
+        self.assertEqual(json.loads(self.ok("show", "foo"))["user_agent"], "Second/2")
+        self.ok("add", "foo", "--force")
+        self.assertEqual(json.loads(self.ok("show", "foo")), {"config": str(self.file)})
+        self.assertEqual(json.loads(self.ok("show", "bar"))["user_agent"], "Bar/1")
+        self.ok("add", "new", "--force")
+
+    def test_identity_profiles(self):
+        case = json.loads((cli.ROOT / "tests/obscura.json").read_text())["cases"]["identity profiles"]
+        profiles = self.ok("profiles")
+        self.assertEqual(profiles, case["expect"][0]["stdout"])
+        self.ok("add", "mac", "--profile", "4")
+        self.ok("add", "both", "--profile", "7", "--user-agent", "Both/1")
+        self.ok("add", "plain")
+        self.assertEqual(self.ok("list"), f"{'both':20} profile=7\n{'mac':20} profile=4\n{'plain':20} \n")
+        self.assertEqual(json.loads(self.ok("show", "mac")), {"profile": 4, "config": str(self.file)})
+        self.fails(1, "profile 8 is out of range (0-7)", "add", "bad", "--profile", "8")
+        for value in ("x", "-1"):
+            self.fails(2, "", "add", "bad", "--profile=" + value)
+        self.assertNotIn("bad", self.ok("list"))
+
+    def test_identity_sends_its_user_agent(self):
+        server = cli.ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
+        server.agents = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.ok("add", "mac", "--profile", "4")
+        self.ok("add", "both", "--profile", "7", "--user-agent", "Both/1")
+        self.ok("add", "plain")
+        for args in (["mac"], ["both"], ["plain"], ["mac", "--user-agent", "Explicit/2"]):
+            result = subprocess.run([str(cli.BINARY), "fetch", "-q", "--allow-private-network",
+                                     f"http://127.0.0.1:{server.server_port}/", "--identity", *args],
+                                    capture_output=True, text=True, cwd=self.home, env={"HOME": str(self.home)}, timeout=60)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        mac = self.ok("profiles").splitlines()[4].split(None, 2)[2]
+        self.assertEqual(server.agents, [mac, "Both/1", "ichor/0.1.0", "Explicit/2"])
+
+    def test_identity_help_lists_every_command(self):
+        bare = self.run_cli()
+        self.assertEqual((bare.returncode, bare.stdout), (2, ""))
+        for text in (self.ok("help"), bare.stderr):
+            for command in ("add", "list", "show", "remove", "profiles", "help"):
+                self.assertRegex(text, rf"(?m)^  {command}\b")
 
     def test_identity_rejects_bad_input_without_writing(self):
-        for name in ("", ".", "..", "../foo", "/tmp/foo", "a/b", "a.json", "a b", "é", "a" * 65):
+        for name in ("", ".", "..", ".a", "a.", "../foo", "/tmp/foo", "a/b", "a b", "é", "a\x1b", "a" * 65):
             for command in ("add", "show", "remove"):
                 with self.subTest(command=command, name=name):
-                    self.fails(2, "identity names", command, name)
-        for args in ((), ("add",), ("list", "foo"), ("show", "a", "b"), ("import", "foo")):
+                    self.fails(1, "Invalid identity name", command, name)
+        for args in (("add",), ("list", "foo"), ("profiles", "foo"), ("show", "a", "b"), ("import", "foo"),
+                     ("list", "--force"), ("show", "foo", "--profile", "1")):
             with self.subTest(args=args):
                 self.fails(2, "ichor: ", *args)
-        for agent in ("", " ", "a\r\nCookie: b", "é", "a" * 1025):
+        for agent in (" ", "a\r\nCookie: b", "é", "a" * 1025):
             with self.subTest(agent=agent):
                 self.fails(2, "--user-agent", "add", "foo", "--user-agent", agent)
         self.assertEqual(list(self.home.iterdir()), [])
@@ -89,7 +150,8 @@ class IdentityTests(unittest.TestCase):
     def test_identity_keeps_a_damaged_file(self):
         self.file.parent.mkdir()
         for data in (b"{", b"", b"\xff", b'{"identities":[{"name":"../x","user_agent":"a"}]}',
-                     b'{"identities":[{"name":"x","user_agent":"a\\nb"}]}'):
+                     b'{"identities":[{"name":"x","user_agent":"a\\nb"}]}',
+                     b'{"identities":[{"name":"x","profile":8}]}'):
             with self.subTest(data=data):
                 self.file.write_bytes(data)
                 for args in (("list",), ("show", "x"), ("add", "foo"), ("remove", "x")):
@@ -100,7 +162,7 @@ class IdentityTests(unittest.TestCase):
         names = [f"n{i:02}" for i in range(24)]
         with ThreadPoolExecutor(12) as pool:
             list(pool.map(lambda name: self.ok("add", name, "--user-agent", name + "/1"), names))
-        self.assertEqual(self.ok("list").split(), names)
+        self.assertEqual([line.rstrip() for line in self.ok("list").splitlines()], names)
         saved = json.loads(self.file.read_text())["identities"]
         self.assertEqual(saved, [{"name": name, "user_agent": name + "/1"} for name in names])
 

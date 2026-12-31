@@ -1,8 +1,8 @@
 namespace ichor
 
 test "identity names cannot form paths or options" {
-    for name in ["foo", "Foo_2-b"] { assert identity_name_ok(name) }
-    for name in ["", ".", "..", "../foo", "a/b", "a.b", "-foo", "a b", "é", "a\n"] { assert !identity_name_ok(name) }
+    for name in ["foo", "Foo_2-b", "a.b", "-foo"] { assert identity_name_ok(name) }
+    for name in ["", ".", "..", ".a", "a.", "../foo", "a/b", "a b", "é", "a\n"] { assert !identity_name_ok(name) }
     assert identity_name_ok("a".repeat(64))
     assert !identity_name_ok("a".repeat(65))
 }
@@ -10,4 +10,19 @@ test "identity names cannot form paths or options" {
 test "identity user agents stay safe as a header" {
     assert identity_agent_ok("Mozilla/5.0 (X11) ichor/0.1.0")
     for agent in ["", "  ", "a\r\nCookie: b", "a\tb", "é"] { assert !identity_agent_ok(agent) }
+}
+
+test "identity files saved before profiles existed still load" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/identities.json", std.bytes.of_str("{\"identities\":[{\"name\":\"old\",\"user_agent\":\"Old/1\"}]}"))?
+        match move identity_load("/d") {
+            .Ok(all) => {
+                assert all.len() == 1
+                assert all[0].user_agent == .Some("Old/1")
+                assert all[0].profile is .None
+            },
+            .Err(reason) => { assert reason == "" },
+        }
+    }
 }

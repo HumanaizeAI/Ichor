@@ -198,7 +198,7 @@ pub fn main() -> u8 {
         }
         if o.command == "mcp" { return mcp_start(o) }
         if o.command == "worker" { return worker_main(o.allow_private_network) }
-        if o.command == "identity" { return identity_main(o.urls, o.user_agent ?? DEFAULT_USER_AGENT) }
+        if o.command == "identity" { return identity_main(o.urls, o.user_agent ?? "", o.profile, o.force) }
         if o.command == "serve" || o.command == "webdriver" {
             let webdriver = o.command == "webdriver"
             let port = o.port ?? (if webdriver { 4444 } else { 9222 })
