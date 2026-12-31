@@ -35,6 +35,9 @@ priv fn live_error(status: i32, reason: str, timeout_ms: u64) -> str {
 
 // Calls from live/v8.cc while a script runs. `page` is a std.hot handle.
 
+/// Finding a box's type costs more than a whole DOM operation, so it is done once, at compile time.
+priv const PAGE_KEY: std.hot.BoxKey<LiveDom> = std.hot.box_key<LiveDom>()
+
 /// Performs one DOM operation. Returns 0 for null, 1 for a number in `value`, 2 for text
 /// or 3 for an error message. Text is held for live_reply and `value` is its length.
 @export("ichor_live_dom")
@@ -43,28 +46,38 @@ pub fn live_dom(page: u64, op: [u8], a: u32, b: u32, c: u32, s: [u8], t: [u8], m
     let name = op.to_str() catch { std.Malformed { .. } => return 0 }
     let first = s.to_str() catch { std.Malformed { .. } => return 0 }
     let second = t.to_str() catch { std.Malformed { .. } => return 0 }
-    let (kind, number) = std.hot.try_with_box_mut<LiveDom, (i32, i64)>(page, |mut d| {
-        match move d.call(name, a.to_u64(), b.to_u64(), c.to_u64(), first, second) {
-            .Null => (0, 0),
-            .Node(id) => (1, id.to_i64()),
-            .Text(text) => {
-                d.reply = text
-                (2, d.reply.len().to_i64())
-            },
-            .Fail(reason) => {
-                d.reply = reason
-                (3, d.reply.len().to_i64())
-            },
-        }
-    }) ?? (0, 0)
-    value = number
-    kind
+    match move std.hot.try_box_lease<LiveDom>(page, PAGE_KEY) {
+        .Invalid | .Busy => 0,
+        .Claimed { value: (lease, d) } => {
+            let (kind, number): (i32, i64) = match move d.call(name, a.to_u64(), b.to_u64(), c.to_u64(), first, second) {
+                .Null => (0, 0),
+                .Node(id) => (1, id.to_i64()),
+                .Text(text) => {
+                    d.reply = text
+                    (2, d.reply.len().to_i64())
+                },
+                .Fail(reason) => {
+                    d.reply = reason
+                    (3, d.reply.len().to_i64())
+                },
+            }
+            std.hot.box_restore(move lease, move d)
+            value = number
+            kind
+        },
+    }
 }
 
 @export("ichor_live_reply")
 pub fn live_reply(page: u64, mut out: [u8]) {
-    let text = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| std.mem.take(mut d.reply)) ?? ""
-    let _ = std.slice.copy_bytes(mut out, text)
+    match move std.hot.try_box_lease<LiveDom>(page, PAGE_KEY) {
+        .Invalid | .Busy => {},
+        .Claimed { value: (lease, d) } => {
+            let text = std.mem.take(mut d.reply)
+            std.hot.box_restore(move lease, move d)
+            let _ = std.slice.copy_bytes(mut out, text)
+        },
+    }
 }
 
 @export("ichor_live_result")

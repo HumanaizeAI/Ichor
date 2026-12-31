@@ -182,7 +182,8 @@ const types = [];
 const typeOf = id => types[id] ??= call('type', id);
 const tagOf = id => { const type = typeOf(id); return typeof type === 'string' ? type : ''; };
 // Blood replaces lone surrogates, so only a plain tag is sure to be stored as given.
-const learnTag = (id, tag) => { if (/^[a-z][\w-]*$/.test(tag)) types[id] = tag; return id; };
+const PLAIN_TAG = /^[a-z][\w-]*$/;
+const learnTag = (id, tag) => { if (PLAIN_TAG.test(tag)) types[id] = tag; return id; };
 // The class of each element read since its last change. setAttribute and removeAttribute are the
 // only ways to change an attribute, and both forget it here.
 const classes = [];
@@ -203,7 +204,22 @@ const need = node => { if (!(node instanceof Node)) throw new TypeError('argumen
 /** Indexes of the elements under `id` with this tag, and with this class unless it is ''. */
 const idsIn = (id, tag = '*', name = '') => {
   const found = withText('elements', id, tag, name);
-  return found ? found.split(',').map(n => learnTag(+n, tag)) : [];
+  if (found === '') return [];
+  const parts = found.split(' ');
+  if (tag !== '*') return parts.map(PLAIN_TAG.test(tag) ? n => { types[n = +n] = tag; return n; } : Number);
+  const ids = []; // Each index is followed by its tag, which saves asking for it later.
+  for (let i = 0; i < parts.length; i += 2) types[ids[i / 2] = +parts[i]] ??= parts[i + 1];
+  return ids;
+};
+/** The first of idsIn(id, tag, name), or null. */
+const firstIn = (id, tag, name) => {
+  const found = withText('find', id, tag, name);
+  if (found === '') return null;
+  const at = found.indexOf(' ');
+  if (at < 0) return learnTag(+found, tag);
+  const first = +found.slice(0, at);
+  types[first] ??= found.slice(at + 1);
+  return first;
 };
 const elementsIn = (id, tag) => idsIn(id, tag).map(wrap);
 
@@ -289,7 +305,15 @@ class Node extends EventTarget {
   get childElementCount() { return childElementsOf(this.#id).length; }
   get firstElementChild() { return wrap(elementFrom(call('first', this.#id), 'next')); }
   get lastElementChild() { return wrap(elementFrom(call('last', this.#id), 'prev')); }
-  querySelector(selector) { return select(this, selector, true)[0] ?? null; }
+  querySelector(selector) {
+    const list = parseSelector(selector);
+    const { tag, name, tests, id } = list[0][0];
+    if (list.length === 1 && list[0].length === 1) { // Blood can answer these alone.
+      if (id !== null) return wrap(withText('byId', this.#id, id));
+      if (tests.length === 0) return wrap(firstIn(this.#id, tag ?? '*', name));
+    }
+    return select(this, selector, true)[0] ?? null;
+  }
   querySelectorAll(selector) { return select(this, selector, false); }
   getElementsByTagName(tag) { return listOf(elementsIn(this.#id, lower(tag))); }
   getElementsByClassName(names) {
@@ -790,11 +814,6 @@ function select(root, selector, first) {
   siblings.clear();
   const found = new NodeList();
   const last = list[0].at(-1);
-  if (first && list.length === 1 && list[0].length === 1 && last.id !== null) {
-    const id = withText('byId', idOf(root), last.id);
-    if (id !== null) found.push(wrap(id));
-    return found;
-  }
   // Only elements with the last step's tag and class can match, so ask Blood for just those.
   const one = list.length === 1 ? list[0] : null;
   const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name) : idsIn(idOf(root));

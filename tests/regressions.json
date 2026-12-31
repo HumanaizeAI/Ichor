@@ -27,6 +27,8 @@
   "LiveTests.test_class_list_writes_only_real_changes",
   "LiveTests.test_class_names_in_queries",
   "LiveTests.test_deadline_stops_every_kind_of_loop",
+  "LiveTests.test_first_match_agrees_with_all_matches",
+  "LiveTests.test_first_match_does_not_read_the_whole_page",
   "LiveTests.test_memory_limits_are_errors_not_crashes",
   "LiveTests.test_moving_one_node",
   "LiveTests.test_platform_apis_are_ready_before_page_scripts",

@@ -254,6 +254,29 @@ class LiveTests(unittest.TestCase):
         })()""", "<div id=box><p id=a class=x></p><p id=b></p><i id=c></i></div>")),
             ["a b  c", "ab", "b a", " b", " b", "db a ", "d b", "b b ", " e", True, "f f f"])
 
+    def test_first_match_agrees_with_all_matches(self):
+        page = ("<div id=a class='x y'><template><p class=x></p></template><p id=b class=y>1</p><input id=c class='x z' value=v></div>"
+                "<svg class=x><linearGradient id=d class=w></linearGradient></svg><a,b id=e class=w></a,b><p id=c class=z>2</p>")
+        selectors = ["*", "p", "P", ".x", ".y", ".z", "p.z", "input.x", ".w", "#c", "p#c", "lineargradient", "i", ".none", "p.none",
+                     "#none", "p, .w", "div .x", ":not(div).w", ".x.z", "p:last-child"]
+        self.assertEqual(json.loads(self.value("""((all) => ['document', 'a', 'b'].map(from => {
+            const root = from === 'document' ? document : document.getElementById(from);
+            return all.filter(s => root.querySelector(s) !== (root.querySelectorAll(s)[0] ?? null));
+        }))(%s)""" % json.dumps(selectors), page)), [[], [], []])
+        # Fresh runs, so that nothing has read these elements before.
+        for expression, want in (("document.querySelector('.z').value", "v"), ("document.querySelectorAll('.z')[0].value", "v"),
+                                 ("Array.from(document.querySelectorAll('.w'), e => e.localName).join(' ')", "lineargradient a,b"),
+                                 ("Array.from(document.querySelectorAll('div *'), e => e.tagName).join(' ')", "TEMPLATE P INPUT"),
+                                 ("document.querySelector('.w').localName", "lineargradient"),
+                                 ("(() => { const b = document.createElement('b'); b.className = 'q'; document.getElementById('a').prepend(b); return document.querySelector('.q') === b; })()", "true")):
+            with self.subTest(expression):
+                self.assertEqual(self.value(expression, page), want)
+
+    def test_first_match_does_not_read_the_whole_page(self):
+        # Listing all 30,000 for each of the 30,000 queries would need 900 million steps.
+        self.assertEqual(self.value("(() => { let n = 0; for (let i = 0; i < 30000; i++) n += document.querySelector('.x').id === 'a'; return n; })()",
+                                    "<p id=a class=x></p>" + "<p class=x></p>" * 30000, "--timeout", "5"), "30000")
+
     def test_class_names_in_queries(self):
         page = "<p id=a class='one\ttwo\nthree'></p><p id=b class='One'></p><p id=c class='a:b 1x é'></p><p id=d class></p><p id=e class='onetwo'></p>"
         ids = "[...document.querySelectorAll(%s)].map(e => e.id).join('')"

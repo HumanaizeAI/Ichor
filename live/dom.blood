@@ -193,17 +193,23 @@ priv fn has_token(text: str, token: str) -> bool {
     false
 }
 
-/// Ids of the elements under `root` with this tag, or all of them for "*". A `class` that is
-/// not empty keeps only elements with that class.
-priv fn LiveDom.elements(d: LiveDom, root: u64, tag: str, class: str) -> str {
+/// The elements under `root` with this tag, or all of them for "*". A `class` that is not empty
+/// keeps only elements with that class. Gives their ids, each followed by its tag for "*", with
+/// spaces between, because no tag has a space. `once` stops at the first element.
+priv fn LiveDom.elements(d: LiveDom, root: u64, tag: str, class: str, once: bool) -> str {
     let out = ""
     let any = tag == "*"
     let at = d.step(root, root, false)
     while at != NIL {
         let kind = d.nodes[at].kind
         if kind == .Element && (any || d.nodes[at].tag == tag) && (class.is_empty() || d.has_class(at, class)) {
-            if !out.is_empty() { out.push(",") }
+            if !out.is_empty() { out.push(" ") }
             std.text.push_u64(mut out, at)
+            if any {
+                out.push(" ")
+                out.push(d.nodes[at].tag)
+            }
+            if once { break }
         }
         at = d.step(root, at, kind == .Fragment)
     }
@@ -383,7 +389,8 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
         "textContent" => .Text(d.text(a)),
         "inner" => .Text(d.html(a, false)),
         "outer" => .Text(d.html(a, true)),
-        "elements" => .Text(d.elements(a, s, t)),
+        "elements" => .Text(d.elements(a, s, t, false)),
+        "find" => .Text(d.elements(a, s, t, true)),
         "byId" => d.by_id(a, s),
         "attr" => if d.attr(a, s) is .Some(i) { .Text(d.nodes[a].attrs[i].value.clone()) } else { .Null },
         "setAttr" => {
