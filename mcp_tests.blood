@@ -69,7 +69,8 @@ priv const MCP_ODD: str = "<title>T</title><div id=top class='a  b a' data-k=1><
 test "mcp selectors find the same elements with and without an index" {
     let tree = html.parse(MCP_ODD)?
     let limited = mcp_view(html.parse(MCP_ODD)?)
-    for name in ["", ".", "id", "data-k", "type"] { limited.groups.push(McpGroup { name: name.clone() }) }
+    limited.groups = []
+    limited.complete = false
     let parsed = mcp_view(html.parse(MCP_ODD)?)
     provide { std.sim.SimTapeStore, std.sim.SimRandom } {
         for selector in ["*", "p", "P", "svg", "circle", "template", "video", "#top", "p#top", "#inner", "#TOP", ".a", ".b", ".B", ".a.b",
@@ -100,10 +101,10 @@ test "mcp selectors find the same elements with and without an index" {
             }
         }
     }
-    for name in ["", ".", "id", "data-k", "type"] {
-        for i in 0..parsed.groups.len() { if parsed.groups[i].name == name { assert parsed.groups[i].ready } }
-        for i in 0..limited.groups.len() { if limited.groups[i].name == name { assert !limited.groups[i].ready } }
+    for i in 0..parsed.groups.len() {
+        if parsed.groups[i].name is "" | "." | "id" | "data-k" | "type" { assert parsed.groups[i].filed }
     }
+    assert limited.groups.is_empty()
 }
 
 test "mcp selectors agree on nested pages for every pair of compounds" {

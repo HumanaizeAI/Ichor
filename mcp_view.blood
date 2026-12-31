@@ -8,46 +8,51 @@ namespace ichor
 
 /// The parser caps nodes and attributes, which bounds every index but the one of class words.
 priv const MCP_MAX_WORDS: u64 = 1_000_000
-priv const MCP_MAX_GROUPS: u64 = 64
+/// Two are for tags and class words, the others for the first attribute names on the page.
+priv const MCP_MAX_GROUPS: u64 = 66
 priv const MCP_MAX_PARTS: u64 = 64
 
 /// A piece of a tag or attribute, by position, so that no text is copied.
 @derive(Copy)
 priv struct McpWord {
-    id: u64
-    start: u64
-    end: u64
+    id: u32
+    attr: u32
+    start: u32
+    end: u32
     /// Of the text. Different hashes save comparing it.
-    hash: u64 = 0
+    hash: u64
 }
 
 /// Elements by the value of one attribute, or by tag ("") or class word ("."). `table` is an open
 /// hash table of value numbers plus one. The elements of value `v` are `ids[first[v]..first[v + 1]]`.
+@derive(std.Default)
 priv struct McpGroup {
     name: str
-    /// False without an index. Callers then look at every element.
-    ready: bool = false
-    /// Whether `table` exists. Only exact values need it, `all` is enough for other operators.
+    /// The elements with the attribute, and its place among their attributes.
+    all: Vec<u64> = []
+    attrs: Vec<u32> = []
+    /// Whether the rest exists. It is made when a selector first asks for a value.
     filed: bool = false
+    /// Set when it cannot be made. Callers then look at every element.
+    refused: bool = false
     /// Page text picks the keys, so the hash is a keyed one.
     k0: u64 = 0
     k1: u64 = 0
-    all: Vec<u64> = []
-    table: Vec<u64> = []
+    table: Vec<u32> = []
     values: Vec<McpWord> = []
-    first: Vec<u64> = []
+    first: Vec<u32> = []
     ids: Vec<u64> = []
 }
 
 /// Links between elements by node number. 0 is the document and stands for "none".
 priv struct McpLinks {
-    parent: Vec<u64>
-    previous: Vec<u64>
-    next: Vec<u64>
+    parent: Vec<u32>
+    previous: Vec<u32>
+    next: Vec<u32>
     /// The last node inside an element, or the element itself.
-    last: Vec<u64>
+    last: Vec<u32>
     /// One-based position among the element's siblings.
-    position: Vec<u64>
+    position: Vec<u32>
 }
 
 /// Belongs to one loaded page: a new page gets a new view.
@@ -58,7 +63,10 @@ priv struct McpView {
     live: Vec<u64>
     /// False if the parser ever numbers nodes in another order. Then only `select_nodes` is used.
     ordered: bool = true
-    groups: Vec<McpGroup> = []
+    /// Tags, class words, then attributes.
+    groups: Vec<McpGroup>
+    /// Whether every attribute name has a group, so that no element has any other.
+    complete: bool = true
     /// Estimated bytes, to bound what an HTTP server keeps.
     cost: u64 = 0
 }
@@ -83,176 +91,213 @@ priv struct McpStep {
 priv fn mcp_view(move tree: html.Tree) -> McpView {
     let count = tree.nodes().len()
     let links = McpLinks {
-        parent: Vec.filled(count, 0u64), previous: Vec.filled(count, 0u64), next: Vec.filled(count, 0u64),
-        last: Vec.filled(count, 0u64), position: Vec.filled(count, 0u64),
+        parent: Vec.filled(count, 0u32), previous: Vec.filled(count, 0u32), next: Vec.filled(count, 0u32),
+        last: Vec.filled(count, 0u32), position: Vec.filled(count, 0u32),
     }
     let live: Vec<u64> = []
+    let groups: Vec<McpGroup> = [McpGroup { name: "" }, McpGroup { name: "." }]
+    let complete = true
+    // The group last seen at each place in an attribute list. Similar elements repeat their names.
+    let usual: Vec<u64> = []
     let ordered = true
     let cost: u64 = 0
-    // Nodes inside each node, itself included. Text and template contents count too.
-    let size = Vec.filled(count, 1u64)
-    let above = Vec.filled(count, 0u64)
     for id in 0..count {
         let node: view html.Node = tree.nodes()[id]
-        cost += 320 + node.text.len() + node.attrs.len() * 96
-        for attr in node.attrs { cost += attr.value.len() }
-        for child in tree.children(id) {
-            above[child] = id
-            if child <= id { ordered = false }
+        cost += 280 + node.text.len() + node.attrs.len() * 108
+        let alive = links.position[id] > 0
+        if alive { live.push(id) }
+        for a in 0..node.attrs.len() {
+            cost += node.attrs[a].value.len()
+            if !alive { continue }
+            if a == usual.len() { usual.push(0) }
+            let g = usual[a]
+            if groups[g].name != node.attrs[a].name || g < 2 {
+                g = 2
+                while g < groups.len() && groups[g].name != node.attrs[a].name { g += 1 }
+                if g == MCP_MAX_GROUPS {
+                    complete = false
+                    continue
+                }
+                if g == groups.len() { groups.push(McpGroup { name: node.attrs[a].name.clone() }) }
+                usual[a] = g
+            }
+            groups[g].all.push(id)
+            groups[g].attrs.push(a.to_u32())
         }
-        if links.position[id] > 0 { live.push(id) }
         // A parent precedes its children, as in select_nodes.
-        if id != 0 && (links.position[id] == 0 || node.tag == "template") { continue }
+        if id != 0 && (!alive || node.tag == "template") { continue }
         let previous: u64 = 0
-        let position: u64 = 0
+        let position: u32 = 0
         for child in tree.children(id) {
             if !(tree.nodes()[child].kind is .Element) { continue }
             position += 1
-            links.parent[child] = id
+            links.parent[child] = id.to_u32()
             links.position[child] = position
-            links.previous[child] = previous
-            if previous != 0 { links.next[previous] = child }
+            links.previous[child] = previous.to_u32()
+            if previous != 0 { links.next[previous] = child.to_u32() }
             previous = child
         }
     }
+    // In document order each child starts right after the previous one ends.
     for step in 0..count {
         let id = count - 1 - step
-        links.last[id] = std.num.max(links.last[id], id)
-        // A range holds nothing else only if it is as long as the subtree is big.
-        if links.last[id] - id + 1 != size[id] { ordered = false }
-        if id == 0 { continue }
-        let up = above[id]
-        size[up] += size[id]
-        links.last[up] = std.num.max(links.last[up], links.last[id])
+        let end = id
+        for child in tree.children(id) {
+            if child != end + 1 { ordered = false }
+            end = links.last[child].to_u64()
+        }
+        links.last[id] = end.to_u32()
     }
-    McpView { tree, links, live, ordered, cost }
+    McpView { tree, links, live, ordered, groups, complete, cost }
 }
 
-/// The text an index called `name` files an element under.
-priv fn mcp_indexed(tree: html.Tree, name: str, id: u64) -> Option<view str> from { tree } {
-    if name.is_empty() { return .Some(tree.nodes()[id].tag[..]) }
-    if name == "." {
-        if tree.attr(id, "class") is .Some(text) { return .Some(text) }
-    } else if tree.attr(id, name) is .Some(text) {
-        return .Some(text)
-    }
-    .None
+/// The group a part asks about, or the number of groups.
+priv fn McpView.group_of(view: McpView, part: McpPart) -> u64 {
+    for i in 0..view.groups.len() { if view.groups[i].name == part.group { return i } }
+    view.groups.len()
 }
 
-priv fn McpGroup.hash(group: McpGroup, value: str) -> u64 {
-    if ignores_case(group.name) { return std.crypto.siphash13(group.k0, group.k1, std.text.ascii_lower_str(value)) }
+/// Whether a word is this text. `tag` picks the element's tag over its attributes. The node is
+/// bound first because a longer path would copy the whole text.
+priv fn mcp_same(tree: html.Tree, tag: bool, fold: bool, word: McpWord, value: str) -> bool {
+    let node: view html.Node = tree.nodes()[word.id.to_u64()]
+    let text: view str = if tag { node.tag } else { node.attrs[word.attr.to_u64()].value }
+    let known: str = text[word.start.to_u64()..word.end.to_u64()]
+    known == value || (fold && std.text.eq_ignore_ascii_case(known, value))
+}
+
+priv fn McpGroup.hash(group: McpGroup, fold: bool, value: str) -> u64 {
+    if fold { return std.crypto.siphash13(group.k0, group.k1, std.text.ascii_lower_str(value)) }
     std.crypto.siphash13(group.k0, group.k1, value)
 }
 
 /// The table slot of a value: its own, or the free one where it belongs.
-priv fn McpGroup.slot(group: McpGroup, tree: html.Tree, value: str, hash: u64) -> u64 {
+priv fn McpGroup.slot(group: McpGroup, tree: html.Tree, fold: bool, value: str, hash: u64) -> u64 {
     let mask = group.table.len() - 1
     let slot = hash & mask
     while group.table[slot] != 0 {
-        let word = group.values[group.table[slot] - 1]
-        if word.hash == hash {
-            if mcp_indexed(tree, group.name, word.id) is .Some(text) {
-                let known: str = text[word.start..word.end]
-                if known == value || (ignores_case(group.name) && std.text.eq_ignore_ascii_case(known, value)) { break }
-            }
-        }
+        let word = group.values[group.table[slot].to_u64() - 1]
+        if word.hash == hash && mcp_same(tree, group.name.is_empty(), fold, word, value) { break }
         slot = (slot + 1) & mask
     }
     slot
 }
 
-/// Indexes one attribute of the whole page in time linear in its size, by value if `exact`.
-priv fn McpView.index(view: McpView, name: str, exact: bool) -> McpGroup needs { std.sys.Random } {
-    let group = McpGroup { name: name.clone() }
-    if !exact {
-        for id in view.live { if view.tree.has_attr(id, name) { group.all.push(id) } }
-        group.ready = true
-        return group
+/// The number of a value, a new one if it was not seen before. The table grows with the values.
+priv fn McpGroup.file(mut group: McpGroup, tree: html.Tree, fold: bool, place: McpWord, value: str) -> u32 {
+    let word = place
+    word.hash = group.hash(fold, value)
+    let slot = group.slot(tree, fold, value, word.hash)
+    if group.table[slot] != 0 { return group.table[slot] - 1 }
+    let number = group.values.len().to_u32()
+    group.values.push(word)
+    group.table[slot] = number + 1
+    if group.values.len() * 2 > group.table.len() {
+        let size = group.table.len() * 4
+        group.table = Vec.filled(size, 0u32)
+        for i in 0..group.values.len() {
+            let free = group.values[i].hash & (size - 1)
+            while group.table[free] != 0 { free = (free + 1) & (size - 1) }
+            group.table[free] = i.to_u32() + 1
+        }
     }
-    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return group }
+    number
+}
+
+/// Files the elements of group `g` by value, in time linear in their number.
+priv fn McpView.index(mut view: McpView, g: u64) needs { std.sys.Random } {
+    view.groups[g].refused = true
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return }
+    let group = std.mem.take(mut view.groups[g])
     for i in 0..8 {
         group.k0 = group.k0 << 8 | raw[i].to_u64()
         group.k1 = group.k1 << 8 | raw[i + 8].to_u64()
     }
-    let words: Vec<McpWord> = []
-    for id in view.live {
-        let .Some(text) = mcp_indexed(view.tree, name, id) else { continue }
-        if name != "." {
-            words.push(McpWord { id, start: 0, end: text.len() })
-            continue
-        }
-        let start: u64 = 0
-        for end in 0..=text.len() {
-            if end < text.len() && !std.text.is_ascii_space(text.byte(end)) { continue }
-            if end > start { words.push(McpWord { id, start, end }) }
-            start = end + 1
-        }
-        if words.len() > MCP_MAX_WORDS { return group }
-    }
-    let size: u64 = 8
-    while size < words.len() * 2 { size *= 2 }
-    group.table = Vec.filled(size, 0u64)
-    // The value number of each word, and how many elements each value has.
-    let numbers: Vec<u64> = []
+    group.table = Vec.filled(64, 0u32)
+    let fold = ignores_case(group.name)
+    // The value number of each word and the element it is on.
+    let numbers: Vec<u32> = []
+    let owners: Vec<u64> = []
     let latest: Vec<u64> = []
-    let counts: Vec<u64> = []
-    for word in words {
-        let number = group.values.len()
-        if mcp_indexed(view.tree, name, word.id) is .Some(text) {
-            let value: str = text[word.start..word.end]
-            let hash = group.hash(value)
-            let slot = group.slot(view.tree, value, hash)
-            if group.table[slot] == 0 {
-                group.table[slot] = number + 1
-                group.values.push(McpWord { id: word.id, start: word.start, end: word.end, hash })
-                latest.push(0)
-                counts.push(0)
-            }
-            number = group.table[slot] - 1
+    if g == 0 {
+        for id in view.live {
+            let node: view html.Node = view.tree.nodes()[id]
+            let word = McpWord { id: id.to_u32(), attr: 0, start: 0, end: node.tag.len().to_u32(), hash: 0 }
+            numbers.push(group.file(view.tree, fold, word, node.tag))
         }
-        // A repeated class word would list its element twice.
-        if latest[number] != word.id { counts[number] += 1 }
-        latest[number] = word.id
-        numbers.push(number)
+    } else if g == 1 {
+        let class = view.group_of(McpPart { operator: 0, group: "class" })
+        if class < view.groups.len() {
+            for i in 0..view.groups[class].all.len() {
+                let id = view.groups[class].all[i]
+                let attr = view.groups[class].attrs[i]
+                let node: view html.Node = view.tree.nodes()[id]
+                let text: view str = node.attrs[attr.to_u64()].value
+                let start: u64 = 0
+                for end in 0..=text.len() {
+                    if end < text.len() && !std.text.is_ascii_space(text.byte(end)) { continue }
+                    if end > start {
+                        let word = McpWord { id: id.to_u32(), attr, start: start.to_u32(), end: end.to_u32(), hash: 0 }
+                        let number = group.file(view.tree, fold, word, text[start..end])
+                        // A repeated word would list its element twice.
+                        if number.to_u64() == latest.len() { latest.push(0) }
+                        if latest[number.to_u64()] != id {
+                            latest[number.to_u64()] = id
+                            numbers.push(number)
+                            owners.push(id)
+                        }
+                    }
+                    start = end + 1
+                }
+                if numbers.len() > MCP_MAX_WORDS {
+                    view.groups[g] = McpGroup { name: ".", refused: true }
+                    return
+                }
+            }
+        }
+    } else {
+        for i in 0..group.all.len() {
+            let id = group.all[i]
+            let attr = group.attrs[i]
+            let node: view html.Node = view.tree.nodes()[id]
+            let text: view str = node.attrs[attr.to_u64()].value
+            let word = McpWord { id: id.to_u32(), attr, start: 0, end: text.len().to_u32(), hash: 0 }
+            numbers.push(group.file(view.tree, fold, word, text))
+        }
     }
-    let total: u64 = 0
-    for count in counts {
-        group.first.push(total)
-        total += count
+    // Count each value, turn the counts into starts, then place the elements in document order.
+    group.first = Vec.filled(group.values.len() + 2, 0u32)
+    for number in numbers { group.first[number.to_u64() + 2] += 1 }
+    for v in 2..group.first.len() { group.first[v] += group.first[v - 1] }
+    group.ids = Vec.filled(numbers.len(), 0u64)
+    for i in 0..numbers.len() {
+        let next = numbers[i].to_u64() + 1
+        group.ids[group.first[next].to_u64()] = if g == 0 { view.live[i] } else if g == 1 { owners[i] } else { group.all[i] }
+        group.first[next] += 1
     }
-    let next = group.first.clone()
-    group.first.push(total)
-    group.ids = Vec.filled(total, 0u64)
-    for i in 0..words.len() {
-        let id = words[i].id
-        let at = next[numbers[i]]
-        if at > group.first[numbers[i]] && group.ids[at - 1] == id { continue }
-        group.ids[at] = id
-        next[numbers[i]] = at + 1
-    }
-    if !(name is "" | ".") { for word in words { group.all.push(word.id) } }
-    group.ready = true
     group.filed = true
-    group
+    group.refused = false
+    view.cost += group.cost()
+    view.groups[g] = move group
 }
 
-/// Estimated bytes of an index.
+/// Estimated bytes of an index by value.
 pub fn McpGroup.cost(group: McpGroup) -> u64 {
-    (group.all.len() + group.table.len() + group.first.len() + group.ids.len() + group.values.len() * 4) * 8
+    (group.table.len() + group.first.len()) * 4 + group.ids.len() * 8 + group.values.len() * 24
 }
 
 /// Elements that may match a part, in document order. Without an index that is every element.
 pub fn McpView.hits(view: McpView, part: McpPart) -> [u64] from { view } {
     if part.operator is '!' | '&' | 'n' | 'l' { return view.live[..] }
-    for i in 0..view.groups.len() {
-        if !view.groups[i].ready || view.groups[i].name != part.group { continue }
-        if part.operator != '=' { return view.groups[i].all[..] }
-        if !view.groups[i].filed { break }
-        let number = view.groups[i].table[view.groups[i].slot(view.tree, part.want, view.groups[i].hash(part.want))]
-        if number == 0 { return view.live[0..0] }
-        return view.groups[i].ids[view.groups[i].first[number - 1]..view.groups[i].first[number]]
-    }
-    view.live[..]
+    let g = view.group_of(part)
+    if g == view.groups.len() { return if view.complete { view.live[0..0] } else { view.live[..] } }
+    if part.operator != '=' { return view.groups[g].all[..] }
+    if !view.groups[g].filed { return if g < 2 { view.live[..] } else { view.groups[g].all[..] } }
+    let fold = ignores_case(part.group)
+    let slot = view.groups[g].slot(view.tree, fold, part.want, view.groups[g].hash(fold, part.want))
+    let number = view.groups[g].table[slot].to_u64()
+    if number == 0 { return view.live[0..0] }
+    view.groups[g].ids[view.groups[g].first[number - 1].to_u64()..view.groups[g].first[number].to_u64()]
 }
 
 priv fn McpView.matches(view: McpView, part: McpPart, id: u64) -> bool {
@@ -280,34 +325,21 @@ priv fn McpView.matches_all(view: McpView, parts: Vec<McpPart>, id: u64) -> bool
     true
 }
 
-/// Indexes the attributes a compound asks about, while there is room.
+/// Indexes the values a compound asks about.
 priv fn McpView.prepare(mut view: McpView, parts: Vec<McpPart>) needs { std.sys.Random } {
     for part in parts {
-        if part.operator is '!' | '&' | 'n' | 'l' { continue }
-        let exact = part.operator == '='
-        let at = view.groups.len()
-        for i in 0..view.groups.len() { if view.groups[i].name == part.group { at = i } }
-        if at == MCP_MAX_GROUPS { continue }
-        if at < view.groups.len() {
-            // An index that had no room stays absent.
-            if !exact || view.groups[at].filed || !view.groups[at].ready { continue }
-            view.cost -= view.groups[at].cost()
-        }
-        let group = view.index(part.group, exact)
-        view.cost += group.cost()
-        if at < view.groups.len() {
-            view.groups[at] = move group
-            continue
-        }
-        view.groups.push(move group)
+        if part.operator != '=' { continue }
+        let g = view.group_of(part)
+        if g < view.groups.len() && !view.groups[g].filed && !view.groups[g].refused { view.index(g) }
     }
 }
 
 /// Whether `hits` is exact for a part, so its elements need no second look.
 pub fn McpView.proves(view: McpView, part: McpPart) -> bool {
     if part.operator != 0 && part.operator != '=' { return false }
-    for i in 0..view.groups.len() { if view.groups[i].name == part.group { return if part.operator == '=' { view.groups[i].filed } else { view.groups[i].ready } } }
-    false
+    let g = view.group_of(part)
+    if g == view.groups.len() { return view.complete }
+    part.operator == 0 || view.groups[g].filed
 }
 
 /// The elements from `low` to `high` that a compound matches, all of them or the first. It starts
@@ -318,10 +350,22 @@ priv fn McpView.compound(view: McpView, parts: Vec<McpPart>, low: u64, high: u64
     let hits: [u64] = if parts.is_empty() { view.live[..] } else { view.hits(parts[best]) }
     let checks: Vec<u64> = []
     for i in 0..parts.len() { if i != best || !view.proves(parts[i]) { checks.push(i) } }
+    let start = mcp_from(hits, low)
+    let end = std.num.max(start, mcp_from(hits, high + 1))
+    if checks.is_empty() { return std.slice.to_vec(hits[start..if first { std.num.min(end, start + 1) } else { end }]) }
+    // The group whose elements are the hits, when their values still need a look.
+    let placed = if !parts.is_empty() && parts[best].operator is '^' | '$' | '*' { view.group_of(parts[best]) } else { view.groups.len() }
+    let fold = placed < view.groups.len() && ignores_case(parts[best].group)
     let found: Vec<u64> = []
-    for at in mcp_from(hits, low)..mcp_from(hits, high + 1) {
+    for at in start..end {
         let id = hits[at]
-        let all = for i in checks { if !view.matches(parts[i], id) { break false } } else { true }
+        let all = for i in checks {
+            if i == best && placed < view.groups.len() {
+                // The index knows where the attribute is, so nothing looks for its name.
+                let node: view html.Node = view.tree.nodes()[id]
+                if !attr_value_matches(node.attrs[view.groups[placed].attrs[at].to_u64()].value, parts[i].operator, parts[i].want, fold) { break false }
+            } else if !view.matches(parts[i], id) { break false }
+        } else { true }
         if !all { continue }
         found.push(id)
         if first { break }
@@ -348,7 +392,7 @@ priv fn mcp_holds(list: [u64], value: u64) -> bool {
 /// The last node that any combinator can reach from these elements.
 priv fn McpLinks.reach(links: McpLinks, from: Vec<u64>, combinator: u8) -> u64 {
     let high: u64 = 0
-    for id in from { high = std.num.max(high, links.last[if combinator is '+' | '~' { links.parent[id] } else { id }]) }
+    for id in from { high = std.num.max(high, links.last[if combinator is '+' | '~' { links.parent[id].to_u64() } else { id }].to_u64()) }
     high
 }
 
@@ -360,34 +404,34 @@ priv fn McpLinks.join(links: McpLinks, from: Vec<u64>, combinator: u8, to: Vec<u
             let done: u64 = 0
             for id in from {
                 // An element inside the last one adds no descendants.
-                if links.last[id] <= done { continue }
+                if links.last[id].to_u64() <= done { continue }
                 let i = mcp_from(to, id + 1)
-                while i < to.len() && to[i] <= links.last[id] {
-                    if combinator == ' ' || mcp_holds(from, links.parent[to[i]]) { found.push(to[i]) }
+                while i < to.len() && to[i] <= links.last[id].to_u64() {
+                    if combinator == ' ' || mcp_holds(from, links.parent[to[i]].to_u64()) { found.push(to[i]) }
                     i += 1
                 }
-                done = links.last[id]
+                done = links.last[id].to_u64()
             }
             return found
         },
         '+' => {
             if to.len() <= from.len() {
-                for id in to { if mcp_holds(from, links.previous[id]) { found.push(id) } }
+                for id in to { if mcp_holds(from, links.previous[id].to_u64()) { found.push(id) } }
                 return found
             }
-            for id in from { if mcp_holds(to, links.next[id]) { found.push(links.next[id]) } }
+            for id in from { if mcp_holds(to, links.next[id].to_u64()) { found.push(links.next[id].to_u64()) } }
         },
         _ => {
             // Only the first element of each family counts, and `from` has it first.
             let families: Vec<(u64, u64)> = []
-            for id in from { families.push((links.parent[id], id)) }
+            for id in from { families.push((links.parent[id].to_u64(), id)) }
             families.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
             for f in 0..families.len() {
                 let (parent, id) = families[f]
                 if f > 0 && families[f - 1].0 == parent { continue }
                 let i = mcp_from(to, id + 1)
-                while i < to.len() && to[i] <= links.last[parent] {
-                    if links.parent[to[i]] == parent { found.push(to[i]) }
+                while i < to.len() && to[i] <= links.last[parent].to_u64() {
+                    if links.parent[to[i]].to_u64() == parent { found.push(to[i]) }
                     i += 1
                 }
             }
@@ -594,7 +638,7 @@ priv fn mcp_select(mut view: McpView, selector: str, first: bool) -> Result<Vec<
             for i in 0..steps.len() {
                 view.prepare(steps[i].parts)
                 let low = if i == 0 { 1 } else { reached[0] + 1 }
-                let high = if i == 0 { view.links.last[0] } else { view.links.reach(reached, steps[i].combinator) }
+                let high = if i == 0 { view.links.last[0].to_u64() } else { view.links.reach(reached, steps[i].combinator) }
                 let matches = view.compound(steps[i].parts, low, high, first && steps.len() == 1)
                 reached = if i == 0 { matches } else { view.links.join(reached, steps[i].combinator, matches) }
                 if reached.is_empty() { break }
