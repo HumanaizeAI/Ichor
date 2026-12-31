@@ -1,0 +1,212 @@
+{
+  "versions": {
+    "obscura": "obscura 0.3.0",
+    "obscura_sha256": "ac4e36617fdf",
+    "ichor": "0.1.0",
+    "ichor_sha256": "7fbcd38d7bbb",
+    "node": "v22.23.3",
+    "os": "Darwin 27.2.0 arm64",
+    "cpu": "Apple M2 Max"
+  },
+  "notes": [
+    "Each sample is a cold process, timed from spawn to its last byte of output. exit_median_ms also covers shutdown.",
+    "Both engines get the same page bytes and expression with nothing on the network. Obscura opens a file URL, Ichor reads stdin.",
+    "Every sample gets an empty home folder, different page values and a 10 s limit. Processes never overlap. Engine order alternates. One warm-up per row is discarded.",
+    "Timer clocks differ. Ichor skips timer delays on a virtual clock, so it never waits out the 10 ms timer in timers-promises. Obscura may.",
+    "Clicks are DOM events sent by script, not real mouse input.",
+    "Ichor is the opt-in V8 build for trusted pages. The default Ichor build does not run JavaScript.",
+    "If any attempt fails, median_ms and p95_ms are null. samples_ms holds passing samples only."
+  ],
+  "rows": [
+    {
+      "task": "dom-mutation",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 13.04,
+      "p95_ms": 13.49,
+      "samples_ms": [
+        12.85,
+        13.04,
+        13.49,
+        12.44,
+        13.23,
+        11.99,
+        13.36
+      ],
+      "errors": [],
+      "exit_median_ms": 14.04
+    },
+    {
+      "task": "dom-mutation",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 55.49,
+      "p95_ms": 56.51,
+      "samples_ms": [
+        56.02,
+        56.51,
+        55.06,
+        55.67,
+        55.39,
+        55.49,
+        54.85
+      ],
+      "errors": [],
+      "exit_median_ms": 56.43
+    },
+    {
+      "task": "click-app",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 11.68,
+      "p95_ms": 12.43,
+      "samples_ms": [
+        10.85,
+        11.72,
+        11.08,
+        12.43,
+        11.68,
+        12.29,
+        11.16
+      ],
+      "errors": [],
+      "exit_median_ms": 12.55
+    },
+    {
+      "task": "click-app",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 52.15,
+      "p95_ms": 54.55,
+      "samples_ms": [
+        52.11,
+        51.68,
+        52.15,
+        51.99,
+        54.48,
+        54.27,
+        54.55
+      ],
+      "errors": [],
+      "exit_median_ms": 53.01
+    },
+    {
+      "task": "timers-promises",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 21.81,
+      "p95_ms": 22.36,
+      "samples_ms": [
+        22.08,
+        21.78,
+        21.93,
+        21.41,
+        21.81,
+        21.28,
+        22.36
+      ],
+      "errors": [],
+      "exit_median_ms": 22.64
+    },
+    {
+      "task": "timers-promises",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 51.78,
+      "p95_ms": 52.28,
+      "samples_ms": [
+        52.28,
+        52.27,
+        51.1,
+        51.78,
+        50.38,
+        51.89,
+        50.79
+      ],
+      "errors": [],
+      "exit_median_ms": 52.64
+    },
+    {
+      "task": "local-storage",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 10.1,
+      "p95_ms": 11.18,
+      "samples_ms": [
+        10.1,
+        10.37,
+        9.86,
+        10.79,
+        9.68,
+        11.18,
+        9.89
+      ],
+      "errors": [],
+      "exit_median_ms": 10.9
+    },
+    {
+      "task": "local-storage",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 51.06,
+      "p95_ms": 52.2,
+      "samples_ms": [
+        51.06,
+        50.67,
+        52.2,
+        51.54,
+        51.93,
+        50.74,
+        50.8
+      ],
+      "errors": [],
+      "exit_median_ms": 51.96
+    },
+    {
+      "task": "large-filter",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 50.48,
+      "p95_ms": 72.47,
+      "samples_ms": [
+        50.48,
+        49.29,
+        72.47,
+        54.79,
+        51.94,
+        49.29,
+        50.45
+      ],
+      "errors": [],
+      "exit_median_ms": 52.83
+    },
+    {
+      "task": "large-filter",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 160.05,
+      "p95_ms": 169.84,
+      "samples_ms": [
+        161.31,
+        158.35,
+        161.75,
+        169.84,
+        160.05,
+        158.4,
+        158.38
+      ],
+      "errors": [],
+      "exit_median_ms": 161.88
+    }
+  ]
+}

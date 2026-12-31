@@ -165,7 +165,7 @@ Other limits:
 
 | Command | What it does |
 | --- | --- |
-| `make check` or `make lint` | Compiles, lints and runs every offline test. Both names run the same gate. |
+| `make check` or `make lint` | Compiles, lints and runs every offline test. Both names run the same gate. Needs Node 22 or later. |
 | `make check-live` | Builds and tests the opt-in V8 version. Needs `node`. |
 | `make setup-oracle` | Downloads the pinned Obscura 0.3.0 binary, used only for comparison |
 | `make parity` | Compares output with Obscura |
@@ -174,9 +174,8 @@ Other limits:
 When a test fails, the gate adds it to [tests/regressions.json](tests/regressions.json). From then on it
 must exist and pass, and hosted CI rejects a change that removes it from the list.
 
-**Test status:** commit `96d5e1d` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on
-Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53044185766).
-CDP and WebDriver screenshots, `--wait` and `--wait-until` came later and have not been through hosted CI.
+**Test status:** commit `896b47e` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on
+Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53044714075).
 
 All 37 recorded outputs for badly formed HTML match Obscura 0.3.0. They are in
 [tests/html_mismatches.py](tests/html_mismatches.py) and cover chosen cases, not all of HTML5.
@@ -185,6 +184,7 @@ All 37 recorded outputs for badly formed HTML match Obscura 0.3.0. They are in
 **Benchmarks:** see the [static page chart](benchmarks/results/integrated.html) and the
 [screenshot data](benchmarks/results/render.json). Both were run on one busy Mac.
 The static cases also ran on [hosted Linux](benchmarks/results/ubuntu-96d5e1d.json). The guides for
-[static pages](benchmarks/README.md) and [screenshots](benchmarks/render.md) explain the limits.
+[static pages](benchmarks/README.md) and [screenshots](benchmarks/render.md) explain the limits. The
+[automation guide](benchmarks/automation.md) covers browser, load, runtime and HTTP benchmarks.
 
 Read [AGENTS.md](AGENTS.md) before changing code, and [PLAN.md](PLAN.md) for what comes next.

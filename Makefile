@@ -7,7 +7,10 @@ LIVE_BIN := .tools/ichor-live
 # Run by scripts/gate.py, which fails on any skipped or missing test and records failures.
 SUITES := cli mcp server features worker identity
 LIVE_SUITES := live platform
-.PHONY: setup setup-oracle build static lint check parity bench live check-live
+AUTOMATION := $(patsubst %,benchmarks/%.cjs,browser load runtime http report)
+# Builds, tests and benchmarks run one at a time, even under make -j.
+.NOTPARALLEL:
+.PHONY: setup setup-oracle build static bench-self-test lint check parity bench live check-live
 
 setup:
 	./scripts/bootstrap
@@ -26,8 +29,13 @@ static:
 	python3 scripts/test_gate.py
 	python3 scripts/gate.py
 
+# Offline checks of the automation benchmarks. NODE_PATH is unset because they may use only Node's own modules.
+bench-self-test: $(AUTOMATION)
+	@node -e 'process.exit(parseInt(process.versions.node) < 22 ? 1 : 0)' || { echo "benchmark self-tests need Node 22 or later on PATH" >&2; exit 1; }
+	@for file in $(AUTOMATION); do echo "== $$file --self-test"; env -u NODE_PATH node $$file --self-test || exit 1; done
+
 # The whole offline gate, with every regression test run once.
-lint: static build
+lint: bench-self-test static build
 	CLI_BIN="$(BIN)" python3 scripts/gate.py run $(SUITES)
 	CLI_BIN="$(BIN)" python3 tests/html_mismatches.py
 	CLI_BIN="$(BIN)" python3 tests/coverage.py

@@ -2,15 +2,31 @@ namespace ichor
 
 test "mcp clips by character and never splits one" {
     assert mcp_clip("café", 4) == "café"
-    assert mcp_clip("ééé", 2) == "éé\n[truncated, raise max_chars for more]"
-    assert mcp_clip("é", 0) == "\n[truncated, raise max_chars for more]"
+    assert mcp_clip("ééé", 2) == "éé\n...(truncated, 1 more chars)"
+    assert mcp_clip("é", 0) == "\n...(truncated, 1 more chars)"
 }
 
-test "mcp search folds ASCII case, counts context in characters and stops at the limit" {
-    assert mcp_search("ééTeaéé tea", "TEA", false, 10, 1) == "\"éTeaé\"\n\" tea\""
-    assert mcp_search("Tea tea", "tea", true, 10, 0) == "\"tea\""
-    assert mcp_search("aaaa", "a", false, 2, 0) == "\"a\"\n\"a\""
-    assert mcp_search("x", "y", false, 10, 5) == "No matches"
+test "mcp search ignores case, widens context to words and stops at the limit" {
+    assert mcp_search("a ééTeaéé tea", "TEA", false, 10, 1) ==
+        "2 match(es). {\"offset\":6,\"snippet\":\"ééTeaéé\"}\n{\"offset\":14,\"snippet\":\"ééTeaéé tea\"}"
+    assert mcp_search("Tea tea", "tea", true, 10, 0) == "1 match(es). {\"offset\":4,\"snippet\":\"tea\"}"
+    assert mcp_search("a\na a", "a", false, 2, 2) == "2 match(es). {\"offset\":0,\"snippet\":\"a a\"}\n{\"offset\":2,\"snippet\":\"a a a\"}"
+    assert mcp_search("x", "\"y", false, 10, 5) == "No matches for \"\\\"y\"."
+    // Offsets count bytes of the page text, also when lowercase has another length.
+    assert mcp_search("\u{1e9e} \u{212a}É x", "ß", false, 10, 0) == "1 match(es). {\"offset\":0,\"snippet\":\"\u{1e9e}\"}"
+    assert mcp_search("\u{1e9e} \u{212a}É x", "KÉ", false, 10, 0) == "1 match(es). {\"offset\":4,\"snippet\":\"\u{212a}É\"}"
+    assert mcp_search("\u{1e9e} \u{212a}É x", "X", false, 10, 0) == "1 match(es). {\"offset\":10,\"snippet\":\"x\"}"
+    // One long word cannot make a snippet unbounded.
+    assert mcp_search("a".repeat(9000), "a", true, 1, 0).len() < 1100
+}
+
+test "mcp shows a select as a listbox when it has several rows and ignores a size that is not a number" {
+    let sizes = [("", "combobox"), ("1", "combobox"), ("2", "listbox"), ("two", "combobox"), ("99999999999999999999", "combobox")]
+    for (size, role) in sizes {
+        let page = McpPage { url: "http://a.test/", title: "", source: "<select size='$size'></select>" }
+        let refs = McpRefs {}
+        assert mcp_elements(page, mut refs, 10) == .Ok("ref=e1-1 select \"\" role=$role")
+    }
 }
 
 test "mcp shows plain text as written and rejects binary responses" {

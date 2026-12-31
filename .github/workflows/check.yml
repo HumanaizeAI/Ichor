@@ -24,6 +24,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # For GATE_BASE.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22 # For the benchmark self-tests.
+          package-manager-cache: false
       - run: make setup
       - run: make check
       - name: Newly required regression tests, commit this patch with the fix

@@ -1,0 +1,233 @@
+{
+  "versions": {
+    "Obscura": "0.3.0 (sha256 ac4e36617fdf)",
+    "Ichor": "0.1.0 (sha256 a23e24ac21ca)",
+    "node": "v22.23.3",
+    "system": "darwin 27.2.0 arm64",
+    "cpu": "Apple M2 Max x12"
+  },
+  "notes": [
+    "Both browsers get the same Chrome DevTools Protocol commands over a WebSocket, with a 320x200 page.",
+    "One browser runs at a time. Each task starts it with an empty home folder and stops it fully before the other one starts. The browser that goes first alternates between tasks.",
+    "Cold samples start a new process and end when an element of its first page has been read. Startup is polled every 2 ms. Stopping is not timed.",
+    "Warm samples reuse one process and page. A browser that fails is restarted, untimed.",
+    "Each task has one unmeasured warmup. Checking a result is not timed.",
+    "The DOM read needs no page JavaScript. The script and form tasks do, so a browser without it fails them.",
+    "Limits: 3000 ms per command, 5000 ms per warm sample, 8000 ms per cold sample.",
+    "One failure sets median_ms and p95_ms to null. samples_ms holds passing samples only. After 2 failures the remaining runs are skipped and counted in skipped_runs.",
+    "Obscura gets --quiet, so neither browser spends time on logs. Both get --allow-private-network, which loopback pages need."
+  ],
+  "runs": 7,
+  "rows": [
+    {
+      "task": "cold start to first page",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 18.065,
+      "p95_ms": 19.66,
+      "samples_ms": [
+        18.887,
+        17.945,
+        18.065,
+        19.66,
+        18.983,
+        17.936,
+        17.608
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "cold start to first page",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 5.046,
+      "p95_ms": 5.531,
+      "samples_ms": [
+        5.531,
+        5.046,
+        4.936,
+        5.21,
+        5.107,
+        4.936,
+        4.967
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "warm load + DOM read",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.486,
+      "p95_ms": 3.722,
+      "samples_ms": [
+        3.486,
+        3.443,
+        3.343,
+        3.722,
+        3.575,
+        3.616,
+        3.327
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "warm load + DOM read",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 0.674,
+      "p95_ms": 0.709,
+      "samples_ms": [
+        0.709,
+        0.674,
+        0.641,
+        0.615,
+        0.59,
+        0.701,
+        0.69
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "inline script DOM changes",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.502,
+      "p95_ms": 3.654,
+      "samples_ms": [
+        3.654,
+        3.536,
+        3.439,
+        3.502,
+        3.463,
+        3.505,
+        3.389
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "inline script DOM changes",
+      "engine": "Ichor",
+      "attempts": 2,
+      "passed": 0,
+      "median_ms": null,
+      "p95_ms": null,
+      "samples_ms": [],
+      "errors": [
+        "Runtime.evaluate: page JavaScript is not supported"
+      ],
+      "skipped_runs": 5
+    },
+    {
+      "task": "network script + fetch JSON",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.654,
+      "p95_ms": 3.919,
+      "samples_ms": [
+        3.919,
+        3.654,
+        3.661,
+        3.675,
+        3.478,
+        3.437,
+        3.396
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "network script + fetch JSON",
+      "engine": "Ichor",
+      "attempts": 2,
+      "passed": 0,
+      "median_ms": null,
+      "p95_ms": null,
+      "samples_ms": [],
+      "errors": [
+        "Runtime.evaluate: page JavaScript is not supported"
+      ],
+      "skipped_runs": 5
+    },
+    {
+      "task": "form fill + click",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 5.684,
+      "p95_ms": 6.126,
+      "samples_ms": [
+        5.944,
+        6.126,
+        5.793,
+        5.447,
+        5.467,
+        5.684,
+        5.512
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "form fill + click",
+      "engine": "Ichor",
+      "attempts": 2,
+      "passed": 0,
+      "median_ms": null,
+      "p95_ms": null,
+      "samples_ms": [],
+      "errors": [
+        "Runtime.evaluate: page JavaScript is not supported"
+      ],
+      "skipped_runs": 5
+    },
+    {
+      "task": "load + PNG screenshot",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.643,
+      "p95_ms": 4.178,
+      "samples_ms": [
+        4.178,
+        3.527,
+        3.932,
+        3.867,
+        3.45,
+        3.535,
+        3.643
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "load + PNG screenshot",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 0.791,
+      "p95_ms": 0.846,
+      "samples_ms": [
+        0.831,
+        0.752,
+        0.846,
+        0.791,
+        0.807,
+        0.768,
+        0.782
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    }
+  ]
+}

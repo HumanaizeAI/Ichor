@@ -1,0 +1,213 @@
+{
+  "versions": {
+    "Ichor": "0.1.0 (sha256 a23e24ac21ca)",
+    "Obscura": "0.3.0 (sha256 ac4e36617fdf)",
+    "Node": "22.23.3",
+    "system": "darwin 27.2.0 arm64, Apple M2 Max"
+  },
+  "notes": [
+    "Each sample is a fresh process, timed from launch to exit with the body verified. Only one engine process runs at a time.",
+    "Both engines act as plain HTTP clients here. This does not measure page rendering or JavaScript.",
+    "Loopback HTTP/1.1 only: no DNS, TLS or real network delay. Each sample has its own empty HOME and TMPDIR.",
+    "Both engines get a 10 s limit, and the harness stops it after 12 s. Engines may apply their limit per request or in total.",
+    "A row stops early after a hang. One untimed warmup per row, then the task and engine order rotates each trial. Any failure, warmup included, withholds median and p95.",
+    "samples_ms lists passing attempts only. p95 is the nearest rank, so with under 20 runs it is the slowest sample.",
+    "redirect-cookie: 3 requests: two 302s set, replace and path-scope cookies, and the last page needs exactly the right ones.",
+    "gzip-html: about 1 MB of HTML sent as gzip.",
+    "slow-chunked: 10 chunks sent 30 ms apart, so no result can be faster than 270 ms.",
+    "json-api: 5,000 JSON records.",
+    "binary-download: 5 MiB of random bytes."
+  ],
+  "rows": [
+    {
+      "task": "redirect-cookie",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 9.414,
+      "p95_ms": 11.582,
+      "samples_ms": [
+        8.916,
+        8.638,
+        9.414,
+        9.94,
+        9.613,
+        9.343,
+        11.582
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), which bypasses its browser and JavaScript layer"
+    },
+    {
+      "task": "redirect-cookie",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 4.535,
+      "p95_ms": 5.741,
+      "samples_ms": [
+        3.921,
+        5.741,
+        4.535,
+        5.156,
+        4.895,
+        4.478,
+        4.177
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), with no parsing or JavaScript"
+    },
+    {
+      "task": "gzip-html",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 10.654,
+      "p95_ms": 12.854,
+      "samples_ms": [
+        12.854,
+        9.483,
+        10.615,
+        11.104,
+        10.855,
+        10.654,
+        10.075
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), which bypasses its browser and JavaScript layer"
+    },
+    {
+      "task": "gzip-html",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 4.816,
+      "p95_ms": 9.298,
+      "samples_ms": [
+        9.298,
+        4.427,
+        4.845,
+        5.021,
+        4.654,
+        4.816,
+        4.156
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), with no parsing or JavaScript"
+    },
+    {
+      "task": "slow-chunked",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 281.45,
+      "p95_ms": 282.749,
+      "samples_ms": [
+        281.381,
+        282.749,
+        281.415,
+        281.45,
+        282.674,
+        281.03,
+        281.717
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), which bypasses its browser and JavaScript layer"
+    },
+    {
+      "task": "slow-chunked",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 276.59,
+      "p95_ms": 277.885,
+      "samples_ms": [
+        276.59,
+        277.885,
+        276.346,
+        276.884,
+        276.753,
+        276.2,
+        276.344
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), with no parsing or JavaScript"
+    },
+    {
+      "task": "json-api",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 9.846,
+      "p95_ms": 20.139,
+      "samples_ms": [
+        10.468,
+        20.139,
+        8.725,
+        9.846,
+        11.647,
+        9.402,
+        8.592
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), which bypasses its browser and JavaScript layer"
+    },
+    {
+      "task": "json-api",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 4.291,
+      "p95_ms": 7.526,
+      "samples_ms": [
+        4.283,
+        7.526,
+        4.291,
+        4.756,
+        4.306,
+        4.174,
+        3.828
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), with no parsing or JavaScript"
+    },
+    {
+      "task": "binary-download",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 12.63,
+      "p95_ms": 19.792,
+      "samples_ms": [
+        19.792,
+        18.033,
+        12.629,
+        12.865,
+        12.219,
+        12.63,
+        11.992
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), which bypasses its browser and JavaScript layer"
+    },
+    {
+      "task": "binary-download",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 11.264,
+      "p95_ms": 13.541,
+      "samples_ms": [
+        13.541,
+        11.9,
+        11.264,
+        12.15,
+        10.853,
+        10.931,
+        9.905
+      ],
+      "errors": [],
+      "boundary": "CLI fetch, raw HTTP body (--dump original), with no parsing or JavaScript"
+    }
+  ]
+}

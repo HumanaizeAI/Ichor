@@ -18,6 +18,13 @@ priv fn worker_reply(result: Result<str, str>) -> str {
     }
 }
 
+/// A missing field and a wrong one get the same message.
+priv fn worker_text(command: std.json.Value, key: str) -> Result<str, str> {
+    let text = if command.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+    if text.is_empty() { return .Err("$key must be a non-empty string") }
+    .Ok(text)
+}
+
 /// A static page runs no scripts and loads no subresources, so every known level is met on arrival.
 priv fn worker_wait_until(command: std.json.Value) -> Result<(), str> {
     let .Some(value) = command.get_view("waitUntil") else { return .Ok(()) }
@@ -27,7 +34,7 @@ priv fn worker_wait_until(command: std.json.Value) -> Result<(), str> {
     }
 }
 
-/// The whole title. MCP cuts its own at 256 characters.
+/// The whole title. MCP cuts its own at 4096 characters.
 priv fn worker_title(source: str) -> Result<str, str> {
     let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
     .Ok(std.text.join(std.text.split_whitespace(tree.title() ?? ""), " "))
@@ -36,7 +43,7 @@ priv fn worker_title(source: str) -> Result<str, str> {
 /// A failed navigation keeps the current page.
 priv fn worker_navigate(mut w: Worker, command: std.json.Value) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let url = mcp_text(command, "url")?
+    let url = worker_text(command, "url")?
     worker_wait_until(command)?
     if url == "about:blank" {
         w.page = McpPage { url, title: "", source: "" }
@@ -65,7 +72,7 @@ priv fn worker_element(tree: html.Tree, id: u64) -> str {
 }
 
 priv fn worker_query(page: McpPage, command: std.json.Value) -> Result<str, str> {
-    let selector = mcp_text(command, "selector")?
+    let selector = worker_text(command, "selector")?
     let limit = mcp_uint(command, "limit", 100)?
     // The parser leaves out implied html, head and body elements. The dump has them, so both agree.
     let whole = mcp_render(page, "html")?
@@ -88,7 +95,7 @@ priv fn worker_command(mut w: Worker, text: str) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let command = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("command is not valid JSON") }
     if !command.is_object() { return .Err("command must be a JSON object") }
-    let name = mcp_text(command, "cmd")?
+    let name = worker_text(command, "cmd")?
     match name {
         "navigate" => worker_navigate(mut w, command),
         "title" => .Ok(std.json.encode(w.page.title)),

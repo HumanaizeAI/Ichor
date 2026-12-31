@@ -2,7 +2,7 @@
 """Build .tools/ichor-live, the opt-in CLI that can run scripts of trusted pages in V8.
 
 The build happens in a temporary copy of the root package with live/ added, so the normal
-package never links V8. Usage: scripts/build-live [-o PATH]
+package never links V8. Usage: scripts/build-live [--release] [-o PATH]
 
 macOS on Apple Silicon needs Homebrew's node. Linux needs libnode-dev.
 """
@@ -105,10 +105,12 @@ def assemble(target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("-o", "--output", type=pathlib.Path, default=ROOT / ".tools/ichor-live")
-    output = parser.parse_args().output.resolve()
+    parser.add_argument("--release", action="store_true", help="optimize the build, as for benchmarks")
+    options = parser.parse_args()
+    output = options.output.resolve()
     with tempfile.TemporaryDirectory(prefix="ichor-live-") as folder:
         assemble(pathlib.Path(folder))
-        command = [BLOOD, "--frozen", "build", "--offline", "-o", "built"]
+        command = [BLOOD, "--frozen", "build", "--offline", *(["--release"] if options.release else []), "-o", "built"]
         if subprocess.run(command, cwd=folder).returncode:
             sys.exit("build-live: the build failed")
         output.parent.mkdir(parents=True, exist_ok=True)

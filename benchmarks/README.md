@@ -15,6 +15,8 @@ static version, so do not overwrite them. `integrated` holds the version with al
 has been measured.
 To compare two of our own builds, pass the old one as `--reference` with `--reference-args=`.
 
+[automation.md](automation.md) covers the browser, load, runtime and HTTP benchmarks.
+
 ## What is checked
 
 - 21 timed runs per side after 3 warmups (`--runs`, `--warmups`). Sides swap order every round and cases rotate.

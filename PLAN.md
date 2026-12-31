@@ -11,11 +11,11 @@ Status is as of 2026-12-31. The first set of parallel lanes was integrated in `9
 
 | Part | State |
 | --- | --- |
-| Tests | `96d5e1d` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53044185766). Linux arm64 is untested. |
-| Static pages | `fetch`, `scrape`, `--file`, `--selector`, robots.txt, exact-host cookies and user-agent identities. `--wait` is a fixed delay, and `--wait-until` accepts milestones that a static page has already reached. Both came after `96d5e1d`. |
+| Tests | `896b47e` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53044714075). Linux arm64 is untested. |
+| Static pages | `fetch`, `scrape`, `--file`, `--selector`, robots.txt, exact-host cookies and user-agent identities. `--wait` is a fixed delay, and `--wait-until` accepts milestones that a static page has already reached. |
 | HTML | An original parser based on the HTML Standard's insertion modes. All 37 [recorded outputs](tests/html_mismatches.py), including the original 19, match Obscura 0.3.0. No `html5lib-tests` run yet. |
 | Agents | JSON worker, and MCP over stdio and loopback HTTP, for static pages |
-| Screenshots | PNG from CSS and `data:` images inside the page. CDP and WebDriver capture came after `96d5e1d` and are tested only locally. |
+| Screenshots | PNG from CSS and `data:` images inside the page. CDP and WebDriver can capture them too. |
 | CDP and WebDriver | Loopback subsets without scripts or input. Playwright's `connectOverCDP`, `newPage` and `goto` work for `http:` and `data:` URLs. `page.title()` fails because it needs scripts. |
 | V8 | A separate build for inline scripts in trusted HTML from stdin. The heap limit is 512 MiB. TurboFan is off so that deadlines work, which can slow long scripts. Untested on Linux. |
 | Benchmarks | [Static pages](benchmarks/results/integrated.html) and [screenshots](benchmarks/results/render.json) on one busy macOS arm64 machine, and static pages on [hosted Linux x86-64](benchmarks/results/ubuntu-96d5e1d.json) |

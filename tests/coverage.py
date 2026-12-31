@@ -18,7 +18,6 @@ by hand once a feature is finished.
 """
 import argparse
 import base64
-import concurrent.futures
 import contextlib
 import http.client
 import json
@@ -561,8 +560,7 @@ def observe(binary, case, base):
 
 
 def observe_all(binary, cases, base):
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        return dict(zip(cases, pool.map(lambda case: observe(binary, case, base), cases.values())))
+    return {name: observe(binary, case, base) for name, case in cases.items()}
 
 
 # Report.

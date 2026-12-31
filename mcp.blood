@@ -16,12 +16,12 @@ priv const MCP_TOOLS: str = r#"{"tools":[
 {"name":"browser_forward","description":"Fetch the next page in the history again.","inputSchema":{"type":"object","properties":{}}},
 {"name":"browser_reload","description":"Fetch the current page again.","inputSchema":{"type":"object","properties":{}}},
 {"name":"browser_close","description":"Close the current page and clear the history.","inputSchema":{"type":"object","properties":{}}},
-{"name":"browser_snapshot","description":"Get the URL, title and readable text of the current page. Leaves out nav, header, footer and aside, and does not apply CSS. Use browser_interactive_elements for controls.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters of page text (default 4000). URL and title are capped at 256 each"}}}},
+{"name":"browser_snapshot","description":"Get the URL, title, controls with refs and readable text of the current page. Leaves out elements hidden by HTML, ARIA or an inline style, but does not apply stylesheets.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Characters shared by whole control lines, then page text (default 4000). URL and title are capped at 256 each"}}}},
 {"name":"browser_markdown","description":"Get the current page as Markdown. Link targets stay as written in the page.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters (default 4000)"}}}},
 {"name":"browser_links","description":"List the links on the current page, one JSON object per line: {text, href}, with absolute URLs.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Maximum links (default 100)"},"internal_only":{"type":"boolean","description":"Only links on the same origin as the page"}}}},
-{"name":"browser_search","description":"Find a substring in the text that browser_snapshot reads. Returns one JSON string per match, with its context.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"case_sensitive":{"type":"boolean","description":"Default false, which ignores case for ASCII letters"},"limit":{"type":"integer","minimum":0,"description":"Maximum matches (default 10)"},"context_chars":{"type":"integer","minimum":0,"maximum":1000,"description":"Characters on each side of a match (default 80)"}},"required":["query"]}},
-{"name":"browser_interactive_elements","description":"List links, buttons and form controls with a ref, name, role and state. Leaves out elements hidden by HTML or ARIA attributes, but does not apply CSS. Refs work in browser_get_attribute until the next navigation. Password values are left out.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Maximum elements (default 100)"}}}},
-{"name":"browser_detect_forms","description":"List every form as a JSON array with its action URL, method and fields as they are in the page source. Password values are empty. A cut list ends with {truncated: true}.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_search","description":"Find a substring in the text that browser_snapshot reads. Returns the match count, then one JSON object per match: {offset, snippet}. The offset is in UTF-8 bytes.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"case_sensitive":{"type":"boolean","description":"Default false"},"limit":{"type":"integer","minimum":1,"description":"Maximum matches (default 10)"},"context_chars":{"type":"integer","minimum":0,"maximum":1000,"description":"Characters on each side of a match, widened to whole words (default 80)"}},"required":["query"]}},
+{"name":"browser_interactive_elements","description":"List links, buttons and form controls with a ref, name, role and state. Leaves out elements hidden by HTML, ARIA or an inline style, but does not apply stylesheets. Refs work in browser_get_attribute until the next listing, snapshot or navigation. Password values are left out.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Maximum elements (default 100)"}}}},
+{"name":"browser_detect_forms","description":"List every form as a JSON array with its action URL, method and fields as they are in the page source. A field has a ref after a snapshot or listing. Password values are empty. A cut list ends with {truncated: true}.","inputSchema":{"type":"object","properties":{}}},
 {"name":"browser_count","description":"Count the elements that match a CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]}},
 {"name":"browser_get_attribute","description":"Read an attribute, as written in the page, of the element with a ref or of the first match for a CSS selector. Empty when the attribute is missing.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"attribute":{"type":"string","description":"Attribute name, such as href or value"},"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters (default 4000)"}},"required":["attribute"]}},
 {"name":"browser_extract","description":"Extract one JSON object from a map of field name to CSS selector. A field holds the text of the first match, or null. End the selector with @attr to read an attribute, and the field name with [] to get every match.","inputSchema":{"type":"object","properties":{"schema":{"type":"object","description":"Map of field name to CSS selector, at most 100 fields","additionalProperties":{"type":"string"}}},"required":["schema"]}},
@@ -32,7 +32,13 @@ priv struct McpPage {
     url: str
     title: str
     source: str
-    number: u64 = 0
+}
+
+/// Refs from the latest snapshot or listing as (number, node). Listing numbers never repeat in a
+/// session, so an older ref cannot match.
+priv struct McpRefs {
+    listing: u64 = 0
+    nodes: Vec<(u64, u64)> = []
 }
 
 /// History keeps URLs only, so moving through it fetches again and memory stays at one page.
@@ -42,7 +48,7 @@ priv struct McpSession {
     page: Option<McpPage> = .None
     history: Vec<str> = []
     at: u64 = 0
-    loads: u64 = 0
+    refs: McpRefs = McpRefs {}
 }
 
 priv fn mcp_result(id: str, result: str) -> str {
@@ -76,16 +82,17 @@ priv fn mcp_behind(text: str, from: u64, count: u64) -> u64 {
     at
 }
 
+priv fn mcp_chars(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.is_char_boundary(i) { count += 1 } }
+    count
+}
+
 priv fn mcp_clip(text: str, max: u64) -> str {
     let end = mcp_ahead(text, 0, max)
     if end == text.len() { return text.clone() }
-    "${text[0..end]}\n[truncated, raise max_chars for more]"
-}
-
-priv fn mcp_label(text: str) -> str {
-    let line = std.text.join(std.text.split_whitespace(text), " ")
-    let end = mcp_ahead(line, 0, 256)
-    line[0..end].clone()
+    let rest = mcp_chars(text[end..])
+    "${text[0..end]}\n...(truncated, $rest more chars)"
 }
 
 priv fn mcp_uint(args: std.json.Value, key: str, fallback: u64) -> Result<u64, str> {
@@ -101,7 +108,8 @@ priv fn mcp_bool(args: std.json.Value, key: str) -> Result<bool, str> {
 }
 
 priv fn mcp_text(args: std.json.Value, key: str) -> Result<str, str> {
-    let text = if args.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+    let .Some(value) = args.get_view(key) else { return .Err("Missing $key parameter") }
+    let text = value.as_str() ?? ""
     if text.is_empty() { return .Err("$key must be a non-empty string") }
     .Ok(text)
 }
@@ -118,11 +126,11 @@ priv fn mcp_page(move page: Page) -> Result<McpPage, str> {
         .Err(_) => return .Err("unsupported page charset"),
     }
     let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
-    let title = mcp_label((tree.title() ?? "").to_owned())
+    let title = mcp_short((tree.title() ?? "").to_owned(), 4096)
     .Ok(McpPage { url: page.url.clone(), title, source })
 }
 
-priv fn mcp_load(mut s: McpSession, url: str) -> Result<str, str>
+priv fn mcp_load(mut s: McpSession, url: str) -> Result<(), str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let page = match move fetch_url(url, s.allow_private, "ichor/0.1.0", MCP_TIMEOUT) {
         .Ok(fetched) => match move mcp_page(move fetched) {
@@ -131,30 +139,33 @@ priv fn mcp_load(mut s: McpSession, url: str) -> Result<str, str>
         },
         .Err(reason) => return .Err(reason),
     }
-    s.loads += 1
-    page.number = s.loads
-    let done = "Loaded ${mcp_label(page.url)}\nTitle: ${page.title}"
     s.page = .Some(move page)
-    .Ok(done)
+    s.refs.nodes = []
+    .Ok(())
+}
+
+/// The final URL, and the title if asked, of the page that just loaded.
+priv fn mcp_loaded(s: McpSession, verb: str, with_title: bool) -> str {
+    let .Some(page) = s.page else { return "" }
+    if with_title { "$verb ${page.url} — \"${page.title}\"" } else { "$verb ${page.url}" }
 }
 
 priv fn mcp_navigate(mut s: McpSession, url: str) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let result = mcp_load(mut s, url)
-    if result is .Err(_) { return result }
+    mcp_load(mut s, url)?
     if !s.history.is_empty() { s.history = s.history.slice(0, s.at + 1) }
     if s.history.len() == MCP_MAX_HISTORY { s.history = s.history.slice(1, MCP_MAX_HISTORY) }
     s.history.push(url.clone())
     s.at = s.history.len() - 1
-    result
+    .Ok(mcp_loaded(s, "Navigated to", true))
 }
 
-priv fn mcp_revisit(mut s: McpSession, at: u64) -> Result<str, str>
+priv fn mcp_revisit(mut s: McpSession, at: u64, verb: str) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let url = s.history[at].clone()
-    let result = mcp_load(mut s, url)
-    if result is .Ok(_) { s.at = at }
-    result
+    mcp_load(mut s, url)?
+    s.at = at
+    .Ok(mcp_loaded(s, verb, false))
 }
 
 priv fn mcp_render(page: McpPage, mode: str) -> Result<str, str> {
@@ -177,31 +188,83 @@ priv fn mcp_links(page: McpPage, limit: u64, internal_only: bool) -> Result<str,
         if tree.nodes()[id].tag != "a" { continue }
         let .Some(raw) = tree.attr(id, "href") else { continue }
         let href = absolute_url(base, raw.trim())
+        if std.text.ascii_lower_str(href).starts_with("javascript:") { continue }
         if internal_only && mcp_origin(href) != origin { continue }
         let text = std.text.join(std.text.split_whitespace(tree.text_content(id)), " ")
         rows.push("{\"text\":${std.json.encode(text)},\"href\":${std.json.encode(href)}}")
     }
-    .Ok(std.text.join(rows, "\n"))
+    .Ok(if rows.is_empty() { "No links found." } else { std.text.join(rows, "\n") })
 }
 
-/// ASCII case folding keeps byte offsets, so a match in the folded text locates the original.
+/// Widens a cut to a whole word, by at most 1000 characters.
+priv fn mcp_word(text: str, from: u64, forward: bool) -> u64 {
+    let at = from
+    for _ in 0..1000 {
+        if at == (if forward { text.len() } else { 0 }) { break }
+        if std.text.is_ascii_space(text.byte(if forward { at } else { at - 1 })) { break }
+        at = if forward { mcp_ahead(text, at, 1) } else { mcp_behind(text, at, 1) }
+    }
+    at
+}
+
+/// Lowercases each character on its own, so a match can be traced back to the original text.
+priv fn mcp_fold(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        std.text.push_char(mut out, std.text.lower_char(next.c))
+        at += next.len
+    }
+    out
+}
+
+/// A place in a text and the same place in its folded copy.
+@derive(Copy)
+priv struct McpPlace {
+    at: u64 = 0
+    folded: u64 = 0
+}
+
+/// Moves to an offset in the folded copy.
+priv fn McpPlace.advance(mut place: McpPlace, text: str, folded: u64) {
+    while place.folded < folded && place.at < text.len() {
+        let next = std.text.decode_char(text, place.at)
+        let low = std.text.lower_char(next.c)
+        place.at += next.len
+        place.folded += if low < 0x80 { 1 } else if low < 0x800 { 2 } else if low < 0x10000 { 3 } else { 4 }
+    }
+}
+
+/// Lists matches that do not overlap, with byte offsets into `text`.
 priv fn mcp_search(text: str, query: str, case_sensitive: bool, limit: u64, context: u64) -> str {
-    let hay = if case_sensitive { text.clone() } else { std.text.ascii_lower_str(text) }
-    let needle = if case_sensitive { query.clone() } else { std.text.ascii_lower_str(query) }
+    let hay = if case_sensitive { text.clone() } else { mcp_fold(text) }
+    let needle = if case_sensitive { query.clone() } else { mcp_fold(query) }
     let rows: Vec<str> = []
     let from: u64 = 0
-    while rows.len() < limit {
-        let at = hay.find_from(needle, from) catch { NotFound => break }
-        from = at + needle.len()
-        let start = mcp_behind(text, at, context)
-        let end = mcp_ahead(text, from, context)
-        rows.push(std.json.encode(text[start..end].clone()))
+    let place = McpPlace {}
+    while rows.len() < std.num.max(limit, 1) {
+        let found = hay.find_from(needle, from) catch { NotFound => break }
+        from = found + needle.len()
+        let at = found
+        let past = from
+        if !case_sensitive {
+            place.advance(text, found)
+            at = place.at
+            place.advance(text, from)
+            past = place.at
+        }
+        let start = mcp_word(text, mcp_behind(text, at, context), false)
+        let end = mcp_word(text, mcp_ahead(text, past, context), true)
+        let snippet = text[start..end].clone().replace("\n", " ")
+        rows.push("{\"offset\":$at,\"snippet\":${std.json.encode(snippet.trim())}}")
     }
-    if rows.is_empty() { "No matches" } else { std.text.join(rows, "\n") }
+    if rows.is_empty() { return "No matches for ${std.json.encode(mcp_clip(query, 256))}." }
+    "${rows.len()} match(es). ${std.text.join(rows, "\n")}"
 }
 
 /// Runs a tool that only reads the current page. A screenshot is Base64, everything else is text.
-priv fn mcp_read(page: McpPage, name: str, args: std.json.Value) -> Result<str, str> {
+priv fn mcp_read(page: McpPage, mut refs: McpRefs, name: str, args: std.json.Value) -> Result<str, str> {
     if name == "browser_links" {
         let limit = mcp_uint(args, "limit", 100)?
         let internal = mcp_bool(args, "internal_only")?
@@ -213,16 +276,13 @@ priv fn mcp_read(page: McpPage, name: str, args: std.json.Value) -> Result<str, 
         let limit = mcp_uint(args, "limit", 10)?
         let context = mcp_uint(args, "context_chars", 80)?
         if context > 1000 { return .Err("context_chars must be at most 1000") }
-        return match mcp_render(page, "text") {
-            .Ok(text) => .Ok(mcp_search(text, query, exact, limit, context)),
-            .Err(e) => .Err(e.clone()),
-        }
+        return .Ok(mcp_search(mcp_body_text(mcp_tree(page)?), query, exact, limit, context))
     }
-    if name == "browser_interactive_elements" { return mcp_elements(page, mcp_uint(args, "limit", 100)?) }
-    if name == "browser_detect_forms" { return mcp_forms(page) }
+    if name == "browser_interactive_elements" { return mcp_elements(page, mut refs, mcp_uint(args, "limit", 100)?) }
+    if name == "browser_detect_forms" { return mcp_forms(page, refs) }
     if name == "browser_count" { return mcp_count(page, mcp_text(args, "selector")?) }
     if name == "browser_extract" {
-        let .Some(schema) = args.get_view("schema") else { return .Err("schema must be an object") }
+        let .Some(schema) = args.get_view("schema") else { return .Err("Missing schema object") }
         return mcp_extract(page, schema)
     }
     if name == "browser_screenshot" { return mcp_screenshot(page, args) }
@@ -231,16 +291,12 @@ priv fn mcp_read(page: McpPage, name: str, args: std.json.Value) -> Result<str, 
         let attribute = mcp_text(args, "attribute")?
         let by_ref = args.get_view("ref") is .Some(_)
         if by_ref && args.get_view("selector") is .Some(_) { return .Err("give ref or selector, not both") }
+        if !by_ref && args.get_view("selector") is .None { return .Err("Missing 'ref' or 'selector' parameter") }
         let target = mcp_text(args, if by_ref { "ref" } else { "selector" })?
-        return mcp_get_attribute(page, target, by_ref, attribute, max)
+        return mcp_get_attribute(page, refs, target, by_ref, attribute, max)
     }
-    let snapshot = name == "browser_snapshot"
-    let head = if snapshot { "URL: ${mcp_label(page.url)}\nTitle: ${page.title}" } else { "" }
-    if snapshot && max == 0 { return .Ok(head) }
-    match mcp_render(page, if snapshot { "text" } else { "markdown" }) {
-        .Ok(text) => .Ok(if snapshot { "$head\n\n${mcp_clip(text, max)}" } else { mcp_clip(text, max) }),
-        .Err(e) => .Err(e.clone()),
-    }
+    if name == "browser_snapshot" { return mcp_snapshot(page, mut refs, max) }
+    .Ok(mcp_clip(mcp_render(page, "markdown")?, max))
 }
 
 /// `.None` means the tool does not exist.
@@ -252,30 +308,31 @@ priv fn mcp_tool(mut s: McpSession, name: str, args: std.json.Value) -> Option<R
             .Err(reason) => .Some(.Err(reason.clone())),
         },
         "browser_back" => {
-            if s.at == 0 { return .Some(.Err("no previous page")) }
+            if s.at == 0 { return .Some(.Err("No previous page in history.")) }
             let at = s.at - 1
-            .Some(mcp_revisit(mut s, at))
+            .Some(mcp_revisit(mut s, at, "Back to"))
         },
         "browser_forward" => {
             let at = s.at + 1
-            if at >= s.history.len() { return .Some(.Err("no next page")) }
-            .Some(mcp_revisit(mut s, at))
+            if at >= s.history.len() { return .Some(.Err("No forward page in history.")) }
+            .Some(mcp_revisit(mut s, at, "Forward to"))
         },
         "browser_reload" => {
-            if s.history.is_empty() { return .Some(.Err(MCP_NO_PAGE)) }
+            if s.history.is_empty() { return .Some(.Err("Nothing to reload.")) }
             let at = s.at
-            .Some(mcp_revisit(mut s, at))
+            .Some(mcp_revisit(mut s, at, "Reloaded"))
         },
         "browser_close" => {
             s.page = .None
             s.history = []
             s.at = 0
-            .Some(.Ok("Closed"))
+            s.refs.nodes = []
+            .Some(.Ok("All browser tabs closed."))
         },
         "browser_snapshot" | "browser_markdown" | "browser_links" | "browser_search" |
         "browser_interactive_elements" | "browser_detect_forms" | "browser_count" | "browser_get_attribute" |
         "browser_extract" | "browser_screenshot" => match s.page {
-            .Some(page) => .Some(mcp_read(page, name, args)),
+            .Some(page) => .Some(mcp_read(page, mut s.refs, name, args)),
             .None => .Some(.Err(MCP_NO_PAGE)),
         },
         _ => .None,

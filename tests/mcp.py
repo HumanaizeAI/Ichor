@@ -31,6 +31,24 @@ FORM = f"""<title>Form</title><base href="/app/"><a href="x">Go</a><a>no</a><div
 <input type="checkbox" name="c" checked><select name="s"><option value="1">One<option value="2" selected>Two</select>
 <textarea name="t">hello</textarea><button>Send</button></form><form></form><input form="f" name="late">
 <ul><li class="r">1 </li><li class="r"> 2</li></ul>"""
+# Unlike the pages in tests/coverage.py. BODY and ARTICLE are what Obscura 0.3.0 printed.
+CONTROLS = """<html><head><title> Tea
+ "house" </title></head><body><header>Top <a href="javascript:x()">js</a></header><h1>Menu</h1>
+<div hidden>secret<button>gone</button></div><p style="DISPLAY : None">none</p>
+<p style="visibility:hidden">dim<b style="visibility:visible">lit</b></p><dialog><a href="d">closed</a></dialog>
+<label for="n">Your <i>name</i></label><input id="n" name="who" required disabled><input type="checkbox" name="">
+<a href="/x"><img alt="Pic"></a><a>plain</a><span role="tab" aria-selected="true">Tab</span>
+<select name="s" size="3"><option>One<option selected value="2">Two</select><textarea>a
+ b</textarea><button aria-expanded="false" aria-pressed="mixed" type="submit">More</button><input type="reset">
+<div tabindex="-1">no</div><div tabindex="0" title="tip"></div><div role="Button" onclick="go()">odd</div>
+<p>\u1e9e tea, Tea \u00df</p><footer>End</footer></body></html>"""
+BODY = ("Top js\n\nMenu\n\n\n\n\n\nlit\nYour name plainTab a\n bMore\nno\n\n\n\nodd\n\n"
+        "\u1e9e tea, Tea \u00df\n\nEnd")
+ARTICLE = """ref=e1-1 a "Home" role=link
+ref=e1-2 a "link" role=link
+ref=e1-3 a "Example" role=link
+Site header\n\nHome\n\n\nCafé & tea\n\nA bold and soft link.\n\n\nOne\n\nTwo\n\n\n\nFirst\n\n\n\nQuoted\n\n\n
+KeyValue\n\nExample"""
 PAGES = {
     "/links": '<title>Links</title><base href="/dir/"><a href="a">A\n  b</a><a>none</a>'
               '<a href="https://example.org/x">out</a>',
@@ -38,6 +56,8 @@ PAGES = {
     "/deep": DEEP,
     "/form": FORM,
     "/many": "<form>" + "<input name=n>" * 5000 + "</form>" + "<form></form>" * 200,
+    "/controls": CONTROLS,
+    "/empty": "<html><head><title></title></head><body></body></html>",
     "/wide": "<select>" + "<option>o" * 20000 + "</select>" + "<p>" + "x" * 1000 + "</p>" + "<i>y</i>" * 40000,
 }
 
@@ -359,13 +379,66 @@ class McpTests(unittest.TestCase):
 
     def test_read_the_page(self):
         page = self.base + "/docs/article"
-        self.assertEqual(self.ok("navigate", url=self.base + "/redirect"), f"Loaded {page}\nTitle: Café & tea")
+        self.assertEqual(self.ok("navigate", url=self.base + "/redirect"), f'Navigated to {page} — "Café & tea"')
         head = f"URL: {page}\nTitle: Café & tea"
-        self.assertEqual(self.ok("snapshot"), head + "\n\n" + cli.EXPECTED["text"].rstrip("\n"))
+        self.assertEqual(self.ok("snapshot"), head + "\n\n" + ARTICLE)
         self.assertEqual(self.ok("snapshot", max_chars=0), head)
         self.assertEqual(self.ok("markdown"), cli.EXPECTED["markdown"].rstrip("\n"))
-        self.assertEqual(self.ok("search", query="BOLD", context_chars=2), '"A bold a"')
-        self.assertEqual(self.ok("search", query="BOLD", case_sensitive=True), "No matches")
+        self.assertEqual(self.ok("search", query="BOLD", context_chars=2), '1 match(es). {"offset":36,"snippet":"A bold and"}')
+        self.assertEqual(self.ok("search", query="BOLD", case_sensitive=True), 'No matches for "BOLD".')
+
+    def test_matches_reference_text(self):
+        """Exact text of the pinned reference on input unlike the coverage cases."""
+        page = self.base + "/controls"
+        self.assertEqual(self.ok("navigate", url=page), f'Navigated to {page} — "Tea "house""')
+        rows = """a "js" role=link
+input "Your name" role=textbox name="who" disabled=true required=true
+input "" role=checkbox type="checkbox" name="" checked=false
+a "Pic" role=link
+span "Tab" role=tab selected=true
+select "" role=listbox name="s"
+textarea "a\\n b" role=textbox
+button "More" role=button type="submit" expanded=false
+input "Reset" role=button type="reset"
+div "tip" role=generic
+div "odd" role=generic""".splitlines()
+        # Hidden controls are not listed, but they do take a number.
+        rows = [f"{number} {row}" for number, row in zip((1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13), rows)]
+        head = f'URL: {page}\nTitle: Tea "house"'
+        text = self.ok("snapshot")
+        self.assertEqual(text.split("\n\n")[0], head)
+        self.assertEqual(text.split("\n\n", 1)[1].split("\n")[:11], ["ref=e1-" + row for row in rows])
+        self.assertEqual("\n".join(text.split("\n\n", 1)[1].split("\n")[11:]), BODY)
+        self.assertEqual(self.ok("interactive_elements").splitlines(), ["ref=e2-" + row for row in rows])
+        self.assertEqual(self.ok("snapshot", max_chars=40), head + "\n\nref=e3-" + rows[0] + "\n...(10 controls omitted; "
+                         f"use browser_interactive_elements)\n{BODY[:14]}\n...(truncated, {len(BODY) - 14} more chars)")
+        self.assertEqual(self.ok("links").splitlines(),
+                         ['{"text":"closed","href":"%s/d"}' % self.base, '{"text":"","href":"%s/x"}' % self.base])
+        self.assertEqual(self.ok("search", query='no "way"'), 'No matches for "no \\"way\\"".')
+        self.assertEqual(self.ok("extract", schema={"a[]": "h1", "b": "video", "c[]": "video", "d": "#n@name"}),
+                         '{\n  "a": [\n    "Menu"\n  ],\n  "b": null,\n  "c": [],\n  "d": "who"\n}')
+        self.assertEqual(self.ok("detect_forms"), "[]")
+        self.assertEqual(self.ok("get_attribute", ref="e3-4", attribute="name", max_chars=1), "w\n...(truncated, 2 more chars)")
+        empty = self.base + "/empty"
+        self.assertEqual(self.ok("navigate", url=empty), f'Navigated to {empty} — ""')
+        self.assertEqual(self.ok("interactive_elements"), "No interactive elements on this page.")
+        self.assertEqual(self.ok("links"), "No links found.")
+        self.assertEqual(self.ok("back"), f"Back to {page}")
+        self.assertEqual(self.ok("forward"), f"Forward to {empty}")
+        self.assertEqual(self.ok("reload"), f"Reloaded {empty}")
+        for reason, name, arguments in (
+                ("No forward page in history.", "forward", {}), ("Missing url parameter", "navigate", {}),
+                ("Missing query parameter", "search", {}), ("Missing selector parameter", "count", {}),
+                ("Missing schema object", "extract", {}), ("Element not found: video", "get_attribute",
+                                                           {"selector": "video", "attribute": "src"}),
+                ("Missing 'ref' or 'selector' parameter", "get_attribute", {"attribute": "src"}),
+                ("unknown ref 'e3-4'; call browser_snapshot first to refresh the ref table", "get_attribute",
+                 {"ref": "e3-4", "attribute": "name"})):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.call(name, **arguments), (True, "Error: " + reason))
+        self.assertEqual(self.ok("close"), "All browser tabs closed.")
+        self.assertEqual(self.call("back"), (True, "Error: No previous page in history."))
+        self.assertEqual(self.call("reload"), (True, "Error: Nothing to reload."))
 
     def test_links(self):
         self.ok("navigate", url=self.base + "/links")
@@ -374,7 +447,8 @@ class McpTests(unittest.TestCase):
         for arguments, want in (({}, [inside, outside]), ({"limit": 1}, [inside]), ({"limit": 0}, []),
                                 ({"internal_only": True}, [inside])):
             with self.subTest(arguments=arguments):
-                rows = self.ok("links", **arguments).splitlines()
+                text = self.ok("links", **arguments)
+                rows = [] if text == "No links found." else text.splitlines()
                 self.assertEqual([json.loads(row) for row in rows], want)
 
     def test_interactive_elements_and_refs(self):
@@ -383,31 +457,35 @@ class McpTests(unittest.TestCase):
         self.assertEqual([row.split(" ", 1)[1] for row in rows], [
             'a "Go" role=link',
             'button "Named" role=button',
-            'input "Query text" role=textbox type="text" name="q" value="v" required=true',
+            'input "Query text" role=textbox name="q" value="v" required=true',
             'input "Pass" role=textbox type="password" name="p"',
-            'input "" role=checkbox type="checkbox" name="c" value="on" checked=true',
-            'select "" role=combobox type="select" name="s" value="2"',
-            'textarea "" role=textbox type="textarea" name="t" value="hello"',
+            'input "" role=checkbox type="checkbox" name="c" checked=true',
+            'select "" role=combobox name="s"',
+            'textarea "hello" role=textbox name="t"',
             'button "Send" role=button',
-            'input "" role=textbox type="text" name="late" value=""',
+            'input "" role=textbox name="late"',
         ])
         refs = [row.split(" ", 1)[0].removeprefix("ref=") for row in rows]
         self.assertEqual(self.ok("get_attribute", ref=refs[0], attribute="href"), "x")
         self.assertEqual(self.ok("get_attribute", ref=refs[2], attribute="NAME"), "q")
         rows = self.ok("interactive_elements", limit=1).splitlines()
-        self.assertEqual(rows, [f'ref={refs[0]} a "Go" role=link', "[truncated, more elements follow]"])
-        page = refs[0].split("-")[0]
-        for ref in (page + "-999999", page + "-", page + "-0", "e", "x"):
+        self.assertEqual(rows, ['ref=e2-1 a "Go" role=link', "[truncated, more elements follow]"])
+        self.assertEqual(refs[0], "e1-1")
+        self.assertEqual(self.ok("get_attribute", ref="e2-1", attribute="href"), "x")
+        page = "e2"
+        for ref in (refs[0], page + "-999999", page + "-", page + "-0", "e", "x"):
             with self.subTest(ref=ref):
-                self.fails("stale ref", "get_attribute", ref=ref, attribute="href")
+                self.fails(f"unknown ref '{ref}'; call browser_snapshot first", "get_attribute", ref=ref, attribute="href")
         self.ok("reload")
-        self.fails("stale ref", "get_attribute", ref=refs[0], attribute="href")
+        self.fails("unknown ref 'e2-1'", "get_attribute", ref="e2-1", attribute="href")
         self.ok("close")
         self.ok("navigate", url=self.base + "/form")
-        self.fails("stale ref", "get_attribute", ref=refs[0], attribute="href")
+        self.fails("unknown ref 'e2-1'", "get_attribute", ref="e2-1", attribute="href")
 
     def test_detect_forms(self):
         self.ok("navigate", url=self.base + "/form")
+        self.assertEqual({field["ref"] for field in json.loads(self.ok("detect_forms"))[0]["fields"]}, {None})
+        self.ok("snapshot")
         text = self.ok("detect_forms")
         self.assertNotIn(cli.SECRET, text)
         form, empty = json.loads(text)
@@ -419,7 +497,7 @@ class McpTests(unittest.TestCase):
         query = dict(fields["q"])
         self.assertEqual(self.ok("get_attribute", ref=query.pop("ref"), attribute="id"), "q")
         self.assertEqual(query, {"tag": "input", "type": "text", "name": "q", "value": "v", "checked": False,
-                                 "required": True, "disabled": False, "label": "Query text", "options": None})
+                                 "required": True, "label": "Query text", "options": None})
         self.assertEqual((fields["p"]["value"], fields["p"]["label"]), ("", "Pass"))
         self.assertTrue(fields["c"]["checked"])
         self.assertEqual(fields["s"]["value"], "2")
@@ -432,7 +510,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.ok("get_attribute", selector="a", attribute="href"), "x")
         self.assertEqual(self.ok("get_attribute", selector="a", attribute="title"), "")
         self.assertEqual(self.ok("get_attribute", selector="#who", attribute="id", max_chars=3), "who")
-        self.fails("no element matches", "get_attribute", selector="video", attribute="src")
+        self.fails("Element not found: video", "get_attribute", selector="video", attribute="src")
         got = self.ok("extract", schema={"rows[]": ".r", "one": ".r", "to": "a@href", "names[]": "#f > input@name",
                                          "at": "a[href='x']", "none": "video", "empty[]": "video"})
         self.assertEqual(json.loads(got), {"rows": ["1", "2"], "one": "1", "to": "x", "names": ["q", "h", "c"],
@@ -483,31 +561,32 @@ class McpTests(unittest.TestCase):
 
     def test_history_reload_and_close(self):
         self.fails("no page is open", "snapshot")
-        self.fails("no page is open", "reload")
-        self.fails("no previous page", "back")
+        self.assertEqual(self.call("reload"), (True, "Error: Nothing to reload."))
+        self.fails("No previous page in history.", "back")
         for path in ("/links", "/long", "/docs/article"):
             self.ok("navigate", url=self.base + path)
         self.assertIn("/long", self.ok("back"))
         self.assertIn("/links", self.ok("back"))
-        self.fails("no previous page", "back")
+        self.fails("No previous page in history.", "back")
         self.assertIn("/long", self.ok("forward"))
         before = self.server.paths.count("/long")
-        self.assertIn("Title: Long", self.ok("reload"))
+        self.assertEqual(self.ok("reload"), f"Reloaded {self.base}/long")
+        self.assertIn("Title: Long", self.ok("snapshot"))
         self.assertEqual(self.server.paths.count("/long"), before + 1)
         self.ok("navigate", url=self.base + "/docs/empty")
-        self.fails("no next page", "forward")
+        self.fails("No forward page in history.", "forward")
         self.assertIn("/long", self.ok("back"))
-        self.assertEqual(self.ok("close"), "Closed")
+        self.assertEqual(self.ok("close"), "All browser tabs closed.")
         self.fails("no page is open", "markdown")
-        self.fails("no previous page", "back")
+        self.fails("No previous page in history.", "back")
 
     def test_history_is_bounded(self):
         for number in range(52):
             self.ok("navigate", url=f"{self.base}/docs/empty?{number}")
         for _ in range(49):
             last = self.ok("back")
-        self.assertIn("/docs/empty?2\n", last)
-        self.fails("no previous page", "back")
+        self.assertEqual(last, f"Back to {self.base}/docs/empty?2")
+        self.fails("No previous page in history.", "back")
 
     def test_failed_navigation_keeps_the_page(self):
         with socket.create_server(("127.0.0.1", 0)) as closed:
@@ -521,7 +600,7 @@ class McpTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.fails(reason, "navigate", url=url)
         self.assertIn("Title: Links", self.ok("snapshot"))
-        self.fails("no previous page", "back")
+        self.fails("No previous page in history.", "back")
         self.assertEqual(self.client.finish(), (0, b"", b""))
 
     def test_private_network_denied_before_connecting(self):
@@ -534,20 +613,21 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.server.connections, before)
 
     def test_bad_arguments(self):
-        self.fails("url must be", "navigate")
+        self.fails("Missing url parameter", "navigate")
         self.fails("url must be", "navigate", url=7)
         self.ok("navigate", url=self.base + "/links")
         for name, arguments, reason in (("snapshot", {"max_chars": -1}, "max_chars must be"),
                                         ("markdown", {"max_chars": "9"}, "max_chars must be"),
                                         ("links", {"limit": 1.5}, "limit must be"),
                                         ("links", {"internal_only": 1}, "internal_only must be"),
-                                        ("search", {}, "query must be"),
+                                        ("search", {}, "Missing query parameter"),
+                                        ("search", {"query": ""}, "query must be"),
                                         ("search", {"query": "a", "context_chars": 1001}, "context_chars must be"),
-                                        ("count", {}, "selector must be"),
-                                        ("get_attribute", {"selector": "a"}, "attribute must be"),
-                                        ("get_attribute", {"attribute": "id"}, "selector must be"),
+                                        ("count", {}, "Missing selector parameter"),
+                                        ("get_attribute", {"selector": "a"}, "Missing attribute parameter"),
+                                        ("get_attribute", {"attribute": "id"}, "Missing 'ref' or 'selector' parameter"),
                                         ("get_attribute", {"attribute": "id", "ref": "e1-1", "selector": "a"}, "not both"),
-                                        ("extract", {}, "schema must be"),
+                                        ("extract", {}, "Missing schema object"),
                                         ("extract", {"schema": []}, "schema must be"),
                                         ("extract", {"schema": {"a": 3}}, "schema values must be"),
                                         ("extract", {"schema": {"a": "a", "a[]": "a"}}, "repeats a field"),
