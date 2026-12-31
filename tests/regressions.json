@@ -1,0 +1,14 @@
+[
+  "Cli.test_errors_and_progress_never_echo_secrets",
+  "Cli.test_gzip",
+  "Cli.test_implied_structure",
+  "Cli.test_invalid_utf8_original_is_byte_exact",
+  "Cli.test_private_network_denied_before_connecting",
+  "Cli.test_redirect_resolves_links_against_the_final_url",
+  "Cli.test_scrape_mixed_status",
+  "html adds the implied tbody around bare rows only",
+  "html keeps whitespace between head and body",
+  "redirects resolve each hop, keep the final URL and stop at the limit",
+  "scrape exits 1 whenever a line reports an error, including binary original output",
+  "text and markdown keep titles inside the body"
+]

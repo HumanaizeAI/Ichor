@@ -1,0 +1,12 @@
+namespace v8probe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, V8 } {
+        let dom = Dom { nodes: [Node { id: "greeting", text: "Hello from Blood" }] }
+        let source = "const e = document.getElementById('greeting'); e.textContent += ', edited by V8'; 6 * 7"
+        let (outcome, after) = run_script(source, move dom, 1000)
+        std.sys.Stdio.eprintln("script: $outcome")
+        std.sys.Stdio.eprintln("Blood DOM: ${after.nodes[0].text}")
+        if outcome == .Value("42") { 0 } else { 1 }
+    }
+}

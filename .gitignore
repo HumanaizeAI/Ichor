@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/ichor
+/.pstack/plugin/
+/.tools/
+__pycache__/

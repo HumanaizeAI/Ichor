@@ -1,0 +1,30 @@
+#!/bin/sh
+# Install the pinned compiler and populate the package cache from package.lock.
+set -eu
+cd "$(dirname "$0")/.."
+version=0.0.29
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) platform=macos-arm64; sha=f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86 ;;
+    Linux-x86_64) platform=linux-x86_64; sha=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 ;;
+    Linux-aarch64) platform=linux-arm64; sha=7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025 ;;
+    *) echo "No pinned Blood $version build for this host" >&2; exit 1 ;;
+esac
+
+case "$(.tools/blood/blood version 2>/dev/null || true)" in
+    "blood $version "*) ;;
+    *)
+        mkdir -p .tools
+        tmp=$(mktemp -d .tools/install.XXXXXXXX)
+        trap 'rm -rf "$tmp"' EXIT
+        curl -fLsS --retry 2 "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$platform.tar.gz" -o "$tmp/blood.tar.gz"
+        echo "$sha  $tmp/blood.tar.gz" | shasum -a 256 -c -
+        mkdir "$tmp/dist"
+        tar -xzf "$tmp/blood.tar.gz" -C "$tmp/dist"
+        rm -rf .tools/blood
+        mv "$tmp/dist" .tools/blood
+        ;;
+esac
+.tools/blood/blood version
+# Not --frozen: that refuses to fill an empty cache. Fetch still verifies every
+# hash in package.lock and fails, without rewriting it, when the lock is stale.
+.tools/blood/blood pkg fetch

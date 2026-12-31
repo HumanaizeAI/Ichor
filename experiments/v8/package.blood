@@ -1,0 +1,15 @@
+Package {
+    name: "v8probe"
+    version: "0.1.0"
+    entry: "v8probe.main"
+    toolchain: "0.0.29"
+    ffi: Ffi {
+        symbols: ["v8probe_*"]
+        macos: Link {
+            c_sources: ["native/glue.cc"]
+            c_flags: ["-std=c++20", "-I/opt/homebrew/include/node"]
+            libs: ["node.147", "c++"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+}

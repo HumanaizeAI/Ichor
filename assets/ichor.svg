@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="t">
+  <title id="t">Ichor. A drop of gold blood shaped like a Corinthian helmet.</title>
+  <rect width="128" height="128" rx="28" fill="#160d10"/>
+  <path fill="#f0b429" d="M64 10C74 30 104 50 104 80c0 17-9 30-24 36l-11-9V84l19-5c5-2 8-6 9-12-11-3-22-1-28 6l-2 24h-6l-2-24c-6-7-17-9-28-6 1 6 4 10 9 12l19 5v23l-11 9C33 110 24 97 24 80 24 50 54 30 64 10z"/>
+</svg>

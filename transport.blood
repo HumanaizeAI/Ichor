@@ -1,0 +1,135 @@
+namespace ichor
+
+pub const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024
+
+// A URL can contain credentials or tokens. Never echo it or a response body.
+priv fn fetch_error(error: http.ClientError) -> str {
+    match error {
+        .Request { kind, .. } => match kind {
+            .PrivateAddress { .. } => "private network blocked (use --allow-private-network for trusted targets)",
+            .Timeout { .. } => "request timed out",
+            .InvalidUrl { .. } => "invalid HTTP or HTTPS URL",
+            .Dns { .. } => "DNS resolution failed",
+            .Tls { .. } => "TLS handshake or certificate verification failed",
+            .Connect { .. } => "connection failed",
+            _ => "HTTP request failed",
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "response exceeds 8 MiB",
+            .Decode { .. } => "invalid response encoding",
+            _ => "invalid HTTP response",
+        },
+    }
+}
+
+/// One fetched document. `url` is the final URL after redirects.
+pub struct Page {
+    url: str
+    content_type: str = ""
+    body: Vec<u8>
+}
+
+priv const MAX_REDIRECTS: u64 = 10
+
+/// Follows redirects one hop at a time so `http.Client` applies the network policy to every hop.
+/// Requests carry no credentials, so nothing needs stripping when the origin changes.
+priv fn follow(start: str, user_agent: str, timeout: u64) -> Result<Page, str> needs { http.Client, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let url = start.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let spent = (std.sys.Clock.now() - began) / 1_000_000
+        if spent >= timeout * 1000 { return .Err("request timed out") }
+        let ms = timeout * 1000 - spent
+        let limits = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+        let request = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(MAX_PAGE_BYTES)
+        request = try { (move request).with_header("User-Agent", user_agent)? } catch {
+            _ => return .Err("invalid User-Agent"),
+        }
+        let result: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+        match move result {
+            .Err(e) => return .Err(fetch_error(e)),
+            .Ok(response) => {
+                if http.is_redirect(response.status) && response.header("Location") is .Some(location) {
+                    let next = std.url.resolve(url, location) catch {
+                        std.Malformed { .. } => return .Err("invalid redirect location"),
+                    }
+                    if next.scheme != "http" && next.scheme != "https" { return .Err("redirect to a non-HTTP URL") }
+                    url = next.href()
+                    continue
+                }
+                if !response.is_ok() { return .Err("HTTP status ${response.status}") }
+                // Decompress removes the header after decoding, so a leftover coding is one it cannot decode.
+                let coding = response.header("Content-Encoding") ?? ""
+                if !coding.trim().is_empty() && !std.text.eq_ignore_ascii_case(coding.trim(), "identity") {
+                    return .Err("unsupported content encoding")
+                }
+                let content_type = response.header("Content-Type") ?? ""
+                return .Ok(Page { url: move url, content_type, body: response.bytes().to_vec() })
+            },
+        }
+    }
+    .Err("too many redirects")
+}
+
+pub fn fetch_url(url: str, allow_private: bool, user_agent: str, timeout: u64) -> Result<Page, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if timeout == 0 || timeout > 86_400 { return .Err("timeout must be 1 to 86400 seconds") }
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
+    provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
+        follow(url, user_agent, timeout)
+    }
+}
+
+test "transport denies private literals, mixed DNS answers and invalid URLs before connecting" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, tls.Disabled } {
+        std.sys.DnsTable.set("mixed.test", ["93.184.216.34", "127.0.0.1"])
+        for url in ["http://127.0.0.1", "http://[::1]", "http://[::ffff:127.0.0.1]", "http://mixed.test"] {
+            assert fetch_error_of(fetch_url(url, false, "test", 1)) == .Some("private network blocked (use --allow-private-network for trusted targets)")
+        }
+        assert fetch_error_of(fetch_url("file:///etc/hosts", true, "test", 1)) == .Some("invalid HTTP or HTTPS URL")
+        assert fetch_error_of(fetch_url("http://mixed.test/?token=secret", false, "test", 0)) == .Some("timeout must be 1 to 86400 seconds")
+        assert fetch_error_of(fetch_url("http://mixed.test/", false, "test", std.u64.MAX)) == .Some("timeout must be 1 to 86400 seconds")
+    }
+}
+
+priv fn fetch_error_of(result: Result<Page, str>) -> Option<str> {
+    match result {
+        .Ok(_) => .None,
+        .Err(reason) => .Some(reason.clone()),
+    }
+}
+
+priv fn stub_reply(url: str, status: u16, name: str, value: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set(name, value)?
+    http.StubRoute { matcher: .Url { url: url.clone() }, reply: .Ok { status, headers: move headers, body: [111, 107] } }
+}
+
+test "redirects resolve each hop, keep the final URL and stop at the limit" {
+    let config = http.ClientStubConfig {
+        routes: [
+            stub_reply("https://a.test/start", 302, "Location", "/d/next")?,
+            stub_reply("https://a.test/d/next", 307, "Location", "//b.test/x/end")?,
+            stub_reply("https://b.test/x/end", 200, "Content-Type", "text/html")?,
+            stub_reply("https://a.test/loop", 301, "Location", "/loop")?,
+            stub_reply("https://a.test/file", 302, "Location", "file:///etc/hosts")?,
+            stub_reply("https://a.test/bare", 302, "X-Other", "none")?,
+            stub_reply("https://a.test/br", 200, "Content-Encoding", "br")?,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config) } {
+        match follow("https://a.test/start", "test", 1) {
+            .Ok(page) => {
+                assert page.url == "https://b.test/x/end"
+                assert page.content_type == "text/html"
+                assert page.body == [111, 107]
+            },
+            .Err(reason) => { assert reason == "" },
+        }
+        assert fetch_error_of(follow("https://a.test/loop", "test", 1)) == .Some("too many redirects")
+        assert fetch_error_of(follow("https://a.test/file", "test", 1)) == .Some("redirect to a non-HTTP URL")
+        assert fetch_error_of(follow("https://a.test/bare", "test", 1)) == .Some("HTTP status 302")
+        assert fetch_error_of(follow("https://a.test/br", "test", 1)) == .Some("unsupported content encoding")
+        assert fetch_error_of(follow("https://a.test/start", "bad\nvalue", 1)) == .Some("invalid User-Agent")
+    }
+}

@@ -1,0 +1,81 @@
+namespace v8probe
+
+priv fn page(text: str) -> Dom {
+    Dom { nodes: [Node { id: "a", text: text.clone() }, Node { id: "b", text: "" }] }
+}
+
+test "script reads and writes the Blood DOM" {
+    provide { V8 } {
+        let source = "const a = document.getElementById('a'), b = document.getElementById('b'); b.textContent = a.textContent.toUpperCase(); a.textContent = 'x'; a.textContent + b.textContent"
+        let (outcome, dom) = run_script(source, page("café ☕"), 2000)
+        assert outcome == .Value("xCAFÉ ☕")
+        assert dom.nodes[0].text == "x"
+        assert dom.nodes[1].text == "CAFÉ ☕"
+    }
+}
+
+test "text larger than the glue's first buffer survives the round trip" {
+    provide { V8 } {
+        let (outcome, dom) = run_script("const a = document.getElementById('a'); a.textContent = a.textContent.repeat(5000); a.textContent.length", page("ab"), 2000)
+        assert outcome == .Value("10000")
+        assert dom.nodes[0].text.len() == 10000
+    }
+}
+
+test "missing nodes are null and exceptions reach Blood" {
+    provide { V8 } {
+        let (missing, _) = run_script("document.getElementById('nope') === null", page(""), 2000)
+        assert missing == .Value("true")
+        let (threw, dom) = run_script("document.getElementById('a').textContent = 'kept'; throw new Error('boom')", page(""), 2000)
+        assert threw == .Threw("Error: boom")
+        assert dom.nodes[0].text == "kept"
+        let (syntax, _) = run_script("let = ;", page(""), 2000)
+        assert syntax is .Threw(_)
+    }
+}
+
+test "deadline interrupts endless scripts, microtasks and result conversion" {
+    provide { V8 } {
+        for source in [
+            "document.getElementById('a').textContent = 'before'; while (true) {}",
+            "document.getElementById('a').textContent = 'before'; try { while (true) {} } catch (e) {} finally { while (true) {} }",
+            "document.getElementById('a').textContent = 'before'; const f = () => Promise.resolve().then(f); f(); 1",
+            "document.getElementById('a').textContent = 'before'; ({ toString() { while (true) {} } })",
+        ] {
+            let start = std.perf.now_ns()
+            let (outcome, dom) = run_script(source, page(""), 50)
+            let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000
+            assert outcome == .TimedOut
+            assert dom.nodes[0].text == "before"
+            assert elapsed_ms >= 50 && elapsed_ms < 2000
+        }
+        let (outcome, _) = run_script("1 + 1", page(""), 2000)
+        assert outcome == .Value("2")
+    }
+}
+
+test "isolates do not share globals and Node is absent" {
+    provide { V8 } {
+        let (first, _) = run_script("globalThis.leak = 1; typeof process + typeof require", page(""), 2000)
+        assert first == .Value("undefinedundefined")
+        let (second, _) = run_script("typeof leak", page(""), 2000)
+        assert second == .Value("undefined")
+    }
+}
+
+test "promise callbacks run before the DOM returns" {
+    provide { V8 } {
+        let (_, dom) = run_script("Promise.resolve('later').then(v => { document.getElementById('a').textContent = v })", page("now"), 2000)
+        assert dom.nodes[0].text == "later"
+    }
+}
+
+test "text accessors reject receivers that are not elements" {
+    provide { V8 } {
+        let setup = "const a = document.getElementById('a'); const get = Object.getOwnPropertyDescriptor(a, 'textContent').get; "
+        for call in ["get.call({})", "Object.create(a).textContent"] {
+            let (outcome, _) = run_script("$setup$call", page("secret"), 2000)
+            assert outcome == .Threw("TypeError: Illegal invocation")
+        }
+    }
+}

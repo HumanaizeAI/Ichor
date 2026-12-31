@@ -1,0 +1,12 @@
+# Managed by software-factory/scripts/rollout_pstack.py using scripts/update_pstack.py.
+# Restore from the checkout root with python3.14 "${FACTORY_HOME:-../software-factory}/scripts/rollout_pstack.py" --apply .
+# Set FACTORY_HOME to the factory checkout if needed. Replace --apply with --check to verify offline.
+repo = "https://github.com/michael-denyer/pstack-claude"
+commit = "7a08148e166b5a0f1596f831bfb7aa66234489c5"
+tag = "v1.0.3"
+fetched = "2026-12-28"
+plugin_subdir = "plugins/pstack"
+upstream = "cursor/plugins@e46364b8be46000b7df0f260550cd712afbb8d36"
+assets_sha256 = "0ed0b98b3d9635a8c7b8414328270d3a781b7c4560cc958c4f8e3faa8539684f"
+directory = ".pstack/plugin"
+tree_sha256 = "d6f2d2f0cd24e8f720b13c745b0f1afb9471ace3aa1cf024ca2c2e94f8d258cb"

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>CLI latency by workload</title><style>
+:root { color-scheme: light dark; --a: var(--chart-1, light-dark(#2a78d6, #3987e5));
+  --b: var(--chart-2, light-dark(#eb6834, #d95926)); --ink: var(--foreground, light-dark(#191919, #efefef));
+  --soft: var(--muted-foreground, light-dark(#666, #9c9c9c)) }
+body { margin: 0; background: transparent; color: var(--ink); font: 14px/1.4 system-ui, sans-serif }
+h1 { font-size: 16px; margin: 0 } h2 { font-size: 14px; margin: 14px 0 2px }
+p { margin: 4px 0; color: var(--soft); font-size: 12px }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px }
+.candidate { background: var(--a) } .reference { background: var(--b) }
+.legend span { margin-right: 14px; color: var(--ink) }
+.row { margin: 5px 0 } .label { display: flex; justify-content: space-between; gap: 8px; font-size: 12px }
+.label b { font-variant-numeric: tabular-nums; text-align: right } .label i { font-style: normal; font-weight: 400; color: var(--soft) }
+.track { position: relative; height: 12px; border-left: 1px solid var(--soft) }
+.bar { height: 100%; border-radius: 0 4px 4px 0 }
+.range { position: absolute; top: 3px; height: 6px; box-sizing: border-box; border: solid var(--ink); border-width: 0 1px;
+  background: linear-gradient(var(--ink), var(--ink)) center / 100% 1px no-repeat }
+</style></head><body>
+<h1>CLI latency by workload, first phase</h1>
+<p>Median wall time in milliseconds, spawn to exit. Lower is better. Lines and brackets show min–max.</p>
+<p class="legend"><span><span class="key candidate"></span>Ichor</span><span><span class="key reference"></span>Obscura</span></p>
+<h2>Startup (--version, no page)</h2>
+<div class="row" title="Ichor: 0 errors in 21 runs"><div class="label"><span>Ichor</span><b>4.0 ms <i>(3.3–7.9)</i></b></div><div class="track"><div class="bar candidate" style="width:2.42%"></div><div class="range" style="left:2.01%;width:2.76%"></div></div></div>
+<div class="row" title="Obscura: 0 errors in 21 runs"><div class="label"><span>Obscura</span><b>8.7 ms <i>(7.5–16.5)</i></b></div><div class="track"><div class="bar reference" style="width:5.24%"></div><div class="range" style="left:4.51%;width:5.44%"></div></div></div>
+<h2>Original, small page (0.7 KB)</h2>
+<div class="row" title="Ichor: 0 errors in 21 runs"><div class="label"><span>Ichor</span><b>4.5 ms <i>(3.8–6.8)</i></b></div><div class="track"><div class="bar candidate" style="width:2.70%"></div><div class="range" style="left:2.31%;width:1.79%"></div></div></div>
+<div class="row" title="Obscura: 0 errors in 21 runs"><div class="label"><span>Obscura</span><b>9.4 ms <i>(8.2–11.4)</i></b></div><div class="track"><div class="bar reference" style="width:5.65%"></div><div class="range" style="left:4.93%;width:1.94%"></div></div></div>
+<h2>Original, large page (243.5 KB)</h2>
+<div class="row" title="Ichor: 0 errors in 21 runs"><div class="label"><span>Ichor</span><b>4.6 ms <i>(4.1–5.2)</i></b></div><div class="track"><div class="bar candidate" style="width:2.79%"></div><div class="range" style="left:2.44%;width:0.72%"></div></div></div>
+<div class="row" title="Obscura: 0 errors in 21 runs"><div class="label"><span>Obscura</span><b>9.7 ms <i>(8.5–11.0)</i></b></div><div class="track"><div class="bar reference" style="width:5.85%"></div><div class="range" style="left:5.09%;width:1.53%"></div></div></div>
+<h2>Markdown, small page (0.7 KB)</h2>
+<div class="row" title="Ichor: 0 errors in 21 runs"><div class="label"><span>Ichor</span><b>4.4 ms <i>(3.6–7.4)</i></b></div><div class="track"><div class="bar candidate" style="width:2.62%"></div><div class="range" style="left:2.14%;width:2.33%"></div></div></div>
+<div class="row" title="Obscura: 0 errors in 21 runs"><div class="label"><span>Obscura</span><b>15.1 ms <i>(13.7–28.6)</i></b></div><div class="track"><div class="bar reference" style="width:9.09%"></div><div class="range" style="left:8.23%;width:9.01%"></div></div></div>
+<h2>Markdown, large page (243.5 KB)</h2>
+<div class="row" title="Ichor: 0 errors in 21 runs"><div class="label"><span>Ichor</span><b>10.1 ms <i>(9.0–11.8)</i></b></div><div class="track"><div class="bar candidate" style="width:6.11%"></div><div class="range" style="left:5.40%;width:1.73%"></div></div></div>
+<div class="row" title="Obscura: 0 errors in 21 runs"><div class="label"><span>Obscura</span><b>114.2 ms <i>(109.9–166.1)</i></b></div><div class="track"><div class="bar reference" style="width:68.73%"></div><div class="range" style="left:66.18%;width:33.82%"></div></div></div>
+<p style="margin-top:14px"><b>0 errors in 210 timed runs</b> (21 per bar), counting timeouts, wrong output and missing requests.</p>
+<p>Not equal work: Ichor has no JavaScript engine or renderer yet, while Obscura loads its browser layer for markdown.
+Pages are static and local, so network time is excluded. Expect these gaps to change as features land.</p>
+<p>Apple M2 Max, Darwin 27.2.0, 2026-12-31. obscura 0.3.0 with <span style="white-space:nowrap">--wait 0</span> for markdown.</p>
+</body></html>

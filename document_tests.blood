@@ -1,0 +1,83 @@
+namespace ichor
+
+test "links resolve paths and preserve decoded text" {
+    let source = "<a href='../b'>Hi &amp; <b>bye</b></a><a href='//cdn.test/icon'></a>"
+    assert render(source, "https://a.test/d/a", "links")? == "https://a.test/b\tHi & bye\nhttps://cdn.test/icon"
+}
+
+test "assets group by tag, escape URLs and classify rel" {
+    let source = "<img src='x.png'><link href='/a.css' rel='StyleSheet'><img src=' '>"
+    let want = "{\"url\":\"https://a.test/a.css\",\"type\":\"stylesheet\"}\n{\"url\":\"https://a.test/d/x.png\",\"type\":\"image\"}"
+    assert render(source, "https://a.test/d/a", "assets")? == want
+}
+
+test "text strips page chrome and keeps inline spacing" {
+    let source = "<title>Title</title><style>xyz</style><header>nav</header><h1>One</h1><p>A <b>bold</b> <a href='x'>link</a>.</p><script>bad()</script>"
+    assert render(source, "", "text")? == "One\n\nA bold link."
+}
+
+test "markdown keeps relative destinations and formats block content" {
+    let source = "<title>Title</title><h1>Hi &amp; bye</h1><p>A <strong>bold</strong> <a href='/x'>link</a>.</p><img src='file.jpg'><br><p>Bye!</p>"
+    assert render(source, "", "markdown")? == "# Hi & bye\n\nA **bold** [link](/x).\n\n![](file.jpg)\n\nBye!"
+}
+
+test "html normalizes fragments and closes open paragraphs" {
+    let source = "<title>Title</title><p>One &amp; two<p>Three<br><input disabled>"
+    assert render(source, "", "html")? == "<!DOCTYPE html>\n<html><head><title>Title</title></head><body><p>One &amp; two</p><p>Three<br><input disabled=\"\"></p></body></html>"
+}
+
+test "html keeps raw scripts and escapes attribute entities" {
+    let source = "<html lang='en'><body class='sample'><script>if (a < b) c()</script><img alt='a &quot; &amp; b'></body></html>"
+    assert render(source, "", "html")? == "<!DOCTYPE html>\n<html lang=\"en\"><head></head><body class=\"sample\"><script>if (a < b) c()</script><img alt=\"a &quot; &amp; b\"></body></html>"
+}
+
+test "original bypasses the parser and parsed documents reject excessive depth" {
+    let source = ""
+    for _ in 0..129 { source.push("<div>") }
+    assert render(source, "", "original")? == source
+    assert (render(source, "", "text") ?? "rejected") == "rejected"
+}
+
+test "base href changes links and assets but not markdown" {
+    let source = "<base href='/other/'><a href='z'>z</a><img src='q.png'>"
+    assert render(source, "https://a.test/d/a", "links")? == "https://a.test/other/z\tz"
+    assert render(source, "https://a.test/d/a", "assets")? == "{\"url\":\"https://a.test/other/q.png\",\"type\":\"image\"}"
+    assert render(source, "https://a.test/d/a", "markdown")? == "[z](z)![](q.png)"
+}
+
+test "html adds the implied tbody around bare rows only" {
+    let bare = "<table><caption>c</caption><tr><td>a</td></tr><tr><td>b</td></tr></table>"
+    assert render(bare, "", "html")? == "<!DOCTYPE html>\n<html><head></head><body><table><caption>c</caption><tbody><tr><td>a</td></tr><tr><td>b</td></tr></tbody></table></body></html>"
+    let explicit = "<table><thead><tr><th>h</th></tr></thead><tbody><tr><td>a</td></tr></tbody></table>"
+    assert render(explicit, "", "html")? == "<!DOCTYPE html>\n<html><head></head><body>$explicit</body></html>"
+}
+
+test "html keeps whitespace between head and body" {
+    let source = "<html><head><title>T</title></head>\n<body><p>x</p></body></html>"
+    assert render(source, "", "html")? == "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body><p>x</p></body></html>"
+}
+
+test "html keeps content after the closing html tag" {
+    let source = "<html><body><p>x</p></body></html>\n<p>late</p>"
+    assert render(source, "", "html")? == "<!DOCTYPE html>\n<html><head></head><body><p>x</p>\n<p>late</p></body></html>"
+}
+
+test "text and markdown keep titles inside the body" {
+    let source = "<html><head><title>page</title></head><body><title>loose</title><svg><title>icon</title></svg></body></html>"
+    assert render(source, "", "text")? == "looseicon"
+    assert render(source, "", "markdown")? == "looseicon"
+    assert render("<title>page</title><p>x</p>", "", "text")? == "x"
+}
+
+test "parsed documents reject more than 262144 nodes" {
+    let source = "<br>".repeat(262_145)
+    assert render(source, "", "original")? == source
+    let reason = try {
+        let _ = render(source, "", "text")?
+        "accepted"
+    } catch {
+        html.ParseError.NodeLimit { limit } => "node limit $limit",
+        _ => ?,
+    }
+    assert reason == "node limit 262144"
+}

@@ -1,0 +1,82 @@
+namespace ichor
+
+// Windows-1252 code points for bytes 0x80 to 0x9F. HTML treats Latin-1 and ASCII labels as this charset.
+priv const WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+priv fn windows_1252(body: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(body.len())
+    for b in body {
+        let c = if b >= 0x80 && b < 0xA0 { WINDOWS_1252[(b - 0x80).to_u64()] } else { b.to_u32() }
+        if c < 0x80 {
+            out.push(b)
+        } else if c < 0x800 {
+            out.push((0xC0 + c / 64).to_u8())
+            out.push((0x80 + c % 64).to_u8())
+        } else {
+            out.push((0xE0 + c / 4096).to_u8())
+            out.push((0x80 + c / 64 % 64).to_u8())
+            out.push((0x80 + c % 64).to_u8())
+        }
+    }
+    (move out).into_str_lossy()
+}
+
+/// The lowercase value after `charset=`, or "" when absent.
+priv fn charset_label(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let at = lower.find("charset=") catch { NotFound => return "" }
+    let label = ""
+    for i in at + 8..lower.len() {
+        let b = lower.byte(i)
+        if b == 34 || b == 39 {
+            if label.is_empty() { continue }
+            break
+        }
+        if b == ';' || b == '>' || b == '/' || b >= 0x80 || std.text.is_ascii_space(b) { break }
+        label.push_byte(b)
+    }
+    label
+}
+
+/// HTML limits the search for a `<meta>` charset to the first 1024 bytes.
+priv fn meta_charset(body: [u8]) -> str {
+    let end = std.num.min(body.len(), 1024)
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(body[0..end]))
+    let at = head.find("<meta") catch { NotFound => return "" }
+    charset_label(head[at..])
+}
+
+/// Decodes with the byte order mark, then the HTTP charset, then `<meta>`. Undeclared pages are
+/// UTF-8 when valid and Windows-1252 otherwise.
+pub fn decode(body: [u8], content_type: str) -> Result<str, str> {
+    if body.len() >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF {
+        return .Ok(std.text.from_utf8_lossy(body[3..]))
+    }
+    let label = charset_label(content_type)
+    if label.is_empty() { label = meta_charset(body) }
+    match label {
+        "" => {
+            let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => windows_1252(body) }
+            .Ok(move text)
+        },
+        "utf-8" | "utf8" => .Ok(std.text.from_utf8_lossy(body)),
+        "windows-1252" | "cp1252" | "iso-8859-1" | "iso8859-1" | "latin1" | "us-ascii" | "ascii" => .Ok(windows_1252(body)),
+        _ => .Err("unsupported page charset (use --dump original for the raw bytes)"),
+    }
+}
+
+test "charset comes from the BOM, HTTP header, meta tag, then the bytes" {
+    let latin: Vec<u8> = [0x80, 99, 97, 102, 0xE9]
+    assert decode(latin, "text/html; charset=\"ISO-8859-1\"") == .Ok("€café")
+    assert decode(latin, "text/html") == .Ok("€café")
+    assert decode(latin, "text/html; charset=utf-8") == .Ok("\u{fffd}caf\u{fffd}")
+    assert decode([0xEF, 0xBB, 0xBF, 0xC3, 0xA9], "text/html; charset=latin1") == .Ok("é")
+    assert decode(std.bytes.of_str("é"), "") == .Ok("é")
+    let page = std.bytes.of_str("<META http-equiv=x content='text/html; charset=windows-1252'>")
+    page.push(0xE9)
+    assert decode(page, "text/html") == .Ok("<META http-equiv=x content='text/html; charset=windows-1252'>é")
+    assert decode(latin, "text/html; charset=shift_jis") is .Err(_)
+}

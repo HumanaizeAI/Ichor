@@ -1,0 +1,27 @@
+namespace v8probe
+
+pub extern service V8 {
+    fn eval(source: [u8], dom: u64, deadline_ms: u32, mut out: [u8], mut out_len: u32) -> i32 = "v8probe_eval"
+}
+
+@derive(Eq, Show)
+pub enum Outcome { Value(str), Threw(str), TimedOut, Failed(str) }
+
+const MAX_RESULT_BYTES: u64 = 64 * 1024
+
+// Runs one trusted script in a fresh isolate and returns the DOM it left behind.
+pub fn run_script(source: str, move dom: Dom, deadline_ms: u32) -> (Outcome, Dom) needs { V8 } {
+    let handle = std.hot.box_new<Dom>(move dom)
+    let out: Vec<u8> = Vec.filled(MAX_RESULT_BYTES, 0)
+    let len: u32 = 0
+    let status = V8.eval(std.bytes.of_str(source), handle, deadline_ms, mut out, mut len)
+    let after = std.hot.box_into_inner<Dom>(handle)
+    let text = out[0..len.to_u64()].to_str() catch { std.Malformed { .. } => return (.Failed("glue returned invalid UTF-8"), move after) }
+    let outcome: Outcome = match status {
+        0 => .Value(text),
+        1 => .Threw(text),
+        2 => .TimedOut,
+        _ => .Failed(text),
+    }
+    (move outcome, move after)
+}

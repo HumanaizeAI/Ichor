@@ -1,0 +1,281 @@
+namespace ichor
+
+/// The parser caps nesting at 128 elements, including implied closing tags.
+/// Keep that bound on the recursive serializers below.
+pub fn render(source: str, base: str, mode: str) -> str fails { html.ParseError } {
+    if mode == "original" { return source.clone() }
+    let tree = html.parse(source)?
+    let body = tree.find_first(0, "body") ?? 0
+    match mode {
+        "links" => links(tree, document_base(tree, base)),
+        "assets" => assets(tree, document_base(tree, base)),
+        "markdown" => markdown(tree, body, "").trim(),
+        "text" => {
+            let output = Readable {}
+            output.visit(tree, body)
+            output.text.trim()
+        },
+        _ => serialize(tree),
+    }
+}
+
+priv fn absolute_url(base: str, raw: str) -> str {
+    if raw.starts_with("https://") || raw.starts_with("http://") { return raw.clone() }
+    let url = std.url.resolve(base, raw) catch { std.Malformed { .. } => { return raw.clone() } }
+    url.href()
+}
+
+/// The first `<base href>` resolved against the page URL, or the page URL itself.
+priv fn document_base(tree: html.Tree, page_url: str) -> str {
+    for id in 0..tree.nodes().len() {
+        if tree.nodes()[id].tag != "base" { continue }
+        if tree.attr(id, "href") is .Some(href) { return absolute_url(page_url, href.trim()) }
+    }
+    page_url.clone()
+}
+
+priv fn links(tree: html.Tree, base: str) -> str {
+    let rows: Vec<str> = []
+    for id in 0..tree.nodes().len() {
+        if tree.nodes()[id].tag != "a" { continue }
+        let href = tree.attr(id, "href") ?? ""
+        let url = absolute_url(base, href.to_owned())
+        if url.is_empty() { continue }
+        let label = tree.text_content(id).trim()
+        rows.push(if label.is_empty() { url } else { "$url\t$label" })
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn link_kind(rel: str) -> str {
+    let words = std.text.split_whitespace(rel)
+    if words.is_empty() { return "link" }
+    let first = std.text.ascii_lower_str(words[0])
+    match first {
+        "stylesheet" | "icon" | "manifest" | "preload" | "prefetch" | "modulepreload" |
+        "dns-prefetch" | "preconnect" | "alternate" => first,
+        "shortcut" => "icon",
+        _ => "link",
+    }
+}
+
+priv fn assets(tree: html.Tree, base: str) -> str {
+    let rows: Vec<str> = []
+    for tag in ["script", "link", "img", "iframe", "source", "video", "audio", "embed", "object"] {
+        let attr = match tag { "link" => "href", "object" => "data", _ => "src" }
+        let default_kind = match tag {
+            "img" => "image",
+            "source" => "media",
+            _ => tag,
+        }
+        for id in 0..tree.nodes().len() {
+            if tree.nodes()[id].tag != tag { continue }
+            let value = tree.attr(id, attr) ?? ""
+            let raw = value.trim()
+            if raw.is_empty() { continue }
+            let url = absolute_url(base, raw)
+            let kind = if tag == "link" {
+                let rel = tree.attr(id, "rel") ?? ""
+                link_kind(rel)
+            } else {
+                default_kind
+            }
+            rows.push("{\"url\":${std.json.encode(url)},\"type\":${std.json.encode(kind)}}")
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+/// A title outside the body is metadata. Inside the body, such as in an SVG, it is content.
+priv fn is_page_title(tree: html.Tree, parent: u64, child: u64) -> bool {
+    tree.nodes()[child].tag == "title" && (parent == 0 || tree.nodes()[parent].tag == "html")
+}
+
+priv struct Readable {
+    text: str = ""
+    space: bool = false
+}
+
+priv fn Readable.visit(mut output: Readable, tree: html.Tree, id: u64) {
+    let node: view html.Node = tree.nodes()[id]
+    let tag: view str = node.tag
+    if tag is "head" | "script" | "style" | "noscript" | "template" |
+        "nav" | "header" | "footer" | "aside" { return }
+    let block = tag is "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+        "li" | "tr" | "br" | "hr" | "blockquote" | "pre" | "section" | "article" |
+        "main" | "figure" | "figcaption" | "table" | "thead" | "tbody" | "tfoot" |
+        "dl" | "dt" | "dd" | "ul" | "ol"
+    if block {
+        output.text.push("\n")
+        output.space = false
+    }
+    if !node.text.is_empty() {
+        let trimmed = node.text.trim()
+        if trimmed.is_empty() {
+            output.space = true
+        } else {
+            if (output.space || std.text.is_ascii_space(node.text.byte(0))) &&
+                !output.text.is_empty() && !output.text.ends_with("\n") {
+                output.text.push(" ")
+            }
+            output.text.push(trimmed)
+            output.space = std.text.is_ascii_space(node.text.byte(node.text.len() - 1))
+        }
+    }
+    for child in tree.children(id) {
+        if !is_page_title(tree, id, child) { output.visit(tree, child) }
+    }
+    if block {
+        output.text.push("\n")
+        output.space = false
+    }
+}
+
+priv fn markdown(tree: html.Tree, id: u64, parent: str) -> str {
+    let node: view html.Node = tree.nodes()[id]
+    let tag: view str = node.tag
+    if tag is "head" | "script" | "style" | "noscript" | "template" { return "" }
+    if node.kind is .Text { return node.text.clone() }
+    let inner = node.text.clone()
+    for child in tree.children(id) {
+        if is_page_title(tree, id, child) { continue }
+        let value = markdown(tree, child, tag)
+        if tag == "tr" {
+            if tree.nodes()[child].kind is .Element {
+                if !inner.is_empty() { inner.push(" | ") }
+                inner.push(value.trim())
+            }
+        } else {
+            inner.push(value)
+        }
+    }
+    while inner.contains("\n\n\n") { inner = inner.replace("\n\n\n", "\n\n") }
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let level = (tag.byte(1) - '0').to_u64()
+            let hashes = "######"
+            "\n${hashes[0..level]} ${inner.trim()}\n\n"
+        },
+        "p" => "\n${inner.trim()}\n\n",
+        "br" => "\n",
+        "hr" => "\n---\n\n",
+        "strong" | "b" => "**$inner**",
+        "em" | "i" => "*$inner*",
+        "code" => "`$inner`",
+        "pre" => "\n```\n$inner\n```\n\n",
+        "blockquote" => {
+            let quote = inner.trim().replace("\n", "\n> ")
+            "\n> $quote\n\n"
+        },
+        "a" => {
+            let href = tree.attr(id, "href") ?? ""
+            if href.is_empty() || inner.trim().is_empty() { return inner }
+            "[${inner.trim()}]($href)"
+        },
+        "img" => {
+            let src = tree.attr(id, "src") ?? ""
+            let alt = tree.attr(id, "alt") ?? ""
+            "![$alt]($src)"
+        },
+        "ul" | "ol" | "table" => "\n$inner\n",
+        "li" => {
+            let bullet = if parent == "ol" { "1." } else { "-" }
+            "$bullet ${inner.trim()}\n"
+        },
+        "tr" => "| $inner |\n",
+        "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer" => "\n$inner",
+        _ => inner,
+    }
+}
+
+priv fn escaped(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\u{a0}", "&nbsp;")
+}
+
+priv fn open_tag(mut output: str, tag: str, node: html.Node) {
+    output.push("<$tag")
+    for attr in node.attrs {
+        let value = escaped(attr.value).replace("\"", "&quot;")
+        output.push(" ${attr.name}=\"$value\"")
+    }
+    output.push(">")
+}
+
+priv fn write_node(mut output: str, tree: html.Tree, id: u64) {
+    let node: view html.Node = tree.nodes()[id]
+    if node.kind is .Text {
+        output.push(escaped(node.text))
+        return
+    }
+    let tag: view str = node.tag
+    open_tag(mut output, tag, node)
+    if tag is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" |
+        "link" | "meta" | "source" | "track" | "wbr" { return }
+    if tag is "script" | "style" {
+        output.push(node.text)
+    } else if !node.text.is_empty() {
+        output.push(escaped(node.text))
+    }
+    // The parser leaves out the <tbody> that HTML implies around bare rows.
+    let rows = false
+    for child in tree.children(id) {
+        let next: view html.Node = tree.nodes()[child]
+        if tag == "table" && next.kind is .Element && rows != (next.tag == "tr") {
+            output.push(if rows { "</tbody>" } else { "<tbody>" })
+            rows = !rows
+        }
+        write_node(mut output, tree, child)
+    }
+    if rows { output.push("</tbody>") }
+    output.push("</$tag>")
+}
+
+priv fn serialize(tree: html.Tree) -> str {
+    let root = tree.find_first(0, "html") ?? 0
+    let head = tree.find_first(root, "head") ?? 0
+    let body = tree.find_first(root, "body") ?? 0
+    let output = "<!DOCTYPE html>\n"
+    open_tag(mut output, "html", tree.nodes()[root])
+    open_tag(mut output, "head", tree.nodes()[head])
+    let content = ""
+    open_tag(mut content, "body", tree.nodes()[body])
+    let in_head = true
+    let after_head = false
+    let gap = ""
+    for id in tree.children(root) {
+        let node: view html.Node = tree.nodes()[id]
+        if id == head {
+            for child in tree.children(id) { write_node(mut output, tree, child) }
+            in_head = false
+            after_head = true
+        } else if id == body {
+            for child in tree.children(id) { write_node(mut content, tree, child) }
+            in_head = false
+            after_head = false
+        } else if in_head && node.tag is "base" | "link" | "meta" | "title" | "style" | "script" {
+            write_node(mut output, tree, id)
+        } else {
+            if in_head && node.kind is .Text && node.text.trim().is_empty() { continue }
+            in_head = false
+            if after_head && node.kind is .Text && node.text.trim().is_empty() {
+                gap.push(node.text)
+                continue
+            }
+            after_head = false
+            write_node(mut content, tree, id)
+        }
+    }
+    // Content after </html> still belongs to the body.
+    if root != 0 {
+        let trailing = false
+        for id in tree.children(0) {
+            if trailing { write_node(mut content, tree, id) }
+            if id == root { trailing = true }
+        }
+    }
+    output.push("</head>")
+    output.push(gap)
+    output.push(content)
+    output.push("</body></html>")
+    output
+}

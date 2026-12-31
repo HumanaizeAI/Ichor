@@ -1,0 +1,170 @@
+namespace ichor
+
+priv fn stdin_page() -> Result<Page, str> needs { std.sys.Stdio } {
+    try {
+        .Ok(Page { url: "", content_type: "", body: std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(MAX_PAGE_BYTES)?) })
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => .Err("stdin exceeds 8 MiB"),
+        std.sys.IoError { .. } => .Err("could not read stdin"),
+    }
+}
+
+/// `original` keeps the exact bytes. Other modes decode and parse the page.
+priv fn extract(move page: Page, o: Options) -> Result<Vec<u8>, str> {
+    if o.dump == "original" { return .Ok(move page.body) }
+    let from_stdin = page.url.is_empty()
+    let source = if from_stdin {
+        std.text.from_utf8_slice(page.body) catch { std.Malformed { .. } => return .Err("stdin is not valid UTF-8") }
+    } else {
+        match decode(page.body, page.content_type) {
+            .Ok(text) => text.clone(),
+            .Err(reason) => return .Err(reason.clone()),
+        }
+    }
+    let base: view str = if from_stdin { o.base_url ?? "" } else { page.url }
+    let output = render(source, base, o.dump) catch { e => return .Err("HTML parse failed: $e") }
+    .Ok(std.bytes.of_str(output))
+}
+
+priv fn write_fetch(output: [u8], o: Options) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if o.output is .Some(path) {
+        std.sys.Fs.write_atomic(path, output)?
+    } else {
+        std.sys.Stdio.write_out(output)?
+        if o.dump != "original" { std.sys.Stdio.write_out("\n")? }
+    }
+}
+
+/// JSON Lines hold only text. Converting before the exit status is decided keeps both consistent.
+priv fn batch_text(move result: Result<Vec<u8>, str>) -> Result<str, str> {
+    match move result {
+        .Ok(body) => {
+            let text = std.text.from_utf8(body) catch {
+                std.Malformed { .. } => return .Err("binary response (use fetch --dump original)"),
+            }
+            .Ok(move text)
+        },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn batch_line(index: u64, result: Result<str, str>) -> str {
+    match result {
+        .Ok(text) => "{\"index\":$index,\"output\":${std.json.encode(text)}}\n",
+        .Err(reason) => "{\"index\":$index,\"error\":${std.json.encode(reason)}}\n",
+    }
+}
+
+/// Prints every result in order. Returns 1 when any line reports an error.
+priv fn write_batch(start: u64, results: [Result<str, str>]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let exit: u8 = 0
+    for i in 0..results.len() {
+        if results[i] is .Err(_) { exit = 1 }
+        std.sys.Stdio.write_out(batch_line(start + i, results[i]))?
+    }
+    exit
+}
+
+priv fn load(url: str, o: Options) -> Result<Vec<u8>, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match move fetch_url(url, o.allow_private_network, o.user_agent, o.timeout) {
+        .Ok(page) => extract(move page, o),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// Fetches one window of URLs at a time, which bounds memory and keeps output in input order.
+priv fn scrape(o: Options) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError } {
+    let exit: u8 = 0
+    let done: u64 = 0
+    while done < o.urls.len() {
+        let start = done
+        let count = std.num.min(o.concurrency, o.urls.len() - start)
+        if !o.quiet { std.sys.Stdio.eprintln("Fetching ${start + 1} to ${start + count} of ${o.urls.len()}...") }
+        let results = std.tasks.for_n_bounded(count, o.concurrency, |i| batch_text(load(o.urls[start + i], o)))
+        if write_batch(start, results)? != 0 { exit = 1 }
+        done = start + count
+    }
+    exit
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let o = parse_options(std.os.args()) catch { u => return cli.report(move u) }
+        if usage_error(o) is .Some(reason) {
+            std.sys.Stdio.eprintln("ichor: $reason. See --help.")
+            return 2
+        }
+        try {
+            if o.command == "scrape" { return scrape(o)? }
+            let url = o.urls[0]
+            if !o.quiet && url != "-" { std.sys.Stdio.eprintln("Fetching 1 of 1...") }
+            let result: Result<Vec<u8>, str> = if url == "-" {
+                match move stdin_page() {
+                    .Ok(page) => extract(move page, o),
+                    .Err(reason) => .Err(reason),
+                }
+            } else {
+                load(url, o)
+            }
+            match result {
+                .Ok(output) => {
+                    write_fetch(output, o)?
+                    0
+                },
+                .Err(reason) => {
+                    std.sys.Stdio.eprintln("ichor: $reason")
+                    1
+                },
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("ichor: output failed ($kind)")
+                1
+            },
+        }
+    }
+}
+
+test "scrape emits exactly one escaped JSON line per input" {
+    assert batch_line(0, .Ok("a\n\"b\"")) == "{\"index\":0,\"output\":\"a\\n\\\"b\\\"\"}\n"
+    assert batch_line(1, .Err("offline")) == "{\"index\":1,\"error\":\"offline\"}\n"
+}
+
+test "scrape exits 1 whenever a line reports an error, including binary original output" {
+    provide { std.sys.Stdio.Capture } {
+        assert write_batch(0, [batch_text(.Ok([97]))])? == 0
+        assert write_batch(1, [batch_text(.Ok([255])), batch_text(.Ok([98]))])? == 1
+        assert write_batch(3, [batch_text(.Err("offline"))])? == 1
+    }
+    assert batch_line(2, batch_text(.Ok([255]))) == "{\"index\":2,\"error\":\"binary response (use fetch --dump original)\"}\n"
+}
+
+priv fn stdin_output(mode: str) -> Result<Vec<u8>, str> needs { std.sys.Stdio } {
+    let o = parse_options(["fetch", "--dump", mode.clone(), "-"]) catch { _ => return .Err("usage") }
+    match move stdin_page() {
+        .Ok(page) => extract(move page, o),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+test "stdin preserves UTF-8, rejects malformed HTML and passes original bytes through" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("café\n")
+        assert stdin_output("text") == .Ok(std.bytes.of_str("café"))
+        std.sys.Stdio.Capture.feed([255])
+        assert stdin_output("text") == .Err("stdin is not valid UTF-8")
+        std.sys.Stdio.Capture.feed([255, 0])
+        assert stdin_output("original") == .Ok([255, 0])
+    }
+}
+
+test "stdin larger than the page limit reports oversize" {
+    provide { std.sys.Stdio.Capture } {
+        let bytes: Vec<u8> = Vec.filled(MAX_PAGE_BYTES + 2, 32)
+        std.sys.Stdio.Capture.feed(bytes)
+        assert stdin_output("original") == .Err("stdin exceeds 8 MiB")
+    }
+}

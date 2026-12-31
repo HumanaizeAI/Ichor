@@ -1,0 +1,44 @@
+namespace v8probe
+
+pub struct Node { id: str, text: str }
+
+// Blood owns every node. JavaScript only ever holds an index into this list.
+pub struct Dom { nodes: Vec<Node> }
+
+const MISSING: i32 = -1
+
+// Called by the native glue while a script is running. `dom` is a std.hot handle.
+@export("v8probe_dom_find")
+pub fn dom_find(dom: u64, id: [u8]) -> i32 {
+    std.hot.try_with_box<Dom, i32>(dom, |d| {
+        for i in 0..d.nodes.len() {
+            if std.bytes.of_str(d.nodes[i].id).view_of() == id { return i.to_i32() }
+        }
+        MISSING
+    }) ?? MISSING
+}
+
+// Returns the full byte length and copies only when `out` can hold all of it.
+@export("v8probe_dom_text")
+pub fn dom_text(dom: u64, node: u32, mut out: [u8]) -> i32 {
+    std.hot.try_with_box<Dom, i32>(dom, |d| {
+        let at = node.to_u64()
+        if at >= d.nodes.len() { return MISSING }
+        let text = std.bytes.of_str(d.nodes[at].text)
+        if text.len() <= out.len() {
+            for i in 0..text.len() { out[i] = text[i] }
+        }
+        text.len().to_i32()
+    }) ?? MISSING
+}
+
+@export("v8probe_dom_set_text")
+pub fn dom_set_text(dom: u64, node: u32, text: [u8]) -> i32 {
+    let value = text.to_str() catch { std.Malformed { .. } => return MISSING }
+    std.hot.try_with_box_mut<Dom, i32>(dom, |mut d| {
+        let at = node.to_u64()
+        if at >= d.nodes.len() { return MISSING }
+        d.nodes[at].text = value.clone()
+        0
+    }) ?? MISSING
+}

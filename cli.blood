@@ -1,0 +1,99 @@
+namespace ichor
+
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(positional: true, help: "fetch one page or scrape several as JSON Lines")
+    command: str,
+    @cli.Command(positional: true, help: "HTTP(S) URL or - for UTF-8 HTML on stdin")
+    urls: Vec<str>,
+    @cli.Command(help: "html, original, text, markdown, links or assets", default: "html")
+    dump: str,
+    @cli.Command(help: "Time limit per URL in seconds", default: "30")
+    timeout: u64,
+    @cli.Command(help: "Permit private network requests")
+    allow_private_network: bool,
+    @cli.Command(short: "q", help: "Suppress progress messages")
+    quiet: bool,
+    @cli.Command(short: "o", help: "Write fetch output to a file")
+    output: Option<str>,
+    @cli.Command(help: "Resolve relative links against this URL when reading stdin")
+    base_url: Option<str>,
+    @cli.Command(help: "User-Agent header to send", default: "ichor/0.1.0")
+    user_agent: str,
+    @cli.Command(help: "URLs scrape fetches at once, 1 to 64", default: "10")
+    concurrency: u64,
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
+    let spec = cli.with_usage_lines(cli.with_version(cli.describe<Options>("ichor"), "0.1.0"), [
+        "ichor fetch [OPTIONS] URL",
+        "ichor fetch [OPTIONS] [--base-url URL] -",
+        "ichor scrape [OPTIONS] URL...",
+    ])
+    cli.parse_spec<Options>(move spec, args)?
+}
+
+test "global and fetch flags" {
+    let o = parse_options(["--allow-private-network", "fetch", "--dump", "text", "-q", "-"])?
+    assert o.command == "fetch"
+    assert o.urls.len() == 1
+    assert o.urls[0] == "-"
+    assert o.dump == "text"
+    assert o.quiet
+    assert o.allow_private_network
+}
+
+pub fn usage_error(o: Options) -> Option<str> {
+    if o.command != "fetch" && o.command != "scrape" {
+        return .Some("expected fetch or scrape")
+    }
+    if o.urls.is_empty() || (o.command == "fetch" && o.urls.len() != 1) {
+        return .Some("fetch requires one URL or -, scrape requires one or more URLs")
+    }
+    if o.timeout == 0 || o.timeout > 86400 {
+        return .Some("--timeout must be between 1 and 86400 seconds")
+    }
+    if o.concurrency == 0 || o.concurrency > 64 {
+        return .Some("--concurrency must be between 1 and 64")
+    }
+    let modes: Vec<str> = ["html", "original", "text", "markdown", "links", "assets"]
+    if !modes.contains(o.dump) {
+        return .Some("unknown --dump mode")
+    }
+    if o.command == "scrape" {
+        if o.output is .Some(_) { return .Some("--output requires fetch") }
+        if o.urls.contains("-") { return .Some("stdin requires fetch") }
+    }
+    if o.base_url is .Some(base) {
+        if o.urls[0] != "-" { return .Some("--base-url requires fetch from stdin") }
+        let invalid = "--base-url must be an HTTP(S) URL without credentials"
+        let url = std.url.parse(base) catch { std.Malformed { .. } => return .Some(invalid) }
+        if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() || !url.userinfo.is_empty() {
+            return .Some(invalid)
+        }
+    }
+    .None
+}
+
+test "reject invalid options before any requests" {
+    assert usage_error(parse_options(["serve", "url"])?) is .Some(_)
+    assert usage_error(parse_options(["fetch", "a", "b"])?) is .Some(_)
+    assert usage_error(parse_options(["scrape", "-"])?) is .Some(_)
+    assert usage_error(parse_options(["scrape", "-o", "log", "url"])?) is .Some(_)
+    assert usage_error(parse_options(["fetch", "--timeout", "0", "-"])?) is .Some(_)
+    assert usage_error(parse_options(["scrape", "--concurrency", "0", "url"])?) is .Some(_)
+    assert usage_error(parse_options(["scrape", "--concurrency", "65", "url"])?) is .Some(_)
+    assert usage_error(parse_options(["fetch", "--dump", "cookies", "-"])?) is .Some(_)
+    assert usage_error(parse_options(["fetch", "--base-url", "bad", "-"])?) is .Some(_)
+    assert usage_error(parse_options(["fetch", "--base-url", "https://example.org", "url"])?) is .Some(_)
+}
+
+test "valid scrape and stdin command lines" {
+    let batch = parse_options(["scrape", "u", "v"])?
+    assert batch.timeout == 30
+    assert !batch.allow_private_network
+    assert batch.dump == "html"
+    assert usage_error(batch) is .None
+    let input = parse_options(["fetch", "--base-url=https://example.org", "--output", "result", "-"])?
+    assert usage_error(input) is .None
+}
