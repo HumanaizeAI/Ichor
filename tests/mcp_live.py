@@ -245,6 +245,13 @@ class ActLiveTests(ActCase):
         self.assertIn("B was clicked", self.call("markdown")[1])
         self.assertTrue(self.call("click", ref="e1-1")[0])
 
+    def test_no_poll_after_deadline(self):
+        self.go("/form")
+        predicate = "(globalThis.polls = (globalThis.polls || 0) + 1) > 1"
+        self.fails(f"condition not met within 100 ms after 1 poll(s): {predicate}",
+                   "wait_for_function", function=predicate, timeout=100, pollIntervalMs=500)
+        self.js("globalThis.polls", 1)
+
     def test_waits_follow_timers(self):
         self.go("/later")
         self.ok("Found '#made'", "wait_for", selector="#made", timeout=5)

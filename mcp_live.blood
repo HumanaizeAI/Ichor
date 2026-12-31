@@ -395,16 +395,25 @@ priv fn mcp_wait_function(mut s: McpSession, args: std.json.Value) -> Result<str
     let end = std.sys.Clock.now() + limit * 1_000_000
     let polls: u64 = 0
     loop {
+        // A predicate can mutate the page. Never dispatch it again after a sleep used up the budget.
+        let now = std.sys.Clock.now()
+        if polls > 0 && now >= end { break }
         polls += 1
-        let left = (end - std.num.min(std.sys.Clock.now(), end)) / 1_000_000 + 1
-        let done = mcp_live_run(mut s, "\"do\":\"test\",\"expression\":${std.json.encode(source)}", left)?
+        let left = (end - std.num.min(now, end)) / 1_000_000 + 1
+        let done = match mcp_live_run(mut s, "\"do\":\"test\",\"expression\":${std.json.encode(source)}", left) {
+            .Ok(ready) => ready,
+            .Err(reason) => {
+                if reason.starts_with("page scripts exceeded") && std.sys.Clock.now() >= end { break }
+                return .Err(reason.clone())
+            },
+        }
         if done.failed is .Some(reason) { return .Err(reason.clone()) }
         mcp_live_follow(mut s, done)?
         if done.text == "yes" { return .Ok("condition met after $polls poll(s)") }
         if s.tabs[s.active].live == 0 { return .Err(MCP_NO_SCRIPTS) }
-        if std.sys.Clock.now() >= end { return .Err("condition not met within $limit ms after $polls poll(s): ${mcp_cut(source, 200)}") }
         mcp_live_pause(.None, every, end)
     }
+    .Err("condition not met within $limit ms after $polls poll(s): ${mcp_cut(source, 200)}")
 }
 
 /// Waits for a selector or a text. The tab's tree follows the page, so this needs no script and works on static pages.

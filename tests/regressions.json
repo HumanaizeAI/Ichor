@@ -1,6 +1,8 @@
 [
+  "ActLiveTests.test_no_poll_after_deadline",
   "ActLiveTests.test_restored_storage_reaches_an_open_page",
   "ActLiveTests.test_saving_storage_keeps_the_refs_of_the_shown_tab",
+  "ActLiveTests.test_waits_follow_timers",
   "CdpLiveTests.test_a_continued_request_stays_on_its_origin",
   "CdpLiveTests.test_bindings_report_their_calls",
   "CdpLiveTests.test_blocked_script_requests",
