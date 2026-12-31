@@ -6,11 +6,13 @@ library only, no network access.
 ```sh
 .tools/blood/blood --frozen build --release --offline -o .tools/bench
 python3 benchmarks/run.py --candidate .tools/bench --reference .tools/obscura/obscura \
-  --json benchmarks/results/baseline.json
-python3 benchmarks/chart.py benchmarks/results/baseline.json > benchmarks/results/baseline.html
+  --json benchmarks/results/integrated.json
+python3 benchmarks/chart.py benchmarks/results/integrated.json > benchmarks/results/integrated.html
 ```
 
-The run takes under 15 seconds. Write to another file to keep the baseline.
+The run takes under 15 seconds. `results/baseline.html` and `results/baseline.json` record the first
+static version, so do not overwrite them. `integrated` holds the version with all lanes combined, once it
+has been measured.
 To compare two of our own builds, pass the old one as `--reference` with `--reference-args=`.
 
 ## What is checked
@@ -24,10 +26,11 @@ To compare two of our own builds, pass the old one as `--reference` with `--refe
 
 ## Reading the numbers
 
-The two programs do different work. Ichor parses static HTML and has no JavaScript
-engine or renderer yet. Obscura loads its browser layer for `markdown`. These results
-describe this phase and do not predict the finished rewrite. `original` is the closer
-comparison, since both sides fetch and copy the body.
+The cases start the program, copy a page (`original`) or convert static HTML to Markdown. Ichor runs
+no scripts and does no layout in any of them, even though it now has screenshots and an opt-in V8
+build. Obscura loads its browser layer for `markdown`, so that case is not equal work. `original` is
+the closer comparison, since both sides fetch and copy the body. None of these times predict speed
+on pages that need a browser.
 
 Obscura runs its shipped 0.3.0 binary with `--wait 0` for `markdown`, so no settle delay is timed.
 
@@ -47,6 +50,6 @@ Compare medians only between runs on the same idle machine. The baseline host wa
 
 - Before a push that touches transport, parsing, output or startup.
 - After a Blood or dependency upgrade.
-- When JavaScript or rendering lands. Add a scripted page then, and give both sides equivalent wait flags.
+- When adding a scripted or screenshot case. Give both sides equivalent wait flags and check the output first.
 
 `results/baseline.json` holds every sample, the flags, versions, binary hashes and host details.

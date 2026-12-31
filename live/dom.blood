@@ -1,0 +1,336 @@
+namespace ichor
+
+const NIL: u64 = std.u64.MAX
+const LIVE_MAX_NODES: u64 = 1_000_000
+const LIVE_MAX_BYTES: u64 = 256 * 1024 * 1024
+
+@derive(Eq, Copy)
+pub enum LiveKind { Document, Element, Text, Comment, Fragment }
+
+/// Links are indexes into LiveDom.nodes, or NIL. A <template> keeps its contents in a
+/// Fragment that is its first child, which scripts reach only through `content`.
+pub struct LiveNode {
+    kind: LiveKind
+    tag: str
+    text: str
+    attrs: Vec<(str, str)> = []
+    parent: u64 = NIL
+    first: u64 = NIL
+    last: u64 = NIL
+    prev: u64 = NIL
+    next: u64 = NIL
+}
+
+/// Blood owns every node and JavaScript holds indexes. Removed nodes stay in the list,
+/// because a script may still insert them again.
+pub struct LiveDom {
+    nodes: Vec<LiveNode> = []
+    bytes: u64 = 0
+    reply: str = ""
+    result: str = ""
+}
+
+pub enum LiveReply { Null, Node(u64), Text(str), Fail(str) }
+
+pub fn LiveDom.add(mut d: LiveDom, kind: LiveKind, tag: str, text: str) -> u64 {
+    d.bytes += tag.len() + text.len()
+    d.nodes.push(LiveNode { kind, tag: tag.clone(), text: text.clone() })
+    d.nodes.len() - 1
+}
+
+priv fn LiveDom.unlink(mut d: LiveDom, id: u64) {
+    let parent = d.nodes[id].parent
+    if parent == NIL { return }
+    let prev = d.nodes[id].prev
+    let next = d.nodes[id].next
+    if prev == NIL { d.nodes[parent].first = next } else { d.nodes[prev].next = next }
+    if next == NIL { d.nodes[parent].last = prev } else { d.nodes[next].prev = prev }
+    d.nodes[id].parent = NIL
+    d.nodes[id].prev = NIL
+    d.nodes[id].next = NIL
+}
+
+/// Links a detached node under `parent`, before `before` or at the end when that is NIL.
+priv fn LiveDom.link(mut d: LiveDom, parent: u64, id: u64, before: u64) {
+    let prev = if before == NIL { d.nodes[parent].last } else { d.nodes[before].prev }
+    d.nodes[id].parent = parent
+    d.nodes[id].prev = prev
+    d.nodes[id].next = before
+    if prev == NIL { d.nodes[parent].first = id } else { d.nodes[prev].next = id }
+    if before == NIL { d.nodes[parent].last = id } else { d.nodes[before].prev = id }
+}
+
+/// The Fragment holding a template's contents, created on first use.
+priv fn LiveDom.content(mut d: LiveDom, id: u64) -> u64 {
+    let first = d.nodes[id].first
+    if first != NIL && d.nodes[first].kind == .Fragment { return first }
+    let made = d.add(.Fragment, "", "")
+    d.link(id, made, first)
+    made
+}
+
+/// Copies parsed children under `parent`. The parser caps nesting, which bounds the recursion.
+pub fn LiveDom.import(mut d: LiveDom, tree: html.Tree, parent: u64) { d.import_children(tree, 0, parent) }
+
+priv fn LiveDom.import_children(mut d: LiveDom, tree: html.Tree, from: u64, parent: u64) {
+    for child in tree.children(from) {
+        let node: view html.Node = tree.nodes()[child]
+        if node.kind is .Text {
+            let id = d.add(.Text, "", node.text)
+            d.link(parent, id, NIL)
+            continue
+        }
+        let id = d.add(.Element, node.tag, "")
+        d.link(parent, id, NIL)
+        for attr in node.attrs {
+            d.bytes += attr.name.len() + attr.value.len()
+            d.nodes[id].attrs.push((attr.name.clone(), attr.value.clone()))
+        }
+        // The parser keeps the text of script, style, title and textarea on the element.
+        if !node.text.is_empty() {
+            let text = d.add(.Text, "", node.text)
+            d.link(id, text, NIL)
+        }
+        let inside = if node.tag == "template" { d.content(id) } else { id }
+        d.import_children(tree, child, inside)
+    }
+}
+
+/// The next node in document order under `root`, or NIL. Skips the children of `id` when asked.
+priv fn LiveDom.step(d: LiveDom, root: u64, id: u64, skip: bool) -> u64 {
+    if !skip && d.nodes[id].first != NIL { return d.nodes[id].first }
+    let at = id
+    while at != root && at != NIL {
+        if d.nodes[at].next != NIL { return d.nodes[at].next }
+        at = d.nodes[at].parent
+    }
+    NIL
+}
+
+priv fn LiveDom.attr(d: LiveDom, id: u64, name: str) -> Option<u64> {
+    for i in 0..d.nodes[id].attrs.len() {
+        if d.nodes[id].attrs[i].0 == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn LiveDom.text(d: LiveDom, root: u64) -> str {
+    let out = d.nodes[root].text.clone()
+    let at = d.step(root, root, false)
+    while at != NIL {
+        let kind = d.nodes[at].kind
+        if kind == .Text { out.push(d.nodes[at].text) }
+        at = d.step(root, at, kind == .Fragment)
+    }
+    out
+}
+
+/// Ids of the elements under `root` with this tag, or all of them for "*".
+priv fn LiveDom.elements(d: LiveDom, root: u64, tag: str) -> str {
+    let out = ""
+    let at = d.step(root, root, false)
+    while at != NIL {
+        let kind = d.nodes[at].kind
+        if kind == .Element && (tag == "*" || d.nodes[at].tag == tag) {
+            if !out.is_empty() { out.push(",") }
+            out.push("$at")
+        }
+        at = d.step(root, at, kind == .Fragment)
+    }
+    out
+}
+
+priv fn LiveDom.by_id(d: LiveDom, root: u64, value: str) -> LiveReply {
+    let at = d.step(root, root, false)
+    while at != NIL {
+        if d.attr(at, "id") is .Some(i) {
+            if d.nodes[at].attrs[i].1 == value { return .Node(at) }
+        }
+        at = d.step(root, at, d.nodes[at].kind == .Fragment)
+    }
+    .Null
+}
+
+priv fn LiveDom.open(d: LiveDom, mut out: str, id: u64) {
+    let node: view LiveNode = d.nodes[id]
+    match node.kind {
+        .Element => {
+            out.push("<${node.tag}")
+            for attr in node.attrs {
+                let value = escaped(attr.1).replace("\"", "&quot;")
+                out.push(" ${attr.0}=\"$value\"")
+            }
+            out.push(">")
+        },
+        .Text => {
+            let raw = node.parent != NIL && d.nodes[node.parent].tag is "script" | "style"
+            out.push(if raw { node.text.clone() } else { escaped(node.text) })
+        },
+        .Comment => out.push("<!--${node.text}-->"),
+        _ => {},
+    }
+}
+
+/// Walks with links instead of recursion, because scripts can nest nodes without limit.
+pub fn LiveDom.html(d: LiveDom, root: u64, outer: bool) -> str {
+    let out = ""
+    let at = root
+    let entering = true
+    while true {
+        let shown = at != root || outer
+        if entering {
+            if shown { d.open(mut out, at) }
+            if d.nodes[at].first != NIL {
+                at = d.nodes[at].first
+                continue
+            }
+        }
+        let tag: view str = d.nodes[at].tag
+        let void = tag is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" |
+            "link" | "meta" | "source" | "track" | "wbr"
+        if shown && d.nodes[at].kind == .Element && !void { out.push("</$tag>") }
+        if at == root { break }
+        entering = d.nodes[at].next != NIL
+        at = if entering { d.nodes[at].next } else { d.nodes[at].parent }
+    }
+    out
+}
+
+priv fn LiveDom.duplicate(mut d: LiveDom, root: u64, deep: bool) -> u64 {
+    let made: Map<u64, u64> = Map.new<u64, u64>()
+    let at = root
+    while at != NIL {
+        let kind = d.nodes[at].kind
+        let tag = d.nodes[at].tag.clone()
+        let text = d.nodes[at].text.clone()
+        let attrs = d.nodes[at].attrs.clone()
+        let id = d.add(kind, tag, text)
+        d.nodes[id].attrs = move attrs
+        if at != root { d.link(made.lookup(d.nodes[at].parent) ?? NIL, id, NIL) }
+        made.insert(at, id)
+        if !deep || d.nodes.len() > LIVE_MAX_NODES { break }
+        at = d.step(root, at, false)
+    }
+    made.lookup(root) ?? NIL
+}
+
+priv fn LiveDom.insert(mut d: LiveDom, parent: u64, id: u64, before: u64) -> LiveReply {
+    if !(d.nodes[parent].kind is .Document | .Element | .Fragment) || d.nodes[id].kind == .Document {
+        return .Fail("HierarchyRequestError: this node cannot be inserted here")
+    }
+    let up = parent
+    while up != NIL {
+        if up == id { return .Fail("HierarchyRequestError: a node cannot contain itself") }
+        up = d.nodes[up].parent
+    }
+    if before != NIL && d.nodes[before].parent != parent {
+        return .Fail("NotFoundError: the reference node is not a child of this node")
+    }
+    if d.nodes[id].kind == .Fragment {
+        while d.nodes[id].first != NIL {
+            let child = d.nodes[id].first
+            d.unlink(child)
+            d.link(parent, child, before)
+        }
+        return .Null
+    }
+    let place = if before == id { d.nodes[id].next } else { before }
+    d.unlink(id)
+    d.link(parent, id, place)
+    .Null
+}
+
+/// A neighbour as scripts see it. Template contents are not a child or a parent.
+priv fn LiveDom.seen(d: LiveDom, id: u64) -> LiveReply {
+    if id == NIL || d.nodes[id].kind == .Fragment { .Null } else { .Node(id) }
+}
+
+/// One operation from live/web.js. `none` as `c` stands for a missing reference node.
+pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: str) -> LiveReply {
+    let none: u64 = 0xffff_ffff
+    let size = d.nodes.len()
+    if a >= size || b >= size || (c != none && c >= size) { return .Fail("Error: no such node") }
+    if size >= LIVE_MAX_NODES || d.bytes + s.len() + t.len() > LIVE_MAX_BYTES {
+        return .Fail("QuotaExceededError: the page is too large")
+    }
+    match op {
+        "element" => .Node(d.add(.Element, s, "")),
+        "text" => .Node(d.add(.Text, "", s)),
+        "comment" => .Node(d.add(.Comment, "", s)),
+        "fragment" => .Node(d.add(.Fragment, "", "")),
+        "parse" => {
+            let tree = html.parse(s) catch { e => return .Fail("SyntaxError: HTML parse failed: $e") }
+            let id = d.add(.Fragment, "", "")
+            d.import(tree, id)
+            .Node(id)
+        },
+        "content" => .Node(d.content(a)),
+        "clone" => .Node(d.duplicate(a, b == 1)),
+        "kind" => .Node(match d.nodes[a].kind {
+            .Element => 1,
+            .Text => 3,
+            .Comment => 8,
+            .Document => 9,
+            .Fragment => 11,
+        }),
+        "tag" => .Text(d.nodes[a].tag.clone()),
+        "parent" => {
+            let up = d.nodes[a].parent
+            // A template's own Fragment has no parent, but its children do.
+            if up == NIL || d.nodes[a].kind == .Fragment { .Null } else { .Node(up) }
+        },
+        "root" => {
+            let top = a
+            while d.nodes[top].parent != NIL && d.nodes[top].kind != .Fragment { top = d.nodes[top].parent }
+            .Node(top)
+        },
+        "first" => {
+            let id = d.nodes[a].first
+            if id != NIL && d.nodes[id].kind == .Fragment { d.seen(d.nodes[id].next) } else { d.seen(id) }
+        },
+        "last" => d.seen(d.nodes[a].last),
+        "prev" => d.seen(d.nodes[a].prev),
+        "next" => d.seen(d.nodes[a].next),
+        "insert" => d.insert(a, b, if c == none { NIL } else { c }),
+        "remove" => {
+            d.unlink(a)
+            .Null
+        },
+        "data" => .Text(d.nodes[a].text.clone()),
+        "setData" => {
+            d.bytes = d.bytes + s.len() - d.nodes[a].text.len()
+            d.nodes[a].text = s.clone()
+            .Null
+        },
+        "textContent" => .Text(d.text(a)),
+        "inner" => .Text(d.html(a, false)),
+        "outer" => .Text(d.html(a, true)),
+        "elements" => .Text(d.elements(a, s)),
+        "byId" => d.by_id(a, s),
+        "attr" => if d.attr(a, s) is .Some(i) { .Text(d.nodes[a].attrs[i].1.clone()) } else { .Null },
+        "setAttr" => {
+            d.bytes += s.len() + t.len()
+            if d.attr(a, s) is .Some(i) {
+                d.bytes -= s.len() + d.nodes[a].attrs[i].1.len()
+                d.nodes[a].attrs[i].1 = t.clone()
+            } else {
+                d.nodes[a].attrs.push((s.clone(), t.clone()))
+            }
+            .Null
+        },
+        "removeAttr" => {
+            if d.attr(a, s) is .Some(i) {
+                d.bytes -= s.len() + d.nodes[a].attrs[i].1.len()
+                let _ = try d.nodes[a].attrs.remove(i)
+            }
+            .Null
+        },
+        "attrNames" => {
+            let names: Vec<str> = []
+            for attr in d.nodes[a].attrs { names.push(attr.0.clone()) }
+            .Text(std.text.join(names, "\n"))
+        },
+        "resolve" => .Text(absolute_url(s, t)),
+        _ => .Fail("Error: unknown DOM operation $op"),
+    }
+}

@@ -8,6 +8,9 @@ permissions:
 concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
+env:
+  # scripts/gate.py rejects a change that drops a required test listed here.
+  GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
 jobs:
   check:
     strategy:
@@ -20,8 +23,54 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+          fetch-depth: 0 # For GATE_BASE.
       - run: make setup
       - run: make check
+      - name: Newly required regression tests, commit this patch with the fix
+        if: failure()
+        run: git diff -- tests/regressions.json
+  # The opt-in V8 build, linked to Homebrew's node.
+  live:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - run: make setup
+      - name: Install node with its V8 headers and libnode
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        # The image may link another node, which fails the install's own link step. The second command decides.
+        run: |
+          brew install node || true
+          brew link --overwrite node
+      - run: make check-live
+      - name: Newly required regression tests, commit this patch with the fix
+        if: failure()
+        run: git diff -- tests/regressions.json
+  # Loopback comparison with the pinned Obscura 0.3.0 oracle, beside the native checks.
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - run: make setup setup-oracle
+      - run: make parity
+      - name: Static page benchmark
+        if: ${{ !cancelled() }}
+        shell: bash # Adds pipefail, so a failed benchmark still fails the step.
+        run: make --silent bench BENCH_JSON=benchmark-linux-x86_64.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-linux-x86_64
+          path: benchmark-linux-x86_64.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Newly required regression tests, commit this patch with the fix
         if: failure()
         run: git diff -- tests/regressions.json

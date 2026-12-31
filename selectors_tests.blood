@@ -1,0 +1,147 @@
+namespace ichor
+
+/// The `id` attributes, or tags where absent, of what `selector` matches, or the error.
+priv fn picked(source: str, selector: str) -> str fails { html.ParseError } {
+    let tree = html.parse(source)?
+    match select_nodes(tree, selector) {
+        .Ok(found) => {
+            let names: Vec<str> = []
+            for id in found { names.push((tree.attr(id, "id") ?? tree.nodes()[id].tag).to_owned()) }
+            std.text.join(names, " ")
+        },
+        .Err(why) => why.clone(),
+    }
+}
+
+priv fn expect_all(source: str, cases: [(str, str)]) needs { std.test.Asserts } fails { html.ParseError } {
+    for case in cases { std.test.assert_eq(case.0, picked(source, case.0)?, case.1) }
+}
+
+test "selectors match tags, ids, classes and groups in document order" {
+    let source = "<html><body><p id=a class='x y'>1</p><div id=b class=y><P id=c class='y\tx'></P></div><svg id=s><linearGradient id=g></svg></body></html>"
+    expect_all(source, [
+        ("p", "a c"), ("P", "a c"), ("#b", "b"), (".x", "a c"), (".x.y", "a c"), ("p.x#c", "c"),
+        (".X", ""), ("#c, p, .y", "a b c"), ("*", "html body a b c s g"), ("linearGradient", "g"),
+        (" \n p \t", "a c"), ("/* x */p/**/.x/**/#a", "a"), ("div/**/ /**/p", "c"), ("nope", ""),
+    ])?
+}
+
+test "selectors follow every combinator" {
+    let source = "<div id=a><p id=b></p>text<p id=c><i id=d></i></p><b id=e></b><p id=f></p></div><p id=g></p>"
+    expect_all(source, [
+        ("div p", "b c f"), ("div i", "d"), ("div>i", ""), ("div > p > i", "d"), ("p+p", "c"),
+        ("p + b", "e"), ("p ~ p", "c f"), ("b~p", "f"), ("div ~ p", "g"), ("div p + b ~ p", "f"),
+        ("div div", ""), ("* i", "d"), ("#a > p i", "d"),
+    ])?
+}
+
+test "selectors compare attributes" {
+    let source = "<a id=a href='/x.pdf' lang=en-US data-k='One two'></a><a id=b href='' lang=en DATA-K=one></a><input id=c type=TEXT disabled><a id=d lang=english title='a]b'></a>"
+    expect_all(source, [
+        ("[href]", "a b"), ("[href='']", "b"), ("[HREF$=\".pdf\"]", "a"), ("[href^='/']", "a"),
+        ("[href*=x]", "a"), ("[href*='']", ""), ("[href^='']", ""), ("[lang|=en]", "a b"),
+        ("[data-k~=two]", "a"), ("[data-k~='One two']", ""), ("[data-k~='']", ""),
+        ("[data-k=one]", "b"), ("[data-k~=ONE i]", "a b"), ("[ data-k = 'one'  I ]", "b"),
+        ("[type=text]", "c"), ("[type=text s]", ""), ("[disabled]", "c"), ("[title='a]b']", "d"),
+        ("a[href][lang=en]", "b"),
+    ])?
+}
+
+test "selectors decode escapes" {
+    let source = "<p id='1a'></p><p id=b class='md:w-1/2'></p><p id=c class=é></p><p id=d title='a\"b'></p><p id=e class=-x></p><p id=f class=--></p>"
+    expect_all(source, [
+        ("#\\31 a", "1a"), ("#\\000031a", "1a"), (".md\\:w-1\\/2", "b"), (".é", "c"), (".\\e9", "c"),
+        ("[title='a\\\"b']", "d"), ("[title='a\\22 b']", "d"), ("[title='a\\\n\"b']", "d"),
+        (".-x", "e"), (".--", "f"), (".\\110000", ""), (".\\0", ""), (".\\d800", ""),
+    ])?
+}
+
+test "selectors count positions" {
+    let source = "<ul id=u><li id=a></li>text<li id=b class=k></li><b id=c class=k></b><li id=d class=k></li><li id=e></li></ul><ol id=o><li id=z></li></ol>"
+    expect_all(source, [
+        ("li:first-child", "a z"), ("li:last-child", "e z"), ("li:only-child", "z"),
+        ("b:first-of-type", "c"), ("li:last-of-type", "e z"), ("ul > :only-of-type", "c"),
+        ("ul>:nth-child(odd)", "a c e"), ("ul>:nth-child(EVEN)", "b d"), ("ul>:nth-child(2n+1)", "a c e"),
+        ("ul>:nth-child( 2N - 1 )", "a c e"), ("ul>:nth-child(-n+2)", "a b"), ("ul>:nth-child(n)", "a b c d e"),
+        ("ul>:nth-child(n+4)", "d e"), ("ul>:nth-child(+3)", "c"), ("ul>:nth-child(0)", ""), ("ul>:nth-child(-1)", ""),
+        ("ul>:nth-child(-2n+3)", "a c"), ("ul>:nth-child(3n-1)", "b e"), ("ul>:nth-last-child(2)", "d"),
+        ("ul>li:nth-of-type(3)", "d"), ("ul>li:nth-last-of-type(-n+2)", "d e"),
+        ("ul>:nth-child(2 of .k)", "c"), ("ul>:nth-last-child(1 of li.k, b)", "d"), ("li:nth-child(2 of .k)", ""),
+        ("li:nth-child(99999999999999999999999n+99999999999999999999)", ""),
+    ])?
+}
+
+test "selectors nest inside logical pseudo-classes" {
+    let source = "<div id=a><p id=b class=x><i id=c></i></p><p id=d></p></div><section id=e><p id=f></p><b id=g></b></section>"
+    expect_all(source, [
+        ("p:not(.x)", "d f"), ("p:not(.x, section p)", "d"), (":is(div, section) > p", "b d f"),
+        (":WHERE(.x) i", "c"), ("p:not(:not(.x))", "b"), (":has(i)", "a b"), (":has(> i)", "b"),
+        ("p:has(+ p)", "b"), (":has(~ b)", "f"), (":has(> p > i)", "a"), ("div:has(p + p)", "a"),
+        ("div:has(div i)", ""), ("section:has(> i, > b)", "e"), ("p:not(:has(i))", "d f"),
+        ("p:is(div *)", "b d"),
+    ])?
+}
+
+test "selectors read document and form state" {
+    let source = "<html><body><p id=a></p><p id=b> </p><p id=c><!-- x --></p><a id=d href=x></a><a id=e></a><fieldset id=f disabled><legend id=l><input id=g required></legend><legend id=m><input id=h></legend><input id=i type=checkbox checked></fieldset><select id=j><optgroup id=k disabled><option id=n selected></option></optgroup></select></body></html>"
+    expect_all(source, [
+        (":root", "html"), (":scope > body", "body"), ("p:empty", "a c"), (":link", "d"), ("a:any-link", "d"),
+        (":checked", "i n"), (":disabled", "f h i k n"), (":enabled", "g j"), (":required", "g"),
+        ("input:optional", "h i"), ("a:hover", ""), ("a:not(:visited)", "d e"),
+    ])?
+}
+
+test "selectors do not look inside templates" {
+    let source = "<template id=a><p id=b><i id=c></i></p></template><p id=d></p>"
+    expect_all(source, [("p", "d"), ("i", ""), ("template:empty", "a"), (":has(i)", ""), ("p:nth-child(2)", "d")])?
+}
+
+test "selectors reject invalid input" {
+    let tree = html.parse("<p class=a><b></b></p>")?
+    for bad in ["", " ", ",", "p,", ",p", "p,,p", ">p", "p>", "p > > b", "p >", "p || b", ".", "#", "#1a", ".1a",
+        "..a", "p*", "**", "[", "[]", "[a", "[a=", "[a=]", "[a=1]", "[a='b", "[a='b'", "[a='b\n']", "[a!=b]",
+        "[a=b x]", "[a=b i s]", "[a]b", ":", "::before", "p:", ":nope", ":nope(p)", ":not", ":not(", ":not()",
+        ":not(p", ":not(p,)", ":is(> p)", ":has()", ":has(:has(b))", ":nth-child()", ":nth-child(+ 2n)",
+        ":nth-child(2n 1)", ":nth-child(2n+)", ":nth-child(n+-1)", ":nth-child(x)", ":nth-child(2 of)",
+        ":nth-of-type(2 of p)", ":first-child()", "p)", ")", "p{}", "a|b", "/* x", "p\\", "\\\n", "-", "-1", "@p",
+        "p\0", "p/**/b"] {
+        std.test.assert_eq(bad, select_nodes(tree, bad) is .Err(_), true)
+    }
+}
+
+test "selector errors give an offset without repeating the selector" {
+    assert picked("<p>", "p:secret")? == "invalid selector at byte 2: unsupported pseudo-class"
+}
+
+priv fn repeated(part: str, times: u64) -> str {
+    let output = ""
+    for _ in 0..times { output.push(part) }
+    output
+}
+
+test "selectors bound length, parts and nesting" {
+    let tree = html.parse("<p class=a>")?
+    assert select_nodes(tree, "p${repeated(".a", 255)}") is .Ok(_)
+    assert select_nodes(tree, "p${repeated(".a", 256)}") is .Err(_)
+    assert select_nodes(tree, "p${repeated(" ", 4095)}") is .Ok(_)
+    assert select_nodes(tree, "p${repeated(" ", 4096)}") is .Err(_)
+    assert select_nodes(tree, "${repeated(":is(", 16)}p${repeated(")", 16)}") is .Ok(_)
+    assert select_nodes(tree, "${repeated(":is(", 17)}p${repeated(")", 17)}") is .Err(_)
+}
+
+test "selectors do not backtrack on deep or wide pages" {
+    let source = ""
+    for _ in 0..120 { source.push("<div>") }
+    for _ in 0..5000 { source.push("<i></i>") }
+    let deep = "b"
+    let wide = "b"
+    for _ in 0..60 {
+        deep = "div $deep"
+        wide = "i ~ $wide"
+    }
+    assert picked(source, deep)? == ""
+    assert picked(source, wide)? == ""
+    let tree = html.parse(source)?
+    let .Ok(last) = select_nodes(tree, "i:nth-last-of-type(1)") else { assert false; return }
+    assert last.len() == 1
+}

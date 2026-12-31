@@ -1,0 +1,161 @@
+namespace ichor
+
+priv const MCP_MAX_SESSIONS: u64 = 32
+priv const MCP_IDLE_NS: u64 = 1_800_000_000_000
+priv const MCP_MAX_CONNECTIONS: u64 = 64
+
+/// Each client gets its own page, history and refs, reachable only through its random ID.
+priv struct McpClient {
+    id: str
+    used: u64
+    session: McpSession
+}
+
+priv struct McpClients {
+    allow_private: bool
+    slim: bool
+    list: Vec<McpClient> = []
+}
+
+priv fn mcp_refuse(status: u16, reason: str) -> http.Response {
+    http.Response.text(status, "{\"error\":${std.json.encode(reason)}}").with_content_type("application/json")
+}
+
+priv fn mcp_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+/// Accepts only loopback names, so a DNS name rebound to 127.0.0.1 cannot reach the server.
+priv fn mcp_local_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if lower == name { return true }
+        if !lower.starts_with("$name:") { continue }
+        let port = lower[name.len() + 1..].clone()
+        if port.is_empty() || port.len() > 5 { return false }
+        for i in 0..port.len() { if port.byte(i) < '0' || port.byte(i) > '9' { return false } }
+        return true
+    }
+    false
+}
+
+priv fn mcp_has_header(req: http.Request, name: str) -> bool {
+    let _ = http.header(req.rx, req.head, name) catch { NotFound => return false }
+    true
+}
+
+/// The first reason to refuse a request, checked before its session or body is used.
+priv fn mcp_guard(req: http.Request) -> Option<http.Response> {
+    if !mcp_local_host(req.header("Host") ?? "") { return .Some(mcp_refuse(403, "host not allowed")) }
+    if mcp_has_header(req, "Origin") { return .Some(mcp_refuse(403, "origin not allowed")) }
+    if req.match_status == 404 { return .Some(mcp_refuse(404, "not found")) }
+    if req.match_status == 405 { return .Some(mcp_refuse(405, "method not allowed").with_header("Allow", "POST, DELETE")) }
+    if mcp_has_header(req, "MCP-Protocol-Version") {
+        let asked = req.header("MCP-Protocol-Version") ?? ""
+        let known = false
+        for version in MCP_VERSIONS { if version == asked { known = true } }
+        if !known { return .Some(mcp_refuse(400, "unsupported MCP-Protocol-Version")) }
+    }
+    .None
+}
+
+priv fn mcp_is_initialize(message: std.json.Value) -> bool {
+    let method = if message.get_view("method") is .Some(value) { value.as_str() ?? "" } else { "" }
+    method == "initialize" && message.get_view("id") is .Some(_)
+}
+
+/// Opens a session when `initialize` succeeds. The ID is 128 random bits.
+priv fn mcp_open(mut clients: McpClients, message: std.json.Value) -> http.Response
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if clients.list.len() >= MCP_MAX_SESSIONS { return mcp_refuse(503, "too many sessions") }
+    let session = McpSession { allow_private: clients.allow_private, slim: clients.slim }
+    let reply = mcp_message(mut session, message) ?? ""
+    if !reply.contains("\"result\":{\"protocolVersion\"") { return mcp_json(400, reply) }
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return mcp_refuse(500, "random source failed") }
+    let id = std.enc.hex_str(raw)
+    clients.list.push(McpClient { id: id.clone(), used: std.sys.Clock.now(), session: move session })
+    mcp_json(200, reply).with_header("Mcp-Session-Id", id)
+}
+
+priv fn mcp_respond(mut clients: McpClients, req: http.Request) -> http.Response
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if mcp_guard(req) is .Some(refusal) { return refusal.clone() }
+    let now = std.sys.Clock.now()
+    clients.list.retain { c => now - c.used < MCP_IDLE_NS }
+    let id = req.header("Mcp-Session-Id") ?? ""
+    let at = clients.list.len()
+    for i in 0..clients.list.len() { if clients.list[i].id == id { at = i } }
+    let found = at < clients.list.len()
+    if req.method() is .Delete {
+        if id.is_empty() { return mcp_refuse(400, "Mcp-Session-Id is required") }
+        if !found { return mcp_refuse(404, "unknown session") }
+        let _ = clients.list.remove(at) catch { NotFound => return mcp_refuse(404, "unknown session") }
+        return http.Response.no_content()
+    }
+    let kind = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
+    if kind.split(";")[0].trim() != "application/json" { return mcp_refuse(415, "Content-Type must be application/json") }
+    let message = match move mcp_parse(req.body_bytes()) {
+        .Ok(value) => value,
+        .Err(reply) => return mcp_json(400, reply),
+    }
+    if !mcp_has_header(req, "Mcp-Session-Id") {
+        if mcp_is_initialize(message) { return mcp_open(mut clients, message) }
+        return mcp_refuse(400, "Mcp-Session-Id is required, call initialize first")
+    }
+    if !found { return mcp_refuse(404, "unknown session") }
+    if mcp_is_initialize(message) { return mcp_refuse(400, "session is already initialized") }
+    let reply = mcp_payload(mut clients.list[at].session, message)
+    clients.list[at].used = std.sys.Clock.now()
+    match reply {
+        .Some(text) => mcp_json(200, text),
+        .None => http.Response.empty(202),
+    }
+}
+
+priv fn mcp_clients(allow_private: bool, slim: bool) -> std.sync.Shared<std.sync.Mutex<McpClients>> {
+    std.sync.Shared.new_mutex<McpClients>(McpClients { allow_private, slim })
+}
+
+/// The server handles one request at a time, so the lock is never contended.
+priv layer McpHttpApp(allow_private: bool, slim: bool): http.App
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let state: std.sync.Shared<std.sync.Mutex<McpClients>> = mcp_clients(allow_private, slim)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 1)?
+        b.add(.Delete, "/mcp", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let reply = std.sync.Shared.with_mutex<McpClients, http.Response>(state, |mut clients: McpClients| -> http.Response {
+            mcp_respond(mut clients, req)
+        })
+        (move reply).with_header("Cache-Control", "no-store")
+    }
+}
+
+/// Serves MCP at http://127.0.0.1:PORT/mcp until the process is stopped. Port 0 picks a free one.
+priv fn mcp_http(port: u16, allow_private: bool, slim: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    try {
+        let listener = http.listen_on(http.LOOPBACK, port)?
+        defer std.sys.Net.close_quiet(move listener)
+        let bound = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.eprintln("ichor: MCP listening on http://127.0.0.1:$bound/mcp")
+        let options = http.ServeOptions {
+            config: http.Config { max_body: MCP_MAX_LINE },
+            max_conns: MCP_MAX_CONNECTIONS,
+        }
+        provide { McpHttpApp(allow_private, slim) } {
+            http.serve_on(listener, options, |_| http.TickAction.Continue)?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ichor: MCP server failed ($kind)")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("ichor: MCP server failed (routes)")
+            1
+        },
+    }
+}

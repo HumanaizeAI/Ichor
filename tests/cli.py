@@ -197,7 +197,7 @@ class Cli(Case):
             ["serve", url],
             ["fetch"],
             ["fetch", url, url],
-            ["fetch", "--dump", "cookies", url],
+            ["fetch", "--dump", "pdf", url],
             ["fetch", "--timeout", "0", url],
             ["fetch", "--timeout", "soon", url],
             ["fetch", "--no-such-option", url],

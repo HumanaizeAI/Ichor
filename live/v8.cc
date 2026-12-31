@@ -1,0 +1,236 @@
+// Thin C ABI over V8. Blood owns the page and live/web.js defines the Web APIs.
+// Builds with V8 12.4 and later.
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "libplatform/libplatform.h"
+#include "v8.h"
+
+extern "C" {
+int32_t ichor_live_dom(uint64_t page, const uint8_t* op, size_t op_len, uint32_t a, uint32_t b,
+                       uint32_t c, const uint8_t* s, size_t s_len, const uint8_t* t, size_t t_len,
+                       int64_t* value);
+void ichor_live_reply(uint64_t page, uint8_t* out, size_t cap);
+void ichor_live_result(uint64_t page, const uint8_t* text, size_t len);
+}
+
+namespace {
+
+using Args = v8::FunctionCallbackInfo<v8::Value>;
+
+enum Status : int32_t { kDone = 0, kThrew = 1, kTimedOut = 2, kOutOfMemory = 3, kFailed = 4 };
+
+constexpr size_t kHeapBytes = 512u << 20;
+
+struct Host {
+  v8::Isolate* iso;
+  uint64_t page;
+  v8::Global<v8::Function> on_reject;
+};
+
+Host* HostOf(v8::Isolate* iso) { return static_cast<Host*>(iso->GetData(0)); }
+
+const uint8_t* Bytes(const char* s) { return reinterpret_cast<const uint8_t*>(s); }
+
+v8::MaybeLocal<v8::String> Str(v8::Isolate* iso, const char* s, size_t len) {
+  if (len > static_cast<size_t>(v8::String::kMaxLength)) {
+    iso->ThrowException(v8::Exception::RangeError(v8::String::NewFromUtf8Literal(iso, "text is too long")));
+    return {};
+  }
+  return v8::String::NewFromUtf8(iso, s, v8::NewStringType::kNormal, static_cast<int>(len));
+}
+
+void StartV8() {
+  // V8 allows one initialization per process, so the platform lives until exit.
+  static v8::Platform* platform = [] {
+    // TurboFan in V8 14.6 drops the interrupt check from loops that call some C++ built-ins,
+    // such as `while (true) new Array(1000).fill(1)`. Such a loop would ignore its deadline.
+    v8::V8::SetFlagsFromString("--no-turbofan");
+    v8::Platform* p = v8::platform::NewDefaultPlatform(1).release();
+    v8::V8::InitializePlatform(p);
+    v8::V8::Initialize();
+    return p;
+  }();
+  (void)platform;
+}
+
+// dom(op, a, b, c, s, t): one operation on the Blood page.
+void Dom(const Args& info) {
+  v8::Isolate* iso = info.GetIsolate();
+  auto context = iso->GetCurrentContext();
+  uint32_t id[3];
+  for (int i = 0; i < 3; i++) {
+    if (!info[i + 1]->Uint32Value(context).To(&id[i])) return;
+  }
+  v8::String::Utf8Value op(iso, info[0]), s(iso, info[4]), t(iso, info[5]);
+  if (!*op || !*s || !*t) return;  // Conversion threw or was terminated.
+  uint64_t page = HostOf(iso)->page;
+  int64_t value = 0;
+  int32_t kind = ichor_live_dom(page, Bytes(*op), op.length(), id[0], id[1], id[2], Bytes(*s),
+                                s.length(), Bytes(*t), t.length(), &value);
+  if (kind == 0) return info.GetReturnValue().SetNull();
+  if (kind == 1) return info.GetReturnValue().Set(static_cast<double>(value));
+  std::string reply(static_cast<size_t>(value), '\0');
+  ichor_live_reply(page, reinterpret_cast<uint8_t*>(reply.data()), reply.size());
+  v8::Local<v8::String> text;
+  if (!Str(iso, reply.data(), reply.size()).ToLocal(&text)) return;
+  if (kind == 3) {
+    iso->ThrowException(v8::Exception::Error(text));
+  } else {
+    info.GetReturnValue().Set(text);
+  }
+}
+
+// run(source, name): one classic script in the page's global scope.
+void RunScript(const Args& info) {
+  v8::Isolate* iso = info.GetIsolate();
+  auto context = iso->GetCurrentContext();
+  v8::ScriptOrigin origin(info[1]);
+  v8::Local<v8::Script> script;
+  v8::Local<v8::Value> value;
+  if (v8::Script::Compile(context, info[0].As<v8::String>(), &origin).ToLocal(&script) &&
+      script->Run(context).ToLocal(&value)) {
+    info.GetReturnValue().Set(value);
+  }
+}
+
+void Microtasks(const Args& info) { info.GetIsolate()->PerformMicrotaskCheckpoint(); }
+
+void OnReject(const Args& info) {
+  HostOf(info.GetIsolate())->on_reject.Reset(info.GetIsolate(), info[0].As<v8::Function>());
+}
+
+// Reports each promise that is rejected unhandled, and again if it is handled later.
+void PromiseRejected(v8::PromiseRejectMessage message) {
+  v8::Isolate* iso = v8::Isolate::GetCurrent();
+  Host* host = HostOf(iso);
+  auto event = message.GetEvent();
+  bool handled = event == v8::kPromiseHandlerAddedAfterReject;
+  if (host->on_reject.IsEmpty() || (!handled && event != v8::kPromiseRejectWithNoHandler)) return;
+  v8::Local<v8::Value> reason = message.GetValue();
+  if (reason.IsEmpty()) reason = v8::Undefined(iso);
+  v8::Local<v8::Value> args[] = {message.GetPromise(), v8::Boolean::New(iso, handled), reason};
+  v8::TryCatch ignored(iso);
+  (void)host->on_reject.Get(iso)->Call(iso->GetCurrentContext(), v8::Undefined(iso), 3, args);
+}
+
+// Terminates JavaScript at the deadline or when the heap is nearly full.
+class Watchdog {
+ public:
+  Watchdog(v8::Isolate* iso, uint64_t ms) : iso_(iso), thread_([this, ms] { Watch(ms); }) {}
+  ~Watchdog() { Finish(); }
+
+  static size_t NearHeapLimit(void* self, size_t current, size_t) {
+    auto* dog = static_cast<Watchdog*>(self);
+    dog->out_of_memory_ = true;
+    dog->iso_->TerminateExecution();
+    return current + (128u << 20);  // Lent so the script can unwind.
+  }
+
+  Status Finish() {
+    {
+      std::lock_guard lock(mutex_);
+      done_ = true;
+    }
+    wake_.notify_one();
+    if (thread_.joinable()) thread_.join();
+    return out_of_memory_ ? kOutOfMemory : late_ ? kTimedOut : kDone;
+  }
+
+ private:
+  void Watch(uint64_t ms) {
+    std::unique_lock lock(mutex_);
+    auto done = [this] { return done_; };
+    if (wake_.wait_for(lock, std::chrono::milliseconds(ms), done)) return;
+    late_ = true;
+    iso_->TerminateExecution();
+    // V8 cannot interrupt native work, so a page stuck in it ends the process.
+    if (wake_.wait_for(lock, std::chrono::seconds(5), done)) return;
+    std::fputs("ichor: page scripts did not stop at their time limit\n", stderr);
+    std::_Exit(1);
+  }
+
+  v8::Isolate* iso_;
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  bool done_ = false;
+  bool late_ = false;
+  bool out_of_memory_ = false;  // Only touched by the thread that runs JavaScript.
+  std::thread thread_;  // Last, so the state it uses exists before it starts.
+};
+
+struct Text {
+  const uint8_t* data;
+  size_t len;
+  v8::MaybeLocal<v8::String> In(v8::Isolate* iso) const {
+    return Str(iso, reinterpret_cast<const char*>(data), len);
+  }
+};
+
+// web.js is one function expression. It runs the page and returns the result as a string.
+Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text expression,
+           uint64_t timeout_ms) {
+  v8::Isolate* iso = host->iso;
+  v8::TryCatch caught(iso);
+  Watchdog watchdog(iso, timeout_ms);
+  iso->AddNearHeapLimitCallback(Watchdog::NearHeapLimit, &watchdog);
+  auto native = [&](v8::FunctionCallback call) {
+    return v8::Function::New(context, call).ToLocalChecked().As<v8::Value>();
+  };
+  v8::Local<v8::String> code, page_url, wanted;
+  v8::Local<v8::Script> script;
+  v8::Local<v8::Value> main, value;
+  bool ok = web.In(iso).ToLocal(&code) && url.In(iso).ToLocal(&page_url) &&
+            expression.In(iso).ToLocal(&wanted) &&
+            v8::Script::Compile(context, code).ToLocal(&script) && script->Run(context).ToLocal(&main);
+  if (ok) {
+    v8::Local<v8::Value> args[] = {native(Dom), native(RunScript), native(Microtasks),
+                                   native(OnReject), page_url, wanted};
+    ok = main.As<v8::Function>()->Call(context, v8::Undefined(iso), 6, args).ToLocal(&value);
+  }
+  if (!ok) value = caught.Exception();
+  // String conversion can run script code, so it stays under the watchdog.
+  if (!value.IsEmpty() && !iso->IsExecutionTerminating()) {
+    v8::TryCatch conversion(iso);
+    v8::String::Utf8Value text(iso, value);
+    if (*text) ichor_live_result(host->page, Bytes(*text), text.length());
+  }
+  iso->RemoveNearHeapLimitCallback(Watchdog::NearHeapLimit, 0);
+  Status limit = watchdog.Finish();
+  return limit != kDone ? limit : ok ? kDone : kThrew;
+}
+
+}  // namespace
+
+extern "C" int32_t ichor_v8_run(const uint8_t* web, size_t web_len, const uint8_t* url, size_t url_len,
+                                const uint8_t* expression, size_t expression_len, uint64_t page,
+                                uint64_t timeout_ms) {
+  StartV8();
+  std::unique_ptr<v8::ArrayBuffer::Allocator> buffers(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+  v8::Isolate::CreateParams params;
+  params.array_buffer_allocator = buffers.get();
+  params.constraints.ConfigureDefaultsFromHeapSize(0, kHeapBytes);
+  v8::Isolate* iso = v8::Isolate::New(params);
+  if (iso == nullptr) return kFailed;
+  Status status;
+  {
+    v8::Isolate::Scope isolate_scope(iso);
+    v8::HandleScope handles(iso);
+    Host host{iso, page};
+    iso->SetData(0, &host);
+    iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    iso->SetPromiseRejectCallback(PromiseRejected);
+    v8::Local<v8::Context> context = v8::Context::New(iso);
+    v8::Context::Scope context_scope(context);
+    status = Run(&host, context, {web, web_len}, {url, url_len}, {expression, expression_len}, timeout_ms);
+  }
+  iso->Dispose();
+  return status;
+}

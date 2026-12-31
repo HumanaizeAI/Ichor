@@ -1,0 +1,276 @@
+namespace ichor
+
+// The page store that the CDP and WebDriver servers share. Every page is static: no script runs.
+
+priv const BROWSER_MAX_TABS: u64 = 64
+priv const BROWSER_MAX_HISTORY: u64 = 50
+priv const BROWSER_BLANK: str = "<!DOCTYPE html>\n<html><head></head><body></body></html>"
+priv const BROWSER_NO_PAGE: str = "page was closed"
+
+/// One loaded document. `tree` is parsed from `html`, so it always has html, head and body.
+/// Node ids are `base` plus an index, and no two documents share a base, so an old id never resolves.
+priv struct BrowserDoc {
+    url: str
+    kind: str
+    title: str
+    /// The HTTP status, or 0 for a page that did not come from the network.
+    status: u16
+    /// The decoded body size.
+    bytes: u64
+    html: str
+    tree: html.Tree
+    loader: str
+    base: u64 = 0
+}
+
+priv struct BrowserEntry {
+    id: u64
+    url: str
+    title: str
+}
+
+priv struct BrowserTab {
+    id: str
+    context: str
+    doc: BrowserDoc
+    history: Vec<BrowserEntry>
+    at: u64 = 0
+}
+
+/// `owner` is the CDP connection whose end disposes of the context, or 0.
+priv struct BrowserContext {
+    id: str
+    owner: u64
+}
+
+priv struct BrowserState {
+    default_context: str
+    tabs: Vec<BrowserTab> = []
+    contexts: Vec<BrowserContext> = []
+    drivers: Vec<DriverSession> = []
+    next: u64 = 1
+}
+
+@derive(Copy)
+priv enum BrowserMove { Push, Reload, Entry { id: u64 } }
+
+/// Numbers that never repeat while the server runs.
+priv fn browser_take(mut s: BrowserState, count: u64) -> u64 {
+    let first = s.next
+    s.next += count
+    first
+}
+
+priv fn browser_find(s: BrowserState, id: str) -> Option<u64> {
+    s.tabs.find_index(|t| t.id == id)
+}
+
+priv fn browser_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    loop {
+        if (try std.sys.Random.bytes(16)) is .Ok(bytes) { return std.text.ascii_upper_str(std.enc.hex_str(bytes)) }
+        // A weak id could name someone else's page, so wait for the random source instead.
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Turns a response into a document. Other text is wrapped the way browsers show it.
+priv fn browser_doc(page: Page, loader: str) -> Result<BrowserDoc, str> {
+    let kind = std.text.ascii_lower_str((page.content_type.split(";"))[0]).trim()
+    let markup = kind.is_empty() || kind.contains("html") || kind.contains("xml")
+    if !markup && !kind.starts_with("text/") && !kind.contains("json") && !kind.contains("javascript") {
+        return .Err("page is not text")
+    }
+    let source = match decode(page.body, page.content_type) {
+        .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
+        .Err(reason) => return .Err(reason.clone()),
+    }
+    let output = render(source, page.url, "html") catch { e => return .Err("HTML parse failed: $e") }
+    let tree = html.parse(output) catch { e => return .Err("HTML parse failed: $e") }
+    let title = std.text.join(std.text.split_whitespace((tree.title() ?? "").to_owned()), " ")
+    .Ok(BrowserDoc {
+        url: page.url.clone(), kind: if kind.is_empty() { "text/html" } else { kind }, title, status: page.status, bytes: page.body.len(), html: output, tree, loader: loader.clone(),
+    })
+}
+
+/// Reads a `data:` URL without touching the network. A `#` starts the fragment, as in any URL.
+priv fn browser_data(url: str) -> Result<Page, str> {
+    let end = url.find("#") catch { NotFound => url.len() }
+    let comma = url.find(",") catch { NotFound => url.len() }
+    if comma >= end { return .Err("invalid data URL") }
+    if end - comma > MAX_PAGE_BYTES { return .Err("data URL exceeds 8 MiB") }
+    let kind = url[5..comma].trim()
+    let body: Vec<u8> = []
+    let at = comma + 1
+    while at < end {
+        let b = url.byte(at)
+        at += 1
+        if b == '%' && at + 1 < end {
+            match (std.enc.hex_nibble(url.byte(at)), std.enc.hex_nibble(url.byte(at + 1))) {
+                (.Some(high), .Some(low)) => {
+                    b = high * 16 + low
+                    at += 2
+                },
+                _ => (),
+            }
+        }
+        body.push(b)
+    }
+    if std.text.ascii_lower_str(kind).ends_with(";base64") {
+        kind = kind[0..kind.len() - 7].trim()
+        body.retain(|b| !std.text.is_ascii_space(b))
+        body = std.enc.base64_decode_vec(body, .Standard) catch { std.Malformed { .. } => return .Err("invalid data URL") }
+    }
+    if kind.is_empty() || kind.starts_with(";") { kind = "text/plain$kind" }
+    .Ok(Page { url: url.clone(), content_type: kind, body })
+}
+
+priv fn browser_data_test(url: str) -> str {
+    match browser_data(url) {
+        .Ok(page) => "${page.content_type}|${std.text.from_utf8(page.body) ?? "binary"}",
+        .Err(reason) => reason.clone(),
+    }
+}
+
+test "data URLs decode percent and base64 bodies and never reach the network" {
+    for (url, want) in [
+        ("data:text/html,<title>Ichor</title><h1>Ready</h1>", "text/html|<title>Ichor</title><h1>Ready</h1>"),
+        ("DATA:text/html;charset=utf-8,%3Cp%3Ecaf%C3%A9#x,y", "text/html;charset=utf-8|<p>café"),
+        ("data:text/html;base64,PHA+ b2s8L3A+", "text/html|<p>ok</p>"),
+        ("data:,50%,%zz", "text/plain|50%,%zz"), ("data:;charset=utf-8,a", "text/plain;charset=utf-8|a"),
+        ("data:text/html", "invalid data URL"), ("data:text/html#,a", "invalid data URL"), ("data:text/html;base64,***", "invalid data URL"),
+    ] {
+        assert browser_data_test(url) == want
+    }
+}
+
+priv fn browser_fetch(url: str, allow_private: bool, timeout: u64) -> Result<BrowserDoc, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let loader = browser_id()
+    if url == "about:blank" {
+        return browser_doc(Page { url: "about:blank", content_type: "text/html", body: std.bytes.of_str(BROWSER_BLANK) }, loader)
+    }
+    if url.len() > 5 && std.text.eq_ignore_ascii_case(url[0..5], "data:") {
+        return match browser_data(url) {
+            .Ok(page) => browser_doc(page, loader),
+            .Err(reason) => .Err(reason.clone()),
+        }
+    }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return .Err("invalid HTTP or HTTPS URL") }
+    match fetch_url(parsed.href(), allow_private, "ichor/0.1.0", timeout) {
+        .Ok(page) => browser_doc(page, loader),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// Opens a tab once its first page has loaded, so a failed load leaves nothing behind.
+priv fn browser_open(store: view std.sync.Mutex<BrowserState>, url: str, context: str, allow_private: bool, timeout: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let id = browser_id()
+    match move browser_fetch(url, allow_private, timeout) {
+        .Err(reason) => .Err(reason),
+        .Ok(doc) => {
+            let slot = Option.Some(move doc)
+            store.with(|mut s: BrowserState| -> Result<str, str> {
+                if s.tabs.len() >= BROWSER_MAX_TABS { return .Err("too many open pages (limit 64)") }
+                let .Some(fresh) = slot.take() else { return .Err(BROWSER_NO_PAGE) }
+                fresh.base = browser_take(mut s, fresh.tree.nodes().len() * 2 + 1)
+                let entry = BrowserEntry { id: browser_take(mut s, 1), url: fresh.url.clone(), title: fresh.title.clone() }
+                let owner = if context.is_empty() { s.default_context.clone() } else { context.clone() }
+                s.tabs.push(BrowserTab { id: id.clone(), context: owner, doc: fresh, history: [entry] })
+                .Ok(id.clone())
+            })
+        },
+    }
+}
+
+/// Loads `url` without holding the store, then commits it. A failed load keeps the current page.
+priv fn browser_go(store: view std.sync.Mutex<BrowserState>, tab: str, url: str, how: BrowserMove, allow_private: bool, timeout: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match move browser_fetch(url, allow_private, timeout) {
+        .Err(reason) => .Err(reason),
+        .Ok(doc) => {
+            let slot = Option.Some(move doc)
+            store.with(|mut s: BrowserState| -> Result<str, str> {
+                let .Some(i) = browser_find(s, tab) else { return .Err(BROWSER_NO_PAGE) }
+                let .Some(fresh) = slot.take() else { return .Err(BROWSER_NO_PAGE) }
+                fresh.base = browser_take(mut s, fresh.tree.nodes().len() * 2 + 1)
+                let loader = fresh.loader.clone()
+                let id = browser_take(mut s, 1)
+                browser_commit(mut s.tabs[i], move fresh, how, id)
+                .Ok(loader)
+            })
+        },
+    }
+}
+
+priv fn browser_commit(mut tab: BrowserTab, move doc: BrowserDoc, how: BrowserMove, id: u64) {
+    match how {
+        .Push => {
+            tab.history.truncate(tab.at + 1)
+            if tab.history.len() == BROWSER_MAX_HISTORY { let _ = tab.history.remove(0) ?? return }
+            tab.history.push(BrowserEntry { id, url: doc.url.clone(), title: doc.title.clone() })
+            tab.at = tab.history.len() - 1
+        },
+        .Reload => {},
+        .Entry { id: wanted } => {
+            if tab.history.find_index(|e| e.id == wanted) is .Some(at) { tab.at = at }
+        },
+    }
+    tab.doc = move doc
+}
+
+/// The entry `step` places from the current one, as its URL and move.
+priv fn browser_step(tab: BrowserTab, back: bool) -> Option<(str, BrowserMove)> {
+    if back && tab.at == 0 { return .None }
+    let at = if back { tab.at - 1 } else { tab.at + 1 }
+    if at >= tab.history.len() { return .None }
+    .Some((tab.history[at].url.clone(), .Entry { id: tab.history[at].id }))
+}
+
+/// Visible text with collapsed spaces and one line per block. CSS is not applied.
+priv fn browser_text(mut out: str, tree: html.Tree, id: u64) {
+    let node: view html.Node = tree.nodes()[id]
+    let tag: view str = node.tag
+    if tag is "head" | "script" | "style" | "noscript" | "template" { return }
+    let block = tag is "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr" | "br" | "hr" |
+        "blockquote" | "pre" | "section" | "article" | "main" | "nav" | "header" | "footer" | "aside" | "figure" |
+        "figcaption" | "table" | "dl" | "dt" | "dd" | "ul" | "ol" | "form"
+    if block { browser_newline(mut out) }
+    if !node.text.is_empty() {
+        let words = std.text.join(std.text.split_whitespace(node.text), " ")
+        let gap = std.text.is_ascii_space(node.text.byte(0)) || words.is_empty()
+        if gap && !out.is_empty() && !out.ends_with("\n") && !out.ends_with(" ") { out.push(" ") }
+        out.push(words)
+        if !words.is_empty() && std.text.is_ascii_space(node.text.byte(node.text.len() - 1)) { out.push(" ") }
+    }
+    for child in tree.children(id) { browser_text(mut out, tree, child) }
+    if block { browser_newline(mut out) }
+}
+
+priv fn browser_newline(mut out: str) {
+    if out.ends_with(" ") { out = out.trim_end() }
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+}
+
+priv fn browser_outer(doc: BrowserDoc, id: u64) -> str {
+    if id == 0 { return doc.html.clone() }
+    let out = ""
+    write_node(mut out, doc.tree, id)
+    out
+}
+
+/// Elements below `scope` that match, in document order.
+priv fn browser_query(tree: html.Tree, scope: u64, selector: str) -> Result<Vec<u64>, str> {
+    let found = select_nodes(tree, selector)?
+    if scope == 0 { return .Ok(found) }
+    let below: Vec<bool> = Vec.filled(tree.nodes().len(), false)
+    tree.walk(scope) { id => below[id] = id != scope }
+    .Ok(found.filter(|id| below[id]))
+}
+
+test "text collapses spaces, separates blocks and leaves out scripts" {
+    let tree = html.parse("<div>One  <b>two</b>\n three<p>Four</p><script>no()</script>five</div>")?
+    let out = ""
+    browser_text(mut out, tree, 0)
+    assert out.trim() == "One two three\nFour\nfive"
+}

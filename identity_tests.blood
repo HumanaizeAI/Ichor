@@ -1,0 +1,13 @@
+namespace ichor
+
+test "identity names cannot form paths or options" {
+    for name in ["foo", "Foo_2-b"] { assert identity_name_ok(name) }
+    for name in ["", ".", "..", "../foo", "a/b", "a.b", "-foo", "a b", "é", "a\n"] { assert !identity_name_ok(name) }
+    assert identity_name_ok("a".repeat(64))
+    assert !identity_name_ok("a".repeat(65))
+}
+
+test "identity user agents stay safe as a header" {
+    assert identity_agent_ok("Mozilla/5.0 (X11) ichor/0.1.0")
+    for agent in ["", "  ", "a\r\nCookie: b", "a\tb", "é"] { assert !identity_agent_ok(agent) }
+}

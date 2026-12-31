@@ -1,0 +1,280 @@
+namespace ichor
+
+// The loopback server: HTTP discovery, and the Chrome DevTools Protocol over WebSocket for static pages.
+// Clients on one connection see each other's events. Clients on separate connections share pages but not events.
+
+priv const SERVE_WORKERS: u64 = 48
+priv const SERVE_MAX_MESSAGE: u64 = 4 * 1024 * 1024
+priv const SERVE_IDLE: u64 = 60_000_000_000
+priv const SERVE_WRITE: u64 = 30_000_000_000
+priv const CDP_TIMEOUT: u64 = 30
+priv const CDP_NO_SCRIPT: str = "JavaScript is not supported"
+
+priv struct ServeConfig {
+    port: u16
+    allow_private: bool
+    webdriver: bool
+    browser: str
+}
+
+/// `status` and `body` of one JSON reply.
+priv struct ServeReply {
+    status: u16
+    body: str
+}
+
+/// Browsers send Host and Origin on requests that a web page starts. Only local names pass, which stops
+/// DNS rebinding, and any Origin is refused, which stops pages from driving the server.
+priv fn serve_local(host: Option<str>, origin: Option<str>) -> bool {
+    if origin is .Some(_) { return false }
+    let .Some(raw) = host else { return false }
+    let text = std.text.ascii_lower_str(raw.trim())
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if text == name { return true }
+        if text.starts_with("$name:") {
+            let port = std.num.parse_u64(text[name.len() + 1..text.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+            return port <= 65535
+        }
+    }
+    false
+}
+
+test "only loopback hosts without an origin are served" {
+    for host in ["localhost", "LOCALHOST:9222", "127.0.0.1:1", "[::1]:9222"] { assert serve_local(.Some(host.clone()), .None) }
+    for host in ["", "evil.test", "localhost.evil.test", "127.0.0.1.evil.test:80", "localhost:", "localhost:x", "localhost:70000", "0.0.0.0", "user@localhost"] {
+        assert !serve_local(.Some(host.clone()), .None)
+    }
+    assert !serve_local(.None, .None)
+    assert !serve_local(.Some("localhost"), .Some("http://localhost"))
+    assert !serve_local(.Some("localhost"), .Some("null"))
+}
+
+/// Serves CDP, or WebDriver, on 127.0.0.1 until the process ends. Returns 1 when it cannot listen.
+pub fn serve_main(port: u16, allow_private: bool, webdriver: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.tasks.Tasks } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let actual = std.sys.Net.local_port(listener)?
+        let config = ServeConfig { port: actual, allow_private, webdriver, browser: browser_id() }
+        let store = std.sync.Mutex.new(BrowserState { default_context: browser_id() })
+        if webdriver {
+            std.sys.Stdio.eprintln("WebDriver listening on http://127.0.0.1:$actual")
+        } else {
+            let _ = browser_open(store, "about:blank", "", false, CDP_TIMEOUT)
+            std.sys.Stdio.eprintln("DevTools listening on ws://127.0.0.1:$actual/devtools/browser/${config.browser}")
+        }
+        // One connection per worker, which also bounds how many clients can connect at once.
+        std.tasks.for_n_unordered(SERVE_WORKERS, SERVE_WORKERS, |worker| serve_worker(listener, store, config, worker + 1))
+        let _ = std.sync.Mutex.into_inner(move store)
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ichor: cannot listen on 127.0.0.1:$port ($kind)")
+            1
+        },
+    }
+}
+
+priv fn serve_worker(listener: std.os.Fd, store: view std.sync.Mutex<BrowserState>, config: ServeConfig, worker: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    while !std.tasks.scope_cancelled() {
+        let accepted = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Ok(fd) => {
+                let opened = try http.Socket.from_fd(move fd)
+                if move opened is .Ok(socket) {
+                    // A failed read or write only means that this client is gone.
+                    let served: Option<()> = try serve_client(mut socket, store, config, worker)
+                    if served is .None { socket.close_before(0) } else { socket.close() }
+                }
+            },
+            // Out of descriptors, for example. Wait for other clients to leave.
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+}
+
+priv fn serve_deadline(ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ns }
+
+/// Sends a short plain-text error. The caller then closes the connection.
+priv fn serve_refuse(mut socket: http.Socket, status: u16, text: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { std.sys.IoError, tls.Error } {
+    let tx = std.bytes.Bytes.new()
+    http.write_response(mut tx, http.Response.text(status, text.clone()), http.date_header(std.sys.Clock.wall()), true, .Full)
+    socket.write_all(tx.view_of(), serve_deadline(SERVE_WRITE))?
+}
+
+/// Answers HTTP requests on one connection until it closes, idles out or becomes a WebSocket.
+priv fn serve_client(mut socket: http.Socket, store: view std.sync.Mutex<BrowserState>, config: ServeConfig, worker: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError, tls.Error } {
+    let limits = http.ConnLimits { max_head: 16384, max_headers: 64, max_body: SERVE_MAX_MESSAGE }
+    let rx = std.bytes.Bytes.new()
+    while true {
+        let scan: u64 = 0
+        let deadline = serve_deadline(SERVE_IDLE)
+        let refused: u16 = 0
+        let wire: Option<http.WireRequest> = .None
+        while true {
+            match http.next_request_with_limits(rx.view_of(), mut scan, limits) {
+                .Whole { req } => {
+                    wire = .Some(req)
+                    break
+                },
+                .More => { if socket.read(mut rx, 65536, deadline)? == 0 { return } },
+                .Refused { status, .. } => {
+                    refused = status
+                    break
+                },
+            }
+        }
+        let .Some(found) = wire else { return serve_refuse(mut socket, refused, "request refused\n")? }
+        let end = found.body.off.to_u64() + found.body.len.to_u64()
+        let request = http.Request.from_wire(found, rx.clone())
+        rx.consume(end)
+        if !serve_local(request.header("Host"), request.header("Origin")) {
+            return serve_refuse(mut socket, 403, "Host or Origin is not allowed\n")?
+        }
+        let path = std.text.from_utf8_slice(request.path()) catch {
+            std.Malformed { .. } => return serve_refuse(mut socket, 400, "path is not UTF-8\n")?,
+        }
+        let method = http.method_name(request.method())
+        if !config.webdriver && path.starts_with("/devtools/") {
+            return serve_upgrade(mut socket, move rx, request, path, store, config, worker)?
+        }
+        let reply = if config.webdriver {
+            driver_request(store, config, method, path, request.body_bytes())
+        } else {
+            cdp_discovery(store, config, method, path, request)
+        }
+        let keep = found.head.keep_alive
+        let response = http.Response.text(reply.status, reply.body.clone())
+            .with_content_type("application/json; charset=utf-8").with_header("Cache-Control", "no-cache")
+        let tx = std.bytes.Bytes.new()
+        http.write_response(mut tx, move response, http.date_header(std.sys.Clock.wall()), !keep, if method == "HEAD" { .HeadOnly } else { .Full })
+        socket.write_all(tx.view_of(), serve_deadline(SERVE_WRITE))?
+        if !keep { return }
+    }
+}
+
+priv fn cdp_json(text: str) -> str { std.json.encode(text) }
+
+priv fn cdp_refusal(status: u16, text: str) -> ServeReply { ServeReply { status, body: "{\"error\":${cdp_json(text)}}" } }
+
+priv fn cdp_listing(tab: BrowserTab, host: str) -> str {
+    let path = "$host/devtools/page/${tab.id}"
+    "{\"description\":\"\",\"id\":\"${tab.id}\",\"title\":${cdp_json(tab.doc.title)},\"type\":\"page\",\"url\":${cdp_json(tab.doc.url)},\"webSocketDebuggerUrl\":${cdp_json("ws://$path")}}"
+}
+
+priv fn cdp_discovery(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, method: str, path: str, request: http.Request) -> ServeReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let host = request.header("Host") ?? "127.0.0.1:${config.port}"
+    let trimmed = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let read = method == "GET" || method == "HEAD"
+    match trimmed {
+        "/json/version" => {
+            if !read { return cdp_refusal(405, "use GET") }
+            ServeReply { status: 200, body: "{\"Browser\":\"Ichor/0.1.0\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"ichor/0.1.0\",\"webSocketDebuggerUrl\":${cdp_json("ws://$host/devtools/browser/${config.browser}")}}" }
+        },
+        "/json" | "/json/list" => {
+            if !read { return cdp_refusal(405, "use GET") }
+            let rows = store.with(|mut s: BrowserState| -> Vec<str> { s.tabs.map(|t| cdp_listing(t, host)) })
+            ServeReply { status: 200, body: "[${std.text.join(rows, ",")}]" }
+        },
+        "/json/new" => {
+            if method != "PUT" { return cdp_refusal(405, "use PUT") }
+            let raw = std.text.from_utf8_slice(request.query()) catch { std.Malformed { .. } => return cdp_refusal(400, "invalid URL") }
+            let url = ""
+            std.url.decode_component(raw, mut url) catch { std.Malformed { .. } => return cdp_refusal(400, "invalid URL") }
+            match browser_open(store, if url.is_empty() { "about:blank" } else { url }, "", config.allow_private, CDP_TIMEOUT) {
+                .Err(reason) => cdp_refusal(500, reason),
+                .Ok(id) => {
+                    let row = store.with(|mut s: BrowserState| -> str { if browser_find(s, id) is .Some(i) { cdp_listing(s.tabs[i], host) } else { "{}" } })
+                    ServeReply { status: 200, body: row }
+                },
+            }
+        },
+        _ => {
+            if trimmed.starts_with("/json/close/") || trimmed.starts_with("/json/activate/") {
+                if !read { return cdp_refusal(405, "use GET") }
+                let close = trimmed.starts_with("/json/close/")
+                let id = trimmed[(if close { 12u64 } else { 15u64 })..trimmed.len()].clone()
+                let found = store.with(|mut s: BrowserState| -> bool {
+                    let .Some(i) = browser_find(s, id) else { return false }
+                    if close { let _ = s.tabs.remove(i) ?? return false }
+                    true
+                })
+                if found { return ServeReply { status: 200, body: "{}" } }
+                return cdp_refusal(404, "no such target")
+            }
+            cdp_refusal(404, "not found")
+        },
+    }
+}
+
+priv fn serve_upgrade(mut socket: http.Socket, move rx: std.bytes.Bytes, request: http.Request, path: str, store: view std.sync.Mutex<BrowserState>, config: ServeConfig, worker: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError, tls.Error } {
+    let page = if path.starts_with("/devtools/page/") { path[15..path.len()].clone() } else { "" }
+    let known = if page.is_empty() {
+        path == "/devtools/browser/${config.browser}" || path == "/devtools/browser"
+    } else {
+        store.with(|mut s: BrowserState| -> bool { browser_find(s, page) is .Some(_) })
+    }
+    let upgrade = std.text.ascii_lower_str(request.header("Upgrade") ?? "") == "websocket" && request.head().is_upgrade() &&
+        (request.header("Sec-WebSocket-Version") ?? "") == "13" && http.method_name(request.method()) == "GET"
+    let key = request.header("Sec-WebSocket-Key") ?? ""
+    let tx = std.bytes.Bytes.new()
+    if !known { return serve_refuse(mut socket, 404, "no such target\n")? }
+    if !upgrade || !http.write_websocket_upgrade(mut tx, key, "", http.date_header(std.sys.Clock.wall())) {
+        return serve_refuse(mut socket, 400, "expected a WebSocket upgrade\n")?
+    }
+    socket.write_all(tx.view_of(), serve_deadline(SERVE_WRITE))?
+    let c = CdpClient { owner: worker, allow_private: config.allow_private, sessions: [CdpSession { id: "", target: page }] }
+    defer cdp_release(store, worker)
+    cdp_socket(mut socket, move rx, store, mut c)?
+}
+
+/// Reads frames until either side closes. The close code tells the client which limit it broke.
+priv fn cdp_socket(mut socket: http.Socket, move rx: std.bytes.Bytes, store: view std.sync.Mutex<BrowserState>, mut c: CdpClient)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError, tls.Error } {
+    let message: Vec<u8> = []
+    let partial = false
+    let code: u16 = 0
+    while code == 0 {
+        match http.ws_decode_frame(rx.view_of(), SERVE_MAX_MESSAGE) {
+            .Incomplete => { if socket.read(mut rx, 65536, std.u64.MAX)? == 0 { return } },
+            .Malformed => { code = 1002 },
+            .TooLarge { .. } => { code = 1009 },
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if !frame.masked { code = 1002; break }
+                match frame.opcode {
+                    0x8 => { code = 1000 },
+                    0x9 => {
+                        let pong = http.ws_encode_frame(true, 0xa, frame.payload, .None)
+                        socket.write_all(pong.view_of(), serve_deadline(SERVE_WRITE))?
+                    },
+                    0xa => (),
+                    0x2 => { code = 1003 },
+                    _ => {
+                        if partial != (frame.opcode == 0) { code = 1002; break }
+                        if message.len() + frame.payload.len() > SERVE_MAX_MESSAGE { code = 1009; break }
+                        message.push_bytes(frame.payload)
+                        partial = !frame.fin
+                        if partial { continue }
+                        let text = std.text.from_utf8_slice(message) catch { std.Malformed { .. } => { code = 1007; break } }
+                        message.clear()
+                        let out = std.bytes.Bytes.new()
+                        for reply in cdp_message(store, mut c, text) { http.ws_encode_frame_into(mut out, true, 1, std.bytes.of_str(reply), .None) }
+                        socket.write_all(out.view_of(), serve_deadline(SERVE_WRITE))?
+                    },
+                }
+            },
+        }
+    }
+    let close = http.ws_encode_frame(true, 8, [(code / 256).to_u8(), (code % 256).to_u8()], .None)
+    socket.write_all(close.view_of(), serve_deadline(SERVE_WRITE))?
+}

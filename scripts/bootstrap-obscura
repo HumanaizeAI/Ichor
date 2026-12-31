@@ -1,0 +1,27 @@
+#!/bin/sh
+# Install the pinned Obscura release, the test oracle for make parity and make bench.
+set -eu
+cd "$(dirname "$0")/.."
+version=0.3.0
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) platform=aarch64-macos; sha=74a613f48712f0d2668599d71819db5087e86e23617b4f4c4fbb498d71d606c8 ;;
+    Linux-x86_64) platform=x86_64-linux; sha=ec768f4ebe0148c32985e62114397a86974691e9f0364d14b24057aab4df1bdd ;;
+    Linux-aarch64) platform=aarch64-linux; sha=36175040350220dcb4b73624b5b056aa975b6fcb4a455f1e58ace0bcf7366082 ;;
+    *) echo "No pinned Obscura $version build for this host" >&2; exit 1 ;;
+esac
+
+case "$(.tools/obscura/obscura --version 2>/dev/null || true)" in
+    "obscura $version") ;;
+    *)
+        mkdir -p .tools
+        tmp=$(mktemp -d .tools/install.XXXXXXXX)
+        trap 'rm -rf "$tmp"' EXIT
+        curl -fLsS --retry 2 "https://github.com/h4ckf0r0day/obscura/releases/download/v$version/obscura-$platform.tar.gz" -o "$tmp/obscura.tar.gz"
+        echo "$sha  $tmp/obscura.tar.gz" | shasum -a 256 -c -
+        mkdir "$tmp/dist"
+        tar -xzf "$tmp/obscura.tar.gz" -C "$tmp/dist"
+        rm -rf .tools/obscura
+        mv "$tmp/dist" .tools/obscura
+        ;;
+esac
+.tools/obscura/obscura --version

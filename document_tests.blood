@@ -81,3 +81,22 @@ test "parsed documents reject more than 262144 nodes" {
     }
     assert reason == "node limit 262144"
 }
+
+test "links and assets follow document order and skip template contents" {
+    let source = "<table><tr><td><a href='/2'>two</a></td></tr><a href='/1'>o<br>ne</a></table><template><a href='/3'>t</a><img src='/t.png'></template>"
+    assert render(source, "https://a.test/", "links")? == "https://a.test/1\tone\nhttps://a.test/2\ttwo"
+    assert render(source, "https://a.test/", "assets")? == ""
+}
+
+test "elements the parser adds do not count toward the nesting limit" {
+    assert render("<table><tr><td>".repeat(42), "", "text")? == ""
+    let reopened = ""
+    for i in 0..600 { reopened.push("<p><b id='$i'>") }
+    assert (render(reopened, "", "text") ?? "rejected") == "rejected"
+}
+
+test "reopened formatting cannot multiply a large attribute without bound" {
+    let title = "x".repeat(1_000_000)
+    let source = "<p><b title='$title'>${"<p>x".repeat(100)}"
+    assert (render(source, "", "text") ?? "rejected") == "rejected"
+}

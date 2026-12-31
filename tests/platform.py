@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Tests for live/platform.js in the opt-in live build. Run with CLI_BIN=.tools/ichor-live.
+
+Each case pairs an expression with its expected JSON. With node on PATH, the ENCODING and PARAMS
+cases also run on node's own implementations, so an expectation cannot just mirror our code.
+A failed method is added to tests/regressions.json, see scripts/gate.py.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import cli
+
+# Evaluates every case in one page. An error becomes "!" and its name.
+RUN = """JSON.stringify([%s].map(f => { try { return f() ?? null; } catch (e) { return '!' + e.name; } }))"""
+HEX = "const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join(' ');"
+BYTES = "const D = (b, o, l) => new TextDecoder(l, o).decode(new Uint8Array(b));"
+DUMP = "const P = i => new URLSearchParams(i); const S = i => P(i).toString();"
+
+ENCODING = [
+    ("hex(new TextEncoder().encode('aé€😀'))", "61 c3 a9 e2 82 ac f0 9f 98 80"),
+    ("hex(new TextEncoder().encode('\\ud800x\\udc00'))", "ef bf bd 78 ef bf bd"),
+    ("[new TextEncoder().encode().length, new TextEncoder().encode(undefined).length, new TextEncoder().encode(null).length]", [0, 0, 4]),
+    ("{ const b = new Uint8Array(5); const r = new TextEncoder().encodeInto('é😀', b); return [r.read, r.written, hex(b)]; }", [1, 2, "c3 a9 00 00 00"]),
+    ("{ const b = new Uint8Array(6); const r = new TextEncoder().encodeInto('é😀z', b); return [r.read, r.written]; }", [3, 6]),
+    ("new TextEncoder().encodeInto('a', new Uint16Array(4))", "!TypeError"),
+    ("[new TextEncoder().encoding, new TextDecoder(' UTF8\\n').encoding, new TextDecoder('unicode-1-1-utf-8').encoding]", ["utf-8"] * 3),
+    ("new TextDecoder('nope')", "!RangeError"),
+    ("D([0x61, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80])", "aé€😀"),
+    # One replacement for each maximal prefix of a valid character.
+    ("D([0xf0, 0x9f, 0x98, 0x61])", "\ufffda"),
+    ("D([0xc0, 0x80, 0xe0, 0x80, 0x80])", "\ufffd" * 5),
+    ("D([0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80, 0xff])", "\ufffd" * 8),
+    ("D([0xe2, 0x82])", "\ufffd"),
+    ("D([0xe2, 0x82], { fatal: true })", "!TypeError"),
+    ("D([0x80], { fatal: true })", "!TypeError"),
+    ("[D([0xef, 0xbb, 0xbf, 0x61]).length, D([0xef, 0xbb, 0xbf, 0x61], { ignoreBOM: true }).length, D([0x61, 0xef, 0xbb, 0xbf]).length]", [1, 2, 2]),
+    ("{ const d = new TextDecoder(); const s = b => d.decode(new Uint8Array(b), { stream: true }); return [s([0xef, 0xbb]), s([0xbf, 0xf0, 0x9f]), s([0x98]), s([0x80, 0xe2]), d.decode(), d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x62]))]; }",
+     ["", "", "", "😀", "\ufffd", "b"]),
+    ("{ const b = new Uint8Array([120, 121, 122, 0]); const d = new TextDecoder(); return [d.decode(b.buffer), d.decode(new DataView(b.buffer, 1, 2)), d.decode()]; }", ["xyz\0", "yz", ""]),
+    ("new TextDecoder().decode('text')", "!TypeError"),
+    ("new TextDecoder().decode(null)", "!TypeError"),
+    ("{ const s = 'é😀x'.repeat(20000); return new TextDecoder().decode(new TextEncoder().encode(s)) === s; }", True),
+    ("['', 'a', 'ab', 'abc', '\\0\\xff\\xfe'].map(btoa)", ["", "YQ==", "YWI=", "YWJj", "AP/+"]),
+    ("['', 'YQ==', 'YQ', ' Y W I = ', 'YWJj', 'YR=='].map(atob)", ["", "a", "a", "ab", "abc", "a"]),
+    ("atob('AP/+') === '\\0\\xff\\xfe'", True),
+    ("btoa('€')", "!InvalidCharacterError"),
+    *[(f"atob({bad!r})", "!InvalidCharacterError") for bad in ("Y", "YQ=", "YQ===", "Y=Q=", "YWJj=", "Y-_x", "=")],
+    ("btoa()", "!TypeError"),
+    ("[btoa(null), atob(btoa(undefined))]", ["bnVsbA==", "undefined"]),
+]
+PARAMS = [
+    ("[...P('?a=1&b=%C3%A9+x&&a&=z&c=1=2')]", [["a", "1"], ["b", "é x"], ["a", ""], ["", "z"], ["c", "1=2"]]),
+    ("[...P('a=%zz%4&b=%ff%41&??c=%EF%BB%BF')]", [["a", "%zz%4"], ["b", "\ufffdA"], ["??c", "\ufeff"]]),
+    ("S([['a b', \"!'()~*-._\"], ['é', '&=+%/']])", "a+b=%21%27%28%29%7E*-._&%C3%A9=%26%3D%2B%25%2F"),
+    ("[S(), S(''), S('?'), S(5), S({ b: 1, a: null }), S(P('x=1&x=2')), S(new Map([['k', 'v']]))]",
+     ["", "", "", "5=", "b=1&a=null", "x=1&x=2", "k=v"]),
+    ("S([['a', '\\ud800']])", "a=%EF%BF%BD"),
+    ("S([['a']])", "!TypeError"),
+    ("S(['ab'])", "!TypeError"),
+    ("S([5])", "!TypeError"),
+    ("{ const p = P('a=1&b=2&a=3&a=4'); p.set('a', 9); p.append('c', 5); p.set('d', 6); return p + ''; }", "a=9&b=2&c=5&d=6"),
+    ("{ const p = P('a=1&a=2&b=3'); return [p.get('a'), p.get('z'), p.getAll('a'), p.has('a', '2'), p.has('a', '9'), p.has('a', undefined), p.size]; }",
+     ["1", None, ["1", "2"], True, False, True, 3]),
+    ("{ const p = P('a=1&a=2&b=3'); p.delete('a', 2); const one = p + ''; p.delete('a'); return [one, p + '']; }", ["a=1&b=3", "b=3"]),
+    ("{ const p = P('z=1&\\u{1f600}=2&\\uffff=3&a=4&z=0'); p.sort(); return [...p.values()]; }", ["4", "1", "0", "2", "3"]),
+    ("{ const p = P('a=1&b=2&c=3'), seen = []; for (const [k] of p) { seen.push(k); if (k === 'a') p.delete('a'); } return seen; }", ["a", "c"]),
+    ("{ const p = P('a=1'), seen = []; p.forEach(function (v, k, q) { seen.push(v, k, q === p, this.x); }, { x: 7 }); return seen; }", ["1", "a", True, 7]),
+    ("P('a=1').get()", "!TypeError"),
+    ("P('a=1').append('a')", "!TypeError"),
+    ("URLSearchParams('a')", "!TypeError"),
+    ("URLSearchParams.prototype.keys.call({})", "!TypeError"),
+    ("[P()[Symbol.iterator] === P().entries, `${P()[Symbol.toStringTag]}`, `${P().keys()}`, [...P('a=1&b').keys()]]",
+     [True, "URLSearchParams", "[object URLSearchParams Iterator]", ["a", "b"]]),
+]
+# Web IDL turns null into text, as Chromium does. Node treats it as a missing argument.
+PARAMS_NOT_NODE = [("S(null)", "null=")]
+# Key order is up to the browser. Ours is insertion order.
+STORAGE = [
+    ("[localStorage.length, localStorage.getItem('x'), localStorage.x, localStorage.key(0)]", [0, None, None, None]),
+    ("{ localStorage.setItem('n', 5); localStorage.b = null; localStorage['é'] = 'z'; return [localStorage.n, localStorage.getItem('b'), localStorage.length, Object.keys(localStorage), JSON.stringify(localStorage)]; }",
+     ["5", "null", 3, ["n", "b", "é"], '{"n":"5","b":"null","é":"z"}']),
+    ("[localStorage.key(1), localStorage.key(9), 'n' in localStorage, 'q' in localStorage, sessionStorage.length]", ["b", None, True, False, 0]),
+    ("{ sessionStorage.setItem('n', 'other'); delete localStorage.n; localStorage.removeItem('q'); return [localStorage.getItem('n'), localStorage.length, sessionStorage.n]; }", [None, 2, "other"]),
+    ("{ localStorage.setItem('getItem', 'x'); const r = [typeof localStorage.getItem, localStorage.getItem('getItem'), Object.keys(localStorage)]; localStorage.removeItem('getItem'); return r; }",
+     ["function", "x", ["b", "é"]]),
+    ("{ localStorage.clear(); return [localStorage.length, sessionStorage.length]; }", [0, 1]),
+    ("{ localStorage.setItem('a', 'x'.repeat(5 * 1024 * 1024 - 1)); return localStorage.length; }", 1),
+    ("localStorage.setItem('b', '')", "!QuotaExceededError"),
+    ("localStorage.a += 'x'", "!QuotaExceededError"),
+    ("{ const n = localStorage.a.length; localStorage.a = 'y'; localStorage.b = 'ok'; sessionStorage.c = 'ok'; return [n, localStorage.a, localStorage.b]; }", [5 * 1024 * 1024 - 1, "y", "ok"]),
+    ("localStorage.setItem('a')", "!TypeError"),
+    ("new Storage()", "!TypeError"),
+    ("Storage.prototype.getItem.call({}, 'a')", "!TypeError"),
+    ("[localStorage instanceof Storage, `${localStorage}`, localStorage === window.localStorage, localStorage === sessionStorage]", [True, "[object Storage]", True, False]),
+]
+
+
+def script(cases):
+    return HEX + BYTES + DUMP + RUN % ",".join(
+        "() => " + (code if code.startswith("{ ") else f"({code})") for code, _ in cases)
+
+
+class PlatformTests(unittest.TestCase):
+    maxDiff = None
+
+    def evaluate(self, expression, page="<p>page</p>"):
+        with tempfile.TemporaryDirectory() as home:
+            run = subprocess.run([str(cli.BINARY), "fetch", "--trusted-scripts", "--eval", expression, "-"],
+                                 input=page.encode(), capture_output=True, cwd=home, timeout=60,
+                                 env={"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": home})
+        self.assertEqual((run.returncode, run.stderr.decode()), (0, ""))
+        return json.loads(run.stdout)
+
+    def check(self, cases, got):
+        self.assertEqual(len(got), len(cases))
+        for (code, want), value in zip(cases, got):
+            with self.subTest(code=code):
+                self.assertEqual(value, want)
+
+    def test_encoding(self):
+        self.check(ENCODING, self.evaluate(script(ENCODING)))
+
+    def test_url_search_params(self):
+        cases = PARAMS + PARAMS_NOT_NODE
+        self.check(cases, self.evaluate(script(cases)))
+
+    def test_storage(self):
+        self.check(STORAGE, self.evaluate(script(STORAGE)))
+
+    def test_expectations_match_node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH")
+        for cases in (ENCODING, PARAMS):
+            run = subprocess.run([node, "-p", script(cases)], capture_output=True, text=True, timeout=60, check=True)
+            self.check(cases, json.loads(run.stdout))
+
+    def test_page_scripts_share_storage_with_the_expression_only(self):
+        page = "<script>localStorage.seen = (localStorage.seen ?? '') + new URLSearchParams('q=%41').get('q');</script>"
+        for _ in range(2):  # A second page starts empty.
+            self.assertEqual(self.evaluate("JSON.stringify(localStorage)", page), {"seen": "A"})
+
+    def test_globals_have_web_attributes(self):
+        names = ["URLSearchParams", "TextEncoder", "TextDecoder", "Storage", "atob", "btoa", "localStorage", "sessionStorage"]
+        got = self.evaluate("JSON.stringify(%s.map(n => { const d = Object.getOwnPropertyDescriptor(window, n);"
+                            "return [d.enumerable, d.configurable, 'value' in d]; }))" % json.dumps(names))
+        self.assertEqual(got, [[False, True, True]] * 4 + [[True, True, True]] * 2 + [[True, True, False]] * 2)
+
+
+def main():
+    if not os.access(cli.BINARY, os.X_OK):
+        sys.exit(f"not an executable: {cli.BINARY}")
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PlatformTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    failed = set()
+    for test, _ in result.failures + result.errors:
+        test = getattr(test, "test_case", test)  # A subTest failure belongs to its method.
+        if isinstance(test, unittest.TestCase):
+            failed.add(f"{type(test).__name__}.{test._testMethodName}")
+    if message := cli.gate.remember(cli.gate.REGRESSIONS, failed):
+        print(message, file=sys.stderr)
+    return not result.wasSuccessful()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

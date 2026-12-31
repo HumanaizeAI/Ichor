@@ -1,0 +1,615 @@
+/// CSS selectors over a parsed page. Each part of a selector narrows a set with one flag per
+/// node, and a combinator moves a set along parent or sibling links in one pass. Nothing
+/// backtracks, so time grows with nodes times selector parts.
+namespace ichor
+
+priv const SELECTOR_MAX_BYTES: u64 = 4096
+priv const SELECTOR_MAX_PARTS: u64 = 256
+priv const SELECTOR_MAX_NESTING: u64 = 16
+
+priv struct SelectorError { at: u64, why: str }
+
+priv struct SelectorStep { combinator: u8, matches: Vec<bool> }
+
+/// `live` marks elements outside `<template>` contents, which selectors cannot see. Node 0 is
+/// the document and never live, so it also stands for "no parent" and "no previous sibling".
+priv struct SelectorQuery {
+    source: view str
+    tree: view html.Tree
+    live: Vec<bool>
+    parent: Vec<u64>
+    previous: Vec<u64>
+    at: u64 = 0
+    parts: u64 = 0
+    nesting: u64 = 0
+    in_has: bool = false
+}
+
+/// Indices into `tree.nodes()` of the elements `selector` matches, unique and in document order.
+/// An error gives a byte offset and a reason but never repeats the selector.
+///
+/// Matching sees the parser's tree: it does not add `html`, `body` or `tbody` elements that the
+/// source left out. States that need a user or a history, such as `:hover`, match nothing.
+/// Pseudo-elements, namespaces, `:lang()` and `:dir()` are errors.
+pub fn select_nodes(tree: html.Tree, selector: str) -> Result<Vec<u64>, str> {
+    if selector.len() > SELECTOR_MAX_BYTES {
+        return .Err("invalid selector: longer than $SELECTOR_MAX_BYTES bytes")
+    }
+    let count = tree.nodes().len()
+    let query = SelectorQuery {
+        source: selector,
+        tree,
+        live: Vec.filled(count, false),
+        parent: Vec.filled(count, 0u64),
+        previous: Vec.filled(count, 0u64),
+    }
+    // The parser appends nodes as it meets them, so every parent precedes its children.
+    for id in 0..count {
+        if id != 0 && (!query.live[id] || tree.nodes()[id].tag == "template") { continue }
+        let previous: u64 = 0
+        for child in tree.children(id) {
+            if !(tree.nodes()[child].kind is .Element) { continue }
+            query.live[child] = true
+            query.parent[child] = id
+            query.previous[child] = previous
+            previous = child
+        }
+    }
+    let matches = query.whole() catch {
+        SelectorError { at, why } => { return .Err("invalid selector at byte $at: $why") }
+    }
+    let found: Vec<u64> = []
+    for id in 0..count { if matches[id] { found.push(id) } }
+    .Ok(found)
+}
+
+priv fn SelectorQuery.whole(mut q: SelectorQuery) -> Vec<bool> fails { SelectorError } {
+    let matches = q.list(false)?
+    if q.at < q.source.len() { q.reject("unexpected character")? }
+    matches
+}
+
+priv fn SelectorQuery.reject(q: SelectorQuery, why: str) fails { SelectorError } {
+    fail SelectorError { at: q.at, why: why.clone() }
+}
+
+/// The byte `ahead` of the cursor, or 0 past the end. No rule accepts a real NUL byte.
+priv fn SelectorQuery.peek(q: SelectorQuery, ahead: u64 = 0) -> u8 {
+    if q.at + ahead < q.source.len() { q.source.byte(q.at + ahead) } else { 0 }
+}
+
+priv fn SelectorQuery.eat(mut q: SelectorQuery, byte: u8) -> bool {
+    if byte == 0 || q.peek() != byte { return false }
+    q.at += 1
+    true
+}
+
+/// Skips spaces and comments. Only a space counts as a descendant combinator.
+priv fn SelectorQuery.space(mut q: SelectorQuery) -> bool fails { SelectorError } {
+    let seen = false
+    while true {
+        if std.text.is_ascii_space(q.peek()) {
+            q.at += 1
+            seen = true
+        } else if q.peek() == '/' && q.peek(1) == '*' {
+            let end = q.at + 2
+            while end + 1 < q.source.len() &&
+                !(q.source.byte(end) == '*' && q.source.byte(end + 1) == '/') { end += 1 }
+            if end + 1 >= q.source.len() { q.reject("unclosed comment")? }
+            q.at = end + 2
+        } else {
+            break
+        }
+    }
+    seen
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b >= 128
+}
+
+priv fn SelectorQuery.at_name(q: SelectorQuery) -> bool {
+    let skip: u64 = if q.peek() == '-' { 1 } else { 0 }
+    let first = q.peek(skip)
+    if first == '\\' { return q.at + skip + 1 < q.source.len() && !is_newline(q.peek(skip + 1)) }
+    is_name_byte(first) && !std.text.is_ascii_digit(first) && (first != '-' || skip == 1)
+}
+
+priv fn is_newline(b: u8) -> bool { b == 10 || b == 12 || b == 13 }
+
+/// Reads an escape after its backslash.
+priv fn SelectorQuery.escape(mut q: SelectorQuery, mut output: str) fails { SelectorError } {
+    if q.at >= q.source.len() || is_newline(q.peek()) { q.reject("bad escape")? }
+    if !std.text.is_ascii_hexdigit(q.peek()) {
+        let next = std.text.decode_char(q.source, q.at)
+        std.text.push_char(mut output, next.c)
+        q.at += next.len
+        return
+    }
+    let value: u32 = 0
+    let digits: u64 = 0
+    while digits < 6 && std.text.is_ascii_hexdigit(q.peek()) {
+        let b = std.text.ascii_lower(q.peek())
+        let digit = if std.text.is_ascii_digit(b) { b - '0' } else { b - 'a' + 10 }
+        value = value * 16 + digit.to_u32()
+        digits += 1
+        q.at += 1
+    }
+    if q.peek() == 13 && q.peek(1) == 10 { q.at += 2 }
+    else if std.text.is_ascii_space(q.peek()) { q.at += 1 }
+    let unknown: std.text.Char = 0xFFFD
+    let decoded = std.text.Char.check(value) ?? unknown
+    std.text.push_char(mut output, if value == 0 { unknown } else { decoded })
+}
+
+priv fn SelectorQuery.name(mut q: SelectorQuery) -> str fails { SelectorError } {
+    if !q.at_name() { q.reject("expected a name")? }
+    let output = ""
+    while true {
+        let start = q.at
+        while is_name_byte(q.peek()) { q.at += 1 }
+        output.push(q.source[start..q.at])
+        if q.peek() != '\\' { break }
+        q.at += 1
+        q.escape(mut output)?
+    }
+    output
+}
+
+priv fn SelectorQuery.quoted(mut q: SelectorQuery) -> str fails { SelectorError } {
+    let quote = q.peek()
+    q.at += 1
+    let output = ""
+    while true {
+        let start = q.at
+        while q.at < q.source.len() && q.peek() != quote && q.peek() != '\\' &&
+            !is_newline(q.peek()) { q.at += 1 }
+        output.push(q.source[start..q.at])
+        if q.eat(quote) { break }
+        if !q.eat('\\') { q.reject("unclosed string")? }
+        if q.peek() == 13 && q.peek(1) == 10 { q.at += 2 }
+        else if is_newline(q.peek()) { q.at += 1 }
+        else { q.escape(mut output)? }
+    }
+    output
+}
+
+/// Reads a comma separated list, up to and including `)` when `nested`.
+priv fn SelectorQuery.list(mut q: SelectorQuery, nested: bool, relative: bool = false) -> Vec<bool> fails { SelectorError } {
+    if nested {
+        q.nesting += 1
+        if q.nesting > SELECTOR_MAX_NESTING { q.reject("nested too deeply")? }
+    }
+    let matches = q.complex(relative)?
+    while q.eat(',') {
+        let more = q.complex(relative)?
+        for id in 0..more.len() { if more[id] { matches[id] = true } }
+    }
+    if nested {
+        if !q.eat(')') { q.reject("expected )")? }
+        q.nesting -= 1
+    }
+    matches
+}
+
+/// Reads compounds joined by combinators. The result is the elements the last compound matches,
+/// or for a relative selector the elements that `:has()` should keep.
+priv fn SelectorQuery.complex(mut q: SelectorQuery, relative: bool) -> Vec<bool> fails { SelectorError } {
+    let steps: Vec<SelectorStep> = []
+    let combinator: u8 = ' '
+    q.space()?
+    if relative && q.peek() is '>' | '+' | '~' {
+        combinator = q.peek()
+        q.at += 1
+    }
+    while true {
+        q.space()?
+        let matches = q.compound()?
+        steps.push(SelectorStep { combinator, matches })
+        let spaced = q.space()?
+        let next = q.peek()
+        if q.at >= q.source.len() || next is ',' | ')' { break }
+        if next is '>' | '+' | '~' {
+            combinator = next
+            q.at += 1
+        } else if spaced {
+            combinator = ' '
+        } else {
+            q.reject("unexpected character")?
+        }
+    }
+    if relative {
+        let reached = q.live.clone()
+        for back in 0..steps.len() {
+            let i = steps.len() - 1 - back
+            keep_common(mut reached, steps[i].matches)
+            reached = q.origins(steps[i].combinator, reached)
+        }
+        return reached
+    }
+    let reached = std.mem.take(mut steps[0].matches)
+    for i in 1..steps.len() {
+        reached = q.targets(steps[i].combinator, reached)
+        keep_common(mut reached, steps[i].matches)
+    }
+    reached
+}
+
+priv fn keep_common(mut matches: Vec<bool>, other: Vec<bool>) {
+    for id in 0..matches.len() { if !other[id] { matches[id] = false } }
+}
+
+/// The node one link back from `id`: its parent, or its previous sibling for `+` and `~`.
+priv fn SelectorQuery.link(q: SelectorQuery, combinator: u8, id: u64) -> u64 {
+    if combinator is '+' | '~' { q.previous[id] } else { q.parent[id] }
+}
+
+/// Elements that `combinator` reaches from any element in `from`.
+priv fn SelectorQuery.targets(q: SelectorQuery, combinator: u8, from: Vec<bool>) -> Vec<bool> {
+    let far = combinator is ' ' | '~'
+    let output = Vec.filled(from.len(), false)
+    for id in 1..from.len() {
+        let back = q.link(combinator, id)
+        output[id] = q.live[id] && (from[back] || (far && output[back]))
+    }
+    output
+}
+
+/// Elements from which `combinator` reaches any element in `to`.
+priv fn SelectorQuery.origins(q: SelectorQuery, combinator: u8, to: Vec<bool>) -> Vec<bool> {
+    let far = combinator is ' ' | '~'
+    let output = Vec.filled(to.len(), false)
+    for step in 1..to.len() {
+        let id = to.len() - step
+        if to[id] || (far && output[id]) { output[q.link(combinator, id)] = true }
+    }
+    output[0] = false
+    output
+}
+
+priv fn SelectorQuery.count_part(mut q: SelectorQuery) fails { SelectorError } {
+    q.parts += 1
+    if q.parts > SELECTOR_MAX_PARTS { q.reject("too many parts")? }
+}
+
+priv fn narrow(mut matches: Vec<bool>, keep: u64 -> bool) {
+    for id in 0..matches.len() { if matches[id] && !keep(id) { matches[id] = false } }
+}
+
+priv fn SelectorQuery.compound(mut q: SelectorQuery) -> Vec<bool> fails { SelectorError } {
+    let matches = q.live.clone()
+    let start = q.at
+    if q.peek() == '*' {
+        q.count_part()?
+        q.at += 1
+    } else if q.at_name() {
+        q.count_part()?
+        // The parser lowercases every tag, SVG ones too.
+        let tag = std.text.ascii_lower_str(q.name()?)
+        narrow(mut matches) { id => q.tree.nodes()[id].tag == tag }
+    }
+    while true {
+        // A comment, unlike a space, does not end a compound.
+        if q.at > start && q.peek() == '/' {
+            let resume = q.at
+            if q.space()? || !(q.peek() is '#' | '.' | '[' | ':') {
+                q.at = resume
+                break
+            }
+        }
+        let first = q.peek()
+        if !(first is '#' | '.' | '[' | ':') { break }
+        q.count_part()?
+        q.at += 1
+        match first {
+            '#' => {
+                let want = q.name()?
+                narrow(mut matches) { id => attr_matches(q.tree, id, "id", '=', want, false) }
+            },
+            '.' => {
+                let want = q.name()?
+                narrow(mut matches) { id => attr_matches(q.tree, id, "class", '~', want, false) }
+            },
+            '[' => q.attribute(mut matches)?,
+            _ => q.pseudo(mut matches)?,
+        }
+    }
+    if q.at == start { q.reject("expected a selector")? }
+    matches
+}
+
+/// HTML compares the values of these attributes without regard to ASCII case.
+priv fn ignores_case(name: view str) -> bool {
+    name is "accept" | "accept-charset" | "align" | "alink" | "axis" | "bgcolor" | "charset" |
+        "checked" | "clear" | "codetype" | "color" | "compact" | "declare" | "defer" | "dir" |
+        "direction" | "disabled" | "enctype" | "face" | "frame" | "hreflang" | "http-equiv" |
+        "lang" | "language" | "link" | "media" | "method" | "multiple" | "nohref" | "noresize" |
+        "noshade" | "nowrap" | "readonly" | "rel" | "rev" | "rules" | "scope" | "scrolling" |
+        "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" | "vlink"
+}
+
+priv fn SelectorQuery.attribute(mut q: SelectorQuery, mut matches: Vec<bool>) fails { SelectorError } {
+    q.space()?
+    let name = std.text.ascii_lower_str(q.name()?)
+    q.space()?
+    if q.eat(']') {
+        narrow(mut matches) { id => q.tree.attr(id, name) is .Some(_) }
+        return
+    }
+    let operator = q.peek()
+    if operator is '~' | '|' | '^' | '$' | '*' { q.at += 1 }
+    if !q.eat('=') { q.reject("expected an attribute operator")? }
+    q.space()?
+    let want = if q.peek() is '"' | '\'' { q.quoted()? } else { q.name()? }
+    q.space()?
+    let fold = ignores_case(name)
+    if !(q.peek() is ']') {
+        match std.text.ascii_lower_str(q.name()?) {
+            "i" => { fold = true },
+            "s" => { fold = false },
+            _ => q.reject("unknown attribute flag")?,
+        }
+        q.space()?
+    }
+    if !q.eat(']') { q.reject("expected ]")? }
+    if fold { want = std.text.ascii_lower_str(want) }
+    narrow(mut matches) { id => attr_matches(q.tree, id, name, operator, want, fold) }
+}
+
+/// With `fold`, `want` must already be lowercase.
+priv fn attr_matches(tree: html.Tree, id: u64, name: str, operator: u8, want: str, fold: bool) -> bool {
+    let .Some(value) = tree.attr(id, name) else { return false }
+    if !fold { return value_matches(value, operator, want) }
+    let lowered = std.text.ascii_lower_str(value.to_owned())
+    value_matches(lowered, operator, want)
+}
+
+priv fn value_matches(value: str, operator: u8, want: str) -> bool {
+    match operator {
+        '=' => value == want,
+        '|' => value.starts_with(want) &&
+            (value.len() == want.len() || value.byte(want.len()) == '-'),
+        '~' => has_word(value, want),
+        '^' => !want.is_empty() && value.starts_with(want),
+        '$' => !want.is_empty() && value.ends_with(want),
+        _ => !want.is_empty() && value.contains(want),
+    }
+}
+
+priv fn has_word(value: str, want: str) -> bool {
+    if want.is_empty() { return false }
+    let start: u64 = 0
+    for end in 0..=value.len() {
+        if end < value.len() && !std.text.is_ascii_space(value.byte(end)) { continue }
+        if end - start == want.len() && value[start..end] == want { return true }
+        start = end + 1
+    }
+    false
+}
+
+priv fn SelectorQuery.pseudo(mut q: SelectorQuery, mut matches: Vec<bool>) fails { SelectorError } {
+    let start = q.at
+    if q.peek() == ':' { q.reject("pseudo-elements are not supported")? }
+    let name = std.text.ascii_lower_str(q.name()?)
+    if q.eat('(') {
+        match name {
+            "is" | "where" => keep_common(mut matches, q.list(true)?),
+            "not" => {
+                let excluded = q.list(true)?
+                narrow(mut matches) { id => !excluded[id] }
+            },
+            "has" => {
+                if q.in_has { q.reject(":has() cannot be nested")? }
+                q.in_has = true
+                keep_common(mut matches, q.list(true, true)?)
+                q.in_has = false
+            },
+            "nth-child" => q.nth(mut matches, false, false)?,
+            "nth-last-child" => q.nth(mut matches, false, true)?,
+            "nth-of-type" => q.nth(mut matches, true, false)?,
+            "nth-last-of-type" => q.nth(mut matches, true, true)?,
+            _ => {
+                q.at = start
+                q.reject("unsupported pseudo-class")?
+            },
+        }
+        return
+    }
+    match name {
+        "first-child" => q.keep_nth(mut matches, 0, 1, false, false, q.live),
+        "last-child" => q.keep_nth(mut matches, 0, 1, false, true, q.live),
+        "only-child" => {
+            q.keep_nth(mut matches, 0, 1, false, false, q.live)
+            q.keep_nth(mut matches, 0, 1, false, true, q.live)
+        },
+        "first-of-type" => q.keep_nth(mut matches, 0, 1, true, false, q.live),
+        "last-of-type" => q.keep_nth(mut matches, 0, 1, true, true, q.live),
+        "only-of-type" => {
+            q.keep_nth(mut matches, 0, 1, true, false, q.live)
+            q.keep_nth(mut matches, 0, 1, true, true, q.live)
+        },
+        "root" | "scope" => narrow(mut matches) { id =>
+            q.parent[id] == 0 && q.tree.nodes()[id].tag == "html"
+        },
+        "empty" => narrow(mut matches) { id => is_empty_element(q.tree, id) },
+        "link" | "any-link" => narrow(mut matches) { id =>
+            q.tree.nodes()[id].tag is "a" | "area" && q.tree.attr(id, "href") is .Some(_)
+        },
+        "checked" => narrow(mut matches) { id => is_checked(q.tree, id) },
+        "required" => narrow(mut matches) { id =>
+            q.tree.nodes()[id].tag is "input" | "select" | "textarea" && q.tree.attr(id, "required") is .Some(_)
+        },
+        "optional" => narrow(mut matches) { id =>
+            q.tree.nodes()[id].tag is "input" | "select" | "textarea" && q.tree.attr(id, "required") is .None
+        },
+        "disabled" => {
+            let disabled = q.disabled()
+            narrow(mut matches) { id => disabled[id] }
+        },
+        "enabled" => {
+            let disabled = q.disabled()
+            narrow(mut matches) { id => !disabled[id] && can_disable(q.tree.nodes()[id].tag) }
+        },
+        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "target" | "visited" =>
+            narrow(mut matches) { _ => false },
+        _ => {
+            q.at = start
+            q.reject("unsupported pseudo-class")?
+        },
+    }
+}
+
+priv fn is_empty_element(tree: html.Tree, id: u64) -> bool {
+    let node: view html.Node = tree.nodes()[id]
+    if node.tag == "template" { return true }
+    if !node.text.is_empty() { return false }
+    for child in tree.children(id) {
+        let next: view html.Node = tree.nodes()[child]
+        if next.kind is .Element || !next.text.is_empty() { return false }
+    }
+    true
+}
+
+/// Reads the markup only: a browser also checks the first option of a select with none selected.
+priv fn is_checked(tree: html.Tree, id: u64) -> bool {
+    let tag: view str = tree.nodes()[id].tag
+    if tag == "option" { return tree.attr(id, "selected") is .Some(_) }
+    if tag != "input" || tree.attr(id, "checked") is .None { return false }
+    let kind = tree.attr(id, "type") ?? ""
+    std.text.eq_ignore_ascii_case(kind, "checkbox") || std.text.eq_ignore_ascii_case(kind, "radio")
+}
+
+priv fn can_disable(tag: view str) -> bool {
+    tag is "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
+}
+
+/// Elements disabled by their own attribute, by an optgroup, or by a fieldset. A fieldset does
+/// not disable the contents of its first legend.
+priv fn SelectorQuery.disabled(q: SelectorQuery) -> Vec<bool> {
+    let count = q.live.len()
+    let output = Vec.filled(count, false)
+    let inherited = Vec.filled(count, false)
+    let has_legend = Vec.filled(count, false)
+    for id in 1..count {
+        if !q.live[id] { continue }
+        let parent = q.parent[id]
+        let tag: view str = q.tree.nodes()[id].tag
+        let above: view str = q.tree.nodes()[parent].tag
+        let off_above = q.tree.attr(parent, "disabled") is .Some(_)
+        let first_legend = tag == "legend" && !has_legend[parent]
+        if tag == "legend" { has_legend[parent] = true }
+        inherited[id] = inherited[parent] || (above == "fieldset" && off_above && !first_legend)
+        let own = q.tree.attr(id, "disabled") is .Some(_)
+        output[id] = can_disable(tag) && (own || match tag {
+            "option" => above == "optgroup" && off_above,
+            "optgroup" => false,
+            _ => inherited[id],
+        })
+    }
+    output
+}
+
+/// Reads the argument of an `:nth-*()` after its parenthesis.
+priv fn SelectorQuery.nth(mut q: SelectorQuery, mut matches: Vec<bool>, by_type: bool, from_end: bool) fails { SelectorError } {
+    q.space()?
+    let step: i64 = 0
+    let offset: i64 = 0
+    if q.word("even") {
+        step = 2
+    } else if q.word("odd") {
+        step = 2
+        offset = 1
+    } else {
+        let sign = q.sign()
+        let digits = std.text.is_ascii_digit(q.peek())
+        let number: i64 = if digits { q.integer()? } else { 1 }
+        if q.eat('n') || q.eat('N') {
+            step = number * (sign ?? 1)
+            let resume = q.at
+            q.space()?
+            if q.sign() is .Some(direction) {
+                q.space()?
+                offset = q.integer()? * direction
+            } else {
+                q.at = resume
+            }
+        } else {
+            if !digits { q.reject("expected a position such as 2n+1")? }
+            offset = number * (sign ?? 1)
+        }
+    }
+    let spaced = q.space()?
+    if !by_type && spaced && q.word("of") {
+        let among = q.list(true)?
+        q.keep_nth(mut matches, step, offset, by_type, from_end, among)
+        return
+    }
+    if !q.eat(')') { q.reject("expected )")? }
+    q.keep_nth(mut matches, step, offset, by_type, from_end, q.live)
+}
+
+/// Consumes `want` when it is the whole next word.
+priv fn SelectorQuery.word(mut q: SelectorQuery, want: str) -> bool {
+    for i in 0..want.len() {
+        if std.text.ascii_lower(q.peek(i)) != want.byte(i) { return false }
+    }
+    if is_name_byte(q.peek(want.len())) || q.peek(want.len()) == '\\' { return false }
+    q.at += want.len()
+    true
+}
+
+priv fn SelectorQuery.sign(mut q: SelectorQuery) -> Option<i64> {
+    if q.eat('-') { return .Some(-1) }
+    if q.eat('+') { return .Some(1) }
+    .None
+}
+
+/// Reads digits, stopping growth past any possible node count.
+priv fn SelectorQuery.integer(mut q: SelectorQuery) -> i64 fails { SelectorError } {
+    if !std.text.is_ascii_digit(q.peek()) { q.reject("expected a number")? }
+    let value: i64 = 0
+    while std.text.is_ascii_digit(q.peek()) {
+        value = std.num.min(value * 10 + (q.peek() - '0').to_i64(), 1_000_000_000_000)
+        q.at += 1
+    }
+    value
+}
+
+/// Keeps elements whose one-based position among siblings in `among` is `step * k + offset` for
+/// some `k >= 0`. With `by_type`, only siblings with the same tag count.
+priv fn SelectorQuery.keep_nth(q: SelectorQuery, mut matches: Vec<bool>, step: i64, offset: i64, by_type: bool, from_end: bool, among: Vec<bool>) {
+    let count = matches.len()
+    let types: Vec<u64> = if by_type { q.type_groups() } else { [] }
+    let seen = Vec.filled(count, 0i64)
+    for i in 1..count {
+        let id = if from_end { count - i } else { i }
+        if !among[id] {
+            matches[id] = false
+            continue
+        }
+        let group = if by_type { types[id] } else { q.parent[id] }
+        seen[group] += 1
+        let past = seen[group] - offset
+        let hit = if step == 0 { past == 0 } else { past % step == 0 && past / step >= 0 }
+        if !hit { matches[id] = false }
+    }
+}
+
+/// Gives siblings with the same tag the same number. Sorting avoids hashing page text.
+priv fn SelectorQuery.type_groups(q: SelectorQuery) -> Vec<u64> {
+    let tree: view html.Tree = q.tree
+    let ids: Vec<u64> = []
+    for id in 1..q.live.len() { if q.live[id] { ids.push(id) } }
+    ids.sort_by { (a: u64, b: u64) -> Ordering =>
+        if q.parent[a] != q.parent[b] { q.parent[a].cmp(q.parent[b]) }
+        else { tree.nodes()[a].tag.cmp(tree.nodes()[b].tag) }
+    }
+    let output = Vec.filled(q.live.len(), 0u64)
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let same = i > 0 && q.parent[ids[i - 1]] == q.parent[id] &&
+            tree.nodes()[ids[i - 1]].tag == tree.nodes()[id].tag
+        output[id] = if same { output[ids[i - 1]] } else { i }
+    }
+    output
+}

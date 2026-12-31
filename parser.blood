@@ -1,0 +1,1403 @@
+/// HTML tree construction with scripting enabled, following the HTML Standard's insertion modes.
+namespace ichor
+
+@derive(Copy, Eq)
+priv enum HtmlKind { Document, Html, Svg, MathMl, Text, Comment }
+
+/// Links use 0 for "none", because node 0 is the document and never a child.
+/// `text` holds text and comment data. `tag` is empty for both.
+priv struct HtmlNode {
+    kind: HtmlKind
+    tag: str = ""
+    text: str = ""
+    attrs: Vec<HtmlAttr> = []
+    traits: u8 = 0
+    parent: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    prev: u64 = 0
+    next: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum HtmlMode {
+    Initial, BeforeHtml, BeforeHead, InHead, AfterHead, InBody, InTable, InCaption, InColumnGroup, InTableBody,
+    InRow, InCell, InTemplate, AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset,
+}
+
+priv struct HtmlTree {
+    nodes: Vec<HtmlNode>
+    /// 0 until the parser creates them. A frameset page has no body.
+    html: u64 = 0
+    head: u64 = 0
+    body: u64 = 0
+}
+
+priv struct TreeBuilder {
+    tree: HtmlTree
+    /// Stack of open elements.
+    open: Vec<u64> = []
+    /// Active formatting elements. 0 is a marker.
+    active: Vec<u64> = []
+    template_modes: Vec<HtmlMode> = []
+    mode: HtmlMode = HtmlMode.Initial
+    form: u64 = 0
+    frameset_ok: bool = true
+    quirks: bool = false
+    foster: bool = false
+    /// Drop a newline that directly follows <pre>, <listing> or <textarea>.
+    skip_newline: bool = false
+    content: HtmlContent = HtmlContent.Markup
+    copied_bytes: u64 = 0
+}
+
+priv const MAX_HTML_BYTES: u64 = 16_777_216
+priv const MAX_HTML_NODES: u64 = 262_144
+priv const MAX_HTML_DEPTH: u64 = 128
+/// Bounds the recursive serializers. Only elements the page did not write, such as an implied
+/// <tbody> or reopened formatting, can take a tree past MAX_HTML_DEPTH.
+priv const MAX_TREE_DEPTH: u64 = 512
+
+/// Bounds the memory spent copying attributes to reopened formatting elements.
+priv const MAX_COPIED_BYTES: u64 = 67_108_864
+/// ponytail: past this many attributes, extra <html> and <body> tags add none and formatting elements
+/// never count as equal, which keeps both linear scans cheap. Use a map if real pages need more.
+priv const MAX_COMPARED_ATTRS: u64 = 64
+
+priv const SPECIAL: u8 = 1
+/// Ends every "has an element in scope" search.
+priv const SCOPE: u8 = 2
+priv const IMPLIED_END: u8 = 4
+priv const IMPLIED_ELEMENT: u8 = 8
+
+priv fn html_traits(tag: str) -> u8 {
+    match tag {
+        "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template" => SPECIAL | SCOPE,
+        "dd" | "dt" | "li" | "p" => SPECIAL | IMPLIED_END,
+        "optgroup" | "option" | "rb" | "rp" | "rt" | "rtc" => IMPLIED_END,
+        "address" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound" | "blockquote" | "body" | "br" |
+        "button" | "center" | "col" | "colgroup" | "details" | "dir" | "div" | "dl" | "embed" | "fieldset" |
+        "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+        "head" | "header" | "hgroup" | "hr" | "iframe" | "img" | "input" | "keygen" | "link" | "listing" | "main" |
+        "menu" | "meta" | "nav" | "noembed" | "noframes" | "noscript" | "ol" | "param" | "plaintext" | "pre" |
+        "script" | "search" | "section" | "source" | "style" | "summary" | "tbody" | "textarea" | "tfoot" | "thead" |
+        "title" | "tr" | "track" | "ul" | "wbr" | "xmp" => SPECIAL,
+        _ => 0,
+    }
+}
+
+priv fn foreign_traits(kind: HtmlKind, tag: str) -> u8 {
+    let boundary = if kind == .Svg { tag is "foreignObject" | "desc" | "title" }
+        else { tag is "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" }
+    // Obscura does not count these as special when an unknown end tag looks for its element.
+    if boundary { SCOPE } else { 0 }
+}
+
+// Tree access and mutation.
+
+fn HtmlTree.is_html(tree: HtmlTree, id: u64, tag: str) -> bool {
+    tree.nodes[id].kind == .Html && tree.nodes[id].tag == tag
+}
+
+fn HtmlTree.is_element(tree: HtmlTree, id: u64) -> bool {
+    tree.nodes[id].kind is .Html | .Svg | .MathMl
+}
+
+fn HtmlTree.attr(tree: HtmlTree, id: u64, name: str) -> Option<view str> from { tree } {
+    for i in 0..tree.nodes[id].attrs.len() {
+        if tree.nodes[id].attrs[i].name == name { return .Some(tree.nodes[id].attrs[i].value[..]) }
+    }
+    .None
+}
+
+priv fn HtmlTree.create(mut tree: HtmlTree, move node: HtmlNode) -> u64 fails { html.ParseError } {
+    if tree.nodes.len() >= MAX_HTML_NODES { fail html.ParseError.NodeLimit { limit: MAX_HTML_NODES } }
+    tree.nodes.push(move node)
+    tree.nodes.len() - 1
+}
+
+priv fn HtmlTree.detach(mut tree: HtmlTree, id: u64) {
+    let parent = tree.nodes[id].parent
+    let prev = tree.nodes[id].prev
+    let next = tree.nodes[id].next
+    if prev != 0 { tree.nodes[prev].next = next } else if tree.nodes[parent].first == id { tree.nodes[parent].first = next }
+    if next != 0 { tree.nodes[next].prev = prev } else if tree.nodes[parent].last == id { tree.nodes[parent].last = prev }
+    tree.nodes[id].parent = 0
+    tree.nodes[id].prev = 0
+    tree.nodes[id].next = 0
+}
+
+/// Inserts the detached node `id` before `next`, or last when `next` is 0.
+priv fn HtmlTree.insert(mut tree: HtmlTree, id: u64, parent: u64, next: u64) {
+    let prev = if next == 0 { tree.nodes[parent].last } else { tree.nodes[next].prev }
+    tree.nodes[id].parent = parent
+    tree.nodes[id].prev = prev
+    tree.nodes[id].next = next
+    if prev == 0 { tree.nodes[parent].first = id } else { tree.nodes[prev].next = id }
+    if next == 0 { tree.nodes[parent].last = id } else { tree.nodes[next].prev = id }
+}
+
+/// The node after `id` in document order within `root`, or 0. `into` visits children.
+fn HtmlTree.following(tree: HtmlTree, id: u64, root: u64, into: bool) -> u64 {
+    if into && tree.nodes[id].first != 0 { return tree.nodes[id].first }
+    let at = id
+    while at != root {
+        if tree.nodes[at].next != 0 { return tree.nodes[at].next }
+        at = tree.nodes[at].parent
+    }
+    0
+}
+
+// Stack of open elements.
+
+priv fn TreeBuilder.current(b: TreeBuilder) -> u64 { if b.open.is_empty() { 0 } else { b.open[b.open.len() - 1] } }
+
+priv fn TreeBuilder.current_is(b: TreeBuilder, tag: str) -> bool { b.tree.is_html(b.current(), tag) }
+
+priv fn TreeBuilder.pop(mut b: TreeBuilder) { b.open.truncate(b.open.len() - 1) }
+
+priv fn TreeBuilder.push(mut b: TreeBuilder, id: u64) fails { html.ParseError } {
+    b.open.push(id)
+    if b.open.len() <= MAX_HTML_DEPTH { return }
+    let written: u64 = 0
+    for at in b.open { if b.tree.nodes[at].traits & IMPLIED_ELEMENT == 0 { written += 1 } }
+    if written > MAX_HTML_DEPTH { fail html.ParseError.DepthLimit { limit: MAX_HTML_DEPTH } }
+    if b.open.len() > MAX_TREE_DEPTH { fail html.ParseError.DepthLimit { limit: MAX_TREE_DEPTH } }
+}
+
+priv fn TreeBuilder.has_open(b: TreeBuilder, tag: str) -> bool {
+    for id in b.open { if b.tree.is_html(id, tag) { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum HtmlScope { Default, Button, List, Table }
+
+priv fn TreeBuilder.scope_ends_at(b: TreeBuilder, id: u64, scope: HtmlScope) -> bool {
+    let node: view HtmlNode = b.tree.nodes[id]
+    if scope == .Table { return node.kind == .Html && node.tag is "html" | "table" | "template" }
+    if node.traits & SCOPE != 0 { return true }
+    match scope {
+        .Button => node.kind == .Html && node.tag == "button",
+        .List => node.kind == .Html && node.tag is "ol" | "ul",
+        _ => false,
+    }
+}
+
+priv fn TreeBuilder.in_scope(b: TreeBuilder, tag: str, scope: HtmlScope) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.tree.is_html(b.open[i], tag) { return true }
+        if b.scope_ends_at(b.open[i], scope) { return false }
+    }
+    false
+}
+
+priv fn is_heading(tag: str) -> bool { tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6" }
+
+priv fn TreeBuilder.heading_in_scope(b: TreeBuilder) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let node: view HtmlNode = b.tree.nodes[b.open[i]]
+        if node.kind == .Html && is_heading(node.tag) { return true }
+        if node.traits & SCOPE != 0 { return false }
+    }
+    false
+}
+
+/// Pops elements whose end tag may be left out, stopping at `except`.
+priv fn TreeBuilder.close_implied(mut b: TreeBuilder, except: str) {
+    while b.tree.nodes[b.current()].traits & IMPLIED_END != 0 && !b.current_is(except) { b.pop() }
+}
+
+priv fn TreeBuilder.pop_through(mut b: TreeBuilder, tag: str) {
+    while !b.open.is_empty() {
+        let done = b.current_is(tag)
+        b.pop()
+        if done { return }
+    }
+}
+
+/// Closes `tag` and everything in it if it is in scope. Returns whether it was.
+priv fn TreeBuilder.close(mut b: TreeBuilder, tag: str, scope: HtmlScope) -> bool {
+    if !b.in_scope(tag, scope) { return false }
+    b.close_implied(tag)
+    b.pop_through(tag)
+    true
+}
+
+priv fn TreeBuilder.close_p(mut b: TreeBuilder) { let _ = b.close("p", .Button) }
+
+priv fn position(ids: [u64], id: u64) -> Option<u64> {
+    for i in 0..ids.len() { if ids[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn remove_id(mut ids: Vec<u64>, id: u64) {
+    if position(ids, id) is .Some(at) { let _ = ids.remove(at) catch { std.NotFound => 0 } }
+}
+
+// Insertion.
+
+/// The parent and next sibling for a node inserted while `target` is current.
+/// Content that may not sit directly in a table goes before the table instead.
+priv fn TreeBuilder.place(b: TreeBuilder, target: u64) -> (u64, u64) {
+    let node: view HtmlNode = b.tree.nodes[target]
+    if !b.foster || node.kind != .Html || !(node.tag is "table" | "tbody" | "tfoot" | "thead" | "tr") { return (target, 0) }
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        if b.tree.is_html(id, "template") { return (id, 0) }
+        if b.tree.is_html(id, "table") {
+            let parent = b.tree.nodes[id].parent
+            return if parent != 0 { (parent, id) } else { (b.open[i - 1], 0) }
+        }
+    }
+    (b.open[0], 0)
+}
+
+priv fn TreeBuilder.insert_node(mut b: TreeBuilder, move node: HtmlNode) -> u64 fails { html.ParseError } {
+    let at = b.place(b.current())
+    let id = b.tree.create(move node)?
+    b.tree.insert(id, at.0, at.1)
+    id
+}
+
+/// Adds an element to the tree without opening it.
+priv fn TreeBuilder.add_element(mut b: TreeBuilder, move tag: HtmlTag) -> u64 fails { html.ParseError } {
+    let HtmlTag { name, attrs, .. } = move tag
+    let traits = html_traits(name)
+    b.insert_node(HtmlNode { kind: .Html, tag: name, attrs, traits })?
+}
+
+priv fn TreeBuilder.open_element(mut b: TreeBuilder, move tag: HtmlTag) -> u64 fails { html.ParseError } {
+    let id = b.add_element(move tag)?
+    b.push(id)?
+    id
+}
+
+/// Opens an element the page left out.
+priv fn TreeBuilder.open_implied(mut b: TreeBuilder, name: str) -> u64 fails { html.ParseError } {
+    let id = b.insert_node(HtmlNode { kind: .Html, tag: name.clone(), traits: html_traits(name) | IMPLIED_ELEMENT })?
+    b.push(id)?
+    id
+}
+
+priv fn TreeBuilder.open_raw(mut b: TreeBuilder, move tag: HtmlTag, content: HtmlContent) fails { html.ParseError } {
+    let _ = b.open_element(move tag)?
+    b.content = content
+}
+
+priv fn TreeBuilder.add_text(mut b: TreeBuilder, text: str) fails { html.ParseError } {
+    if text.is_empty() { return }
+    let at = b.place(b.current())
+    let prev = if at.1 == 0 { b.tree.nodes[at.0].last } else { b.tree.nodes[at.1].prev }
+    if prev != 0 && b.tree.nodes[prev].kind == .Text {
+        b.tree.nodes[prev].text.push(text)
+        return
+    }
+    let id = b.tree.create(HtmlNode { kind: .Text, text: text.clone() })?
+    b.tree.insert(id, at.0, at.1)
+}
+
+priv fn TreeBuilder.add_comment(mut b: TreeBuilder, move text: str) fails { html.ParseError } {
+    let node = HtmlNode { kind: .Comment, text }
+    let parent = match b.mode {
+        .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset => 0,
+        .AfterBody => b.tree.html,
+        _ => {
+            let _ = b.insert_node(move node)?
+            return
+        },
+    }
+    let id = b.tree.create(move node)?
+    b.tree.insert(id, parent, 0)
+}
+
+priv fn TreeBuilder.merge_attrs(mut b: TreeBuilder, id: u64, move tag: HtmlTag) {
+    let HtmlTag { attrs, .. } = move tag
+    for attr in move attrs {
+        if b.tree.nodes[id].attrs.len() < MAX_COMPARED_ATTRS && b.tree.attr(id, attr.name).is_none() { b.tree.nodes[id].attrs.push(attr) }
+    }
+}
+
+// Active formatting elements.
+
+priv fn same_attrs(a: [HtmlAttr], b: [HtmlAttr]) -> bool {
+    if a.len() != b.len() || a.len() > MAX_COMPARED_ATTRS { return false }
+    for x in a {
+        let found = false
+        for y in b { if x.name == y.name && x.value == y.value { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// Keeps at most three equal entries since the last marker.
+priv fn TreeBuilder.activate(mut b: TreeBuilder, id: u64) {
+    let same: u64 = 0
+    let earliest: u64 = 0
+    let i = b.active.len()
+    while i > 0 && b.active[i - 1] != 0 {
+        i -= 1
+        let other: view HtmlNode = b.tree.nodes[b.active[i]]
+        if other.tag == b.tree.nodes[id].tag && same_attrs(other.attrs, b.tree.nodes[id].attrs) {
+            same += 1
+            earliest = i
+        }
+    }
+    if same >= 3 { let _ = b.active.remove(earliest) catch { std.NotFound => 0 } }
+    b.active.push(id)
+}
+
+priv fn TreeBuilder.clear_to_marker(mut b: TreeBuilder) {
+    while !b.active.is_empty() {
+        let id = b.active[b.active.len() - 1]
+        b.active.truncate(b.active.len() - 1)
+        if id == 0 { return }
+    }
+}
+
+/// The last active element named `tag` since the last marker, or 0.
+priv fn TreeBuilder.last_active(b: TreeBuilder, tag: str) -> u64 {
+    let i = b.active.len()
+    while i > 0 && b.active[i - 1] != 0 {
+        i -= 1
+        if b.tree.nodes[b.active[i]].tag == tag { return b.active[i] }
+    }
+    0
+}
+
+priv fn TreeBuilder.copy_of(mut b: TreeBuilder, id: u64) -> HtmlNode fails { html.ParseError } {
+    let node: view HtmlNode = b.tree.nodes[id]
+    let attrs: Vec<HtmlAttr> = []
+    for attr in node.attrs {
+        b.copied_bytes += 48 + attr.name.len() + attr.value.len()
+        if b.copied_bytes > MAX_COPIED_BYTES { fail html.ParseError.AttrLimit { limit: MAX_HTML_ATTRS } }
+        attrs.push(HtmlAttr { name: attr.name.clone(), value: attr.value.clone() })
+    }
+    HtmlNode { kind: .Html, tag: node.tag.clone(), attrs, traits: node.traits | IMPLIED_ELEMENT }
+}
+
+/// Reopens formatting that an earlier end tag closed too soon.
+priv fn TreeBuilder.reconstruct(mut b: TreeBuilder) fails { html.ParseError } {
+    let i = b.active.len()
+    while i > 0 && b.active[i - 1] != 0 && !b.open.contains(b.active[i - 1]) { i -= 1 }
+    while i < b.active.len() {
+        let copy = b.copy_of(b.active[i])?
+        let id = b.insert_node(move copy)?
+        b.push(id)?
+        b.active[i] = id
+        i += 1
+    }
+}
+
+/// The adoption agency algorithm: closes the formatting element `tag` even when
+/// blocks opened inside it are still open.
+priv fn TreeBuilder.adopt(mut b: TreeBuilder, tag: str) fails { html.ParseError } {
+    if b.current_is(tag) && !b.active.contains(b.current()) {
+        b.pop()
+        return
+    }
+    for _ in 0..8 {
+        let formatting = b.last_active(tag)
+        if formatting == 0 {
+            b.end_other(tag)
+            return
+        }
+        let .Some(start) = position(b.open, formatting) else {
+            remove_id(mut b.active, formatting)
+            return
+        }
+        // The formatting element must be in scope, and `block` is the outermost special element inside it.
+        let block_at: u64 = 0
+        let at = b.open.len() - 1
+        while at > start {
+            let traits = b.tree.nodes[b.open[at]].traits
+            if traits & SCOPE != 0 { return }
+            if traits & SPECIAL != 0 { block_at = at }
+            at -= 1
+        }
+        if block_at == 0 {
+            b.open.truncate(start)
+            remove_id(mut b.active, formatting)
+            return
+        }
+        let ancestor = b.open[start - 1]
+        let block = b.open[block_at]
+        let bookmark = position(b.active, formatting) ?? 0
+        let last = block
+        let inner: u64 = 0
+        at = block_at
+        while at > start + 1 {
+            at -= 1
+            inner += 1
+            let node = b.open[at]
+            let slot = position(b.active, node)
+            if inner > 3 && slot is .Some(i) {
+                let _ = b.active.remove(i) catch { std.NotFound => 0 }
+                if i < bookmark { bookmark -= 1 }
+                slot = .None
+            }
+            let .Some(i) = slot else {
+                let _ = b.open.remove(at) catch { std.NotFound => 0 }
+                continue
+            }
+            let copy = b.copy_of(node)?
+            let id = b.tree.create(move copy)?
+            b.active[i] = id
+            b.open[at] = id
+            if last == block { bookmark = i + 1 }
+            b.tree.detach(last)
+            b.tree.insert(last, id, 0)
+            last = id
+        }
+        b.tree.detach(last)
+        let spot = b.place(ancestor)
+        b.tree.insert(last, spot.0, spot.1)
+        let copy = b.copy_of(formatting)?
+        let id = b.tree.create(move copy)?
+        while b.tree.nodes[block].first != 0 {
+            let child = b.tree.nodes[block].first
+            b.tree.detach(child)
+            b.tree.insert(child, id, 0)
+        }
+        b.tree.insert(id, block, 0)
+        b.active.insert(bookmark, id) catch { std.NotFound => b.active.push(id) }
+        remove_id(mut b.active, formatting)
+        remove_id(mut b.open, formatting)
+        let below = (position(b.open, block) ?? 0) + 1
+        b.open.insert(below, id) catch { std.NotFound => b.open.push(id) }
+    }
+}
+
+// Insertion modes.
+
+priv fn is_table_part(tag: str) -> bool {
+    tag is "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr"
+}
+
+priv fn is_head_content(tag: str) -> bool {
+    tag is "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title"
+}
+
+priv fn TreeBuilder.reset_mode(mut b: TreeBuilder) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let node: view HtmlNode = b.tree.nodes[b.open[i]]
+        if node.kind != .Html { continue }
+        let mode: Option<HtmlMode> = match node.tag {
+            "td" | "th" => .Some(.InCell),
+            "tr" => .Some(.InRow),
+            "tbody" | "thead" | "tfoot" => .Some(.InTableBody),
+            "caption" => .Some(.InCaption),
+            "colgroup" => .Some(.InColumnGroup),
+            "table" => .Some(.InTable),
+            "template" => .Some(b.template_modes[b.template_modes.len() - 1]),
+            "head" => .Some(.InHead),
+            "body" => .Some(.InBody),
+            "frameset" => .Some(.InFrameset),
+            "html" => .Some(if b.tree.head == 0 { .BeforeHead } else { .AfterHead }),
+            _ => .None,
+        }
+        if mode is .Some(found) {
+            b.mode = found
+            return
+        }
+    }
+    b.mode = .InBody
+}
+
+/// Leaves modes that only wait for a missing <html>, <head> or <body>, creating it.
+/// Returns false when the current mode has its own rules.
+priv fn TreeBuilder.advance(mut b: TreeBuilder) -> bool fails { html.ParseError } {
+    match b.mode {
+        .Initial => {
+            b.quirks = true
+            b.mode = .BeforeHtml
+        },
+        .BeforeHtml => {
+            b.tree.html = b.open_implied("html")?
+            b.mode = .BeforeHead
+        },
+        .BeforeHead => {
+            b.tree.head = b.open_implied("head")?
+            b.mode = .InHead
+        },
+        .InHead => {
+            b.pop()
+            b.mode = .AfterHead
+        },
+        .AfterHead => {
+            b.tree.body = b.open_implied("body")?
+            b.mode = .InBody
+        },
+        .AfterBody | .AfterAfterBody => b.mode = .InBody,
+        _ => return false,
+    }
+    true
+}
+
+priv fn TreeBuilder.clear_to(mut b: TreeBuilder, context: HtmlMode) {
+    while !b.open.is_empty() {
+        let node: view HtmlNode = b.tree.nodes[b.current()]
+        let stop = node.kind == .Html && (node.tag is "html" | "template" || match context {
+            .InTable => node.tag == "table",
+            .InTableBody => node.tag is "tbody" | "tfoot" | "thead",
+            _ => node.tag == "tr",
+        })
+        if stop { return }
+        b.pop()
+    }
+}
+
+/// Closes the innermost table part to reach the mode around it. Returns false when there is none.
+priv fn TreeBuilder.leave_table_part(mut b: TreeBuilder) -> bool {
+    match b.mode {
+        .InCaption => {
+            if !b.close("caption", .Table) { return false }
+            b.clear_to_marker()
+            b.mode = .InTable
+        },
+        .InColumnGroup => {
+            if !b.current_is("colgroup") { return false }
+            b.pop()
+            b.mode = .InTable
+        },
+        .InTableBody => {
+            if !b.in_scope("tbody", .Table) && !b.in_scope("thead", .Table) && !b.in_scope("tfoot", .Table) { return false }
+            b.clear_to(.InTableBody)
+            b.pop()
+            b.mode = .InTable
+        },
+        .InRow => {
+            if !b.in_scope("tr", .Table) { return false }
+            b.clear_to(.InRow)
+            b.pop()
+            b.mode = .InTableBody
+        },
+        .InCell => {
+            if !b.close("td", .Table) && !b.close("th", .Table) { return false }
+            b.clear_to_marker()
+            b.mode = .InRow
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn TreeBuilder.start(mut b: TreeBuilder, move tag: HtmlTag) fails { html.ParseError } {
+    while true {
+        let name: view str = tag.name
+        match b.mode {
+            .BeforeHtml if name == "html" => {
+                b.tree.html = b.open_element(move tag)?
+                b.mode = .BeforeHead
+                return
+            },
+            .Initial | .BeforeHtml => {},
+            _ if name == "html" => {
+                if !b.has_open("template") { b.merge_attrs(b.tree.html, move tag) }
+                return
+            },
+            .BeforeHead if name == "head" => {
+                b.tree.head = b.open_element(move tag)?
+                b.mode = .InHead
+                return
+            },
+            .InHead | .AfterHead if name == "head" => return,
+            .InHead if is_head_content(name) || name == "noscript" => {
+                b.start_in_head(move tag)?
+                return
+            },
+            .AfterHead if name == "body" => {
+                b.tree.body = b.open_element(move tag)?
+                b.frameset_ok = false
+                b.mode = .InBody
+                return
+            },
+            .AfterHead if name == "frameset" => {
+                let _ = b.open_element(move tag)?
+                b.mode = .InFrameset
+                return
+            },
+            .AfterHead if is_head_content(name) => {
+                let head = b.tree.head
+                b.push(head)?
+                b.start_in_head(move tag)?
+                remove_id(mut b.open, head)
+                return
+            },
+            .InBody => {
+                b.start_in_body(move tag)?
+                return
+            },
+            .InTable | .InTableBody | .InRow => {
+                if b.start_in_table(mut tag)? { return }
+                continue
+            },
+            .InCaption | .InCell if is_table_part(name) => {
+                if !b.leave_table_part() { return }
+                continue
+            },
+            .InCaption | .InCell => {
+                b.start_in_body(move tag)?
+                return
+            },
+            .InColumnGroup => {
+                if name == "col" {
+                    let _ = b.add_element(move tag)?
+                    return
+                }
+                if name == "template" {
+                    b.start_in_head(move tag)?
+                    return
+                }
+                if !b.leave_table_part() { return }
+                continue
+            },
+            .InTemplate => {
+                if is_head_content(name) {
+                    b.start_in_head(move tag)?
+                    return
+                }
+                let mode: HtmlMode = match name {
+                    "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => .InTable,
+                    "col" => .InColumnGroup,
+                    "tr" => .InTableBody,
+                    "td" | "th" => .InRow,
+                    _ => .InBody,
+                }
+                b.template_modes[b.template_modes.len() - 1] = mode
+                b.mode = mode
+                continue
+            },
+            .InFrameset | .AfterFrameset | .AfterAfterFrameset => {
+                if name == "noframes" {
+                    b.start_in_head(move tag)?
+                } else if b.mode == .InFrameset && name == "frameset" {
+                    let _ = b.open_element(move tag)?
+                } else if b.mode == .InFrameset && name == "frame" {
+                    let _ = b.add_element(move tag)?
+                }
+                return
+            },
+            _ => {},
+        }
+        let _ = b.advance()?
+    }
+}
+
+priv fn TreeBuilder.start_in_head(mut b: TreeBuilder, move tag: HtmlTag) fails { html.ParseError } {
+    match tag.name {
+        "title" => b.open_raw(move tag, .Rcdata)?,
+        "script" => b.open_raw(move tag, .Script)?,
+        "style" | "noframes" | "noscript" => b.open_raw(move tag, .RawText)?,
+        "template" => {
+            let _ = b.open_element(move tag)?
+            b.active.push(0)
+            b.frameset_ok = false
+            b.mode = .InTemplate
+            b.template_modes.push(.InTemplate)
+        },
+        _ => { let _ = b.add_element(move tag)? },
+    }
+}
+
+/// Rules for <table>, its sections and its rows. Returns false to try again in the new mode.
+priv fn TreeBuilder.start_in_table(mut b: TreeBuilder, mut tag: HtmlTag) -> bool fails { html.ParseError } {
+    let name = tag.name.clone()
+    match b.mode {
+        .InTableBody if name is "tr" | "td" | "th" => {
+            b.clear_to(.InTableBody)
+            b.mode = .InRow
+            if name != "tr" {
+                let _ = b.open_implied("tr")?
+                return false
+            }
+            let _ = b.open_element(std.mem.take(mut tag))?
+            return true
+        },
+        .InRow if name is "td" | "th" => {
+            b.clear_to(.InRow)
+            let _ = b.open_element(std.mem.take(mut tag))?
+            b.mode = .InCell
+            b.active.push(0)
+            return true
+        },
+        .InTableBody | .InRow if is_table_part(name) => return !b.leave_table_part(),
+        _ => {},
+    }
+    match name {
+        "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+            b.clear_to(.InTable)
+            let _ = b.open_element(std.mem.take(mut tag))?
+            if name == "caption" { b.active.push(0) }
+            b.mode = match name { "caption" => .InCaption, "colgroup" => .InColumnGroup, _ => .InTableBody }
+        },
+        "col" => {
+            b.clear_to(.InTable)
+            let _ = b.open_implied("colgroup")?
+            b.mode = .InColumnGroup
+            return false
+        },
+        "td" | "th" | "tr" => {
+            b.clear_to(.InTable)
+            let _ = b.open_implied("tbody")?
+            b.mode = .InTableBody
+            return false
+        },
+        "table" => {
+            if !b.in_scope("table", .Table) { return true }
+            b.pop_through("table")
+            b.reset_mode()
+            return false
+        },
+        "style" | "script" | "template" => b.start_in_head(std.mem.take(mut tag))?,
+        "form" => {
+            if b.form == 0 && !b.has_open("template") { b.form = b.add_element(std.mem.take(mut tag))? }
+        },
+        _ => {
+            if name == "input" && is_hidden_input(tag) {
+                let _ = b.add_element(std.mem.take(mut tag))?
+                return true
+            }
+            b.foster = true
+            b.start_in_body(std.mem.take(mut tag))?
+            b.foster = false
+        },
+    }
+    true
+}
+
+priv fn is_hidden_input(tag: HtmlTag) -> bool {
+    for attr in tag.attrs { if attr.name == "type" { return std.text.eq_ignore_ascii_case(attr.value, "hidden") } }
+    false
+}
+
+/// Closes an open <li>, <dd> or <dt> that a new list item ends.
+priv fn TreeBuilder.close_list_item(mut b: TreeBuilder, name: str) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let node: view HtmlNode = b.tree.nodes[b.open[i]]
+        if node.kind == .Html && (node.tag == name || (name != "li" && node.tag is "dd" | "dt")) {
+            b.open.truncate(i)
+            return
+        }
+        if node.traits & SPECIAL != 0 && !(node.kind == .Html && node.tag is "address" | "div" | "p") { return }
+    }
+}
+
+priv fn TreeBuilder.start_in_body(mut b: TreeBuilder, move tag: HtmlTag) fails { html.ParseError } {
+    match tag.name {
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" |
+        "noscript" => {
+            // <noscript> is raw text here too, because scripting is on.
+            if tag.name == "noscript" { b.reconstruct()? }
+            b.start_in_head(move tag)?
+        },
+        "body" => {
+            if b.open.len() > 1 && b.tree.is_html(b.open[1], "body") && !b.has_open("template") {
+                b.frameset_ok = false
+                b.merge_attrs(b.open[1], move tag)
+            }
+        },
+        "frameset" => {
+            if b.frameset_ok && b.open.len() > 1 && b.tree.is_html(b.open[1], "body") {
+                b.tree.detach(b.open[1])
+                b.tree.body = 0
+                b.open.truncate(1)
+                let _ = b.open_element(move tag)?
+                b.mode = .InFrameset
+            }
+        },
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" |
+        "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" |
+        "search" | "section" | "summary" | "ul" => {
+            b.close_p()
+            let _ = b.open_element(move tag)?
+        },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            b.close_p()
+            if b.tree.nodes[b.current()].kind == .Html && is_heading(b.tree.nodes[b.current()].tag) { b.pop() }
+            let _ = b.open_element(move tag)?
+        },
+        "pre" | "listing" => {
+            b.close_p()
+            let _ = b.open_element(move tag)?
+            b.skip_newline = true
+            b.frameset_ok = false
+        },
+        "form" => {
+            let in_template = b.has_open("template")
+            if b.form != 0 && !in_template { return }
+            b.close_p()
+            let id = b.open_element(move tag)?
+            if !in_template { b.form = id }
+        },
+        "li" | "dd" | "dt" => {
+            b.frameset_ok = false
+            b.close_list_item(tag.name)
+            b.close_p()
+            let _ = b.open_element(move tag)?
+        },
+        "plaintext" => {
+            b.close_p()
+            b.open_raw(move tag, .PlainText)?
+        },
+        "button" => {
+            let _ = b.close("button", .Default)
+            b.reconstruct()?
+            let _ = b.open_element(move tag)?
+            b.frameset_ok = false
+        },
+        "a" | "nobr" | "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u" => {
+            if tag.name == "a" {
+                let old = b.last_active("a")
+                if old != 0 {
+                    b.adopt("a")?
+                    remove_id(mut b.active, old)
+                    remove_id(mut b.open, old)
+                }
+            }
+            b.reconstruct()?
+            if tag.name == "nobr" && b.in_scope("nobr", .Default) {
+                b.adopt("nobr")?
+                b.reconstruct()?
+            }
+            let id = b.open_element(move tag)?
+            b.activate(id)
+        },
+        "applet" | "marquee" | "object" => {
+            b.reconstruct()?
+            let _ = b.open_element(move tag)?
+            b.active.push(0)
+            b.frameset_ok = false
+        },
+        "table" => {
+            if !b.quirks { b.close_p() }
+            let _ = b.open_element(move tag)?
+            b.frameset_ok = false
+            b.mode = .InTable
+        },
+        "area" | "br" | "embed" | "img" | "image" | "keygen" | "wbr" => {
+            if tag.name == "image" { tag.name = "img" }
+            b.reconstruct()?
+            let _ = b.add_element(move tag)?
+            b.frameset_ok = false
+        },
+        "input" => {
+            if b.in_scope("select", .Default) { b.pop_through("select") }
+            b.reconstruct()?
+            if !is_hidden_input(tag) { b.frameset_ok = false }
+            let _ = b.add_element(move tag)?
+        },
+        "param" | "source" | "track" => { let _ = b.add_element(move tag)? },
+        "hr" => {
+            b.close_p()
+            if b.in_scope("select", .Default) { b.close_implied("") }
+            let _ = b.add_element(move tag)?
+            b.frameset_ok = false
+        },
+        "textarea" => {
+            b.open_raw(move tag, .Rcdata)?
+            b.skip_newline = true
+            b.frameset_ok = false
+        },
+        "xmp" => {
+            b.close_p()
+            b.reconstruct()?
+            b.frameset_ok = false
+            b.open_raw(move tag, .RawText)?
+        },
+        "iframe" => {
+            b.frameset_ok = false
+            b.open_raw(move tag, .RawText)?
+        },
+        "noembed" => b.open_raw(move tag, .RawText)?,
+        "select" => {
+            if b.in_scope("select", .Default) {
+                b.pop_through("select")
+                return
+            }
+            b.reconstruct()?
+            let _ = b.open_element(move tag)?
+            b.frameset_ok = false
+        },
+        "option" | "optgroup" => {
+            if b.in_scope("select", .Default) {
+                b.close_implied(if tag.name == "option" { "optgroup" } else { "" })
+            } else if b.current_is("option") {
+                b.pop()
+            }
+            b.reconstruct()?
+            let _ = b.open_element(move tag)?
+        },
+        "rb" | "rtc" | "rp" | "rt" => {
+            if b.in_scope("ruby", .Default) { b.close_implied(if tag.name is "rp" | "rt" { "rtc" } else { "" }) }
+            let _ = b.open_element(move tag)?
+        },
+        "math" | "svg" => {
+            b.reconstruct()?
+            let kind: HtmlKind = if tag.name == "svg" { .Svg } else { .MathMl }
+            b.open_foreign(move tag, kind)?
+        },
+        "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {},
+        _ => {
+            b.reconstruct()?
+            let _ = b.open_element(move tag)?
+        },
+    }
+}
+
+priv fn TreeBuilder.end(mut b: TreeBuilder, name: str) fails { html.ParseError } {
+    while true {
+        match b.mode {
+            .Initial => {},
+            .BeforeHtml | .BeforeHead => if !(name is "head" | "body" | "html" | "br") { return },
+            .InHead | .AfterHead => {
+                if name == "template" {
+                    b.end_template()
+                    return
+                }
+                if b.mode == .InHead && name == "head" {
+                    let _ = b.advance()?
+                    return
+                }
+                if !(name is "body" | "html" | "br") { return }
+            },
+            .InBody => {
+                if name is "body" | "html" {
+                    if !b.in_scope("body", .Default) { return }
+                    b.mode = .AfterBody
+                    if name == "body" { return }
+                    continue
+                }
+                b.end_in_body(name)?
+                return
+            },
+            .InTemplate => {
+                if name == "template" { b.end_template() }
+                return
+            },
+            .AfterBody => {
+                if name == "html" {
+                    b.mode = .AfterAfterBody
+                    return
+                }
+            },
+            .InFrameset => {
+                if name == "frameset" && !b.current_is("html") {
+                    b.pop()
+                    if !b.current_is("frameset") { b.mode = .AfterFrameset }
+                }
+                return
+            },
+            .AfterFrameset => {
+                if name == "html" { b.mode = .AfterAfterFrameset }
+                return
+            },
+            .AfterAfterFrameset => return,
+            .AfterAfterBody => {},
+            _ => {
+                if b.end_in_table(name)? { return }
+                continue
+            },
+        }
+        let _ = b.advance()?
+    }
+}
+
+/// Rules for every table mode. Returns false to try again in the new mode.
+priv fn TreeBuilder.end_in_table(mut b: TreeBuilder, name: str) -> bool fails { html.ParseError } {
+    // Whether `name` closes the part this mode is about.
+    let own = match b.mode {
+        .InCaption => name == "caption",
+        .InColumnGroup => name == "colgroup",
+        .InTableBody => name is "tbody" | "tfoot" | "thead",
+        .InRow => name == "tr",
+        .InCell => name is "td" | "th",
+        _ => false,
+    }
+    if own {
+        if b.mode == .InCell {
+            if b.close(name, .Table) {
+                b.clear_to_marker()
+                b.mode = .InRow
+            }
+        } else if b.mode != .InTableBody || b.in_scope(name, .Table) {
+            let _ = b.leave_table_part()
+        }
+        return true
+    }
+    if b.mode == .InColumnGroup {
+        if name == "template" { b.end_template() }
+        return name is "col" | "template" || !b.leave_table_part()
+    }
+    if name == "table" {
+        if b.mode == .InCell && !b.in_scope("table", .Table) { return true }
+        if b.mode != .InTable { return !b.leave_table_part() }
+        if b.in_scope("table", .Table) {
+            b.pop_through("table")
+            b.reset_mode()
+        }
+        return true
+    }
+    if name is "body" | "html" { return true }
+    if is_table_part(name) {
+        // An outer part ends the inner one. Any other part is ignored.
+        let outer = match b.mode {
+            .InRow => name is "tbody" | "tfoot" | "thead",
+            .InCell => name is "tbody" | "tfoot" | "thead" | "tr",
+            _ => false,
+        }
+        return !(outer && b.in_scope(name, .Table) && b.leave_table_part())
+    }
+    if name == "template" {
+        b.end_template()
+        return true
+    }
+    b.foster = !(b.mode is .InCaption | .InCell)
+    b.end_in_body(name)?
+    b.foster = false
+    true
+}
+
+priv fn TreeBuilder.end_template(mut b: TreeBuilder) {
+    if !b.has_open("template") { return }
+    b.pop_through("template")
+    b.clear_to_marker()
+    b.template_modes.truncate(b.template_modes.len() - 1)
+    b.reset_mode()
+}
+
+priv fn TreeBuilder.end_other(mut b: TreeBuilder, name: str) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.tree.is_html(b.open[i], name) {
+            b.open.truncate(i)
+            return
+        }
+        if b.tree.nodes[b.open[i]].traits & SPECIAL != 0 { return }
+    }
+}
+
+priv fn TreeBuilder.end_in_body(mut b: TreeBuilder, name: str) fails { html.ParseError } {
+    match name {
+        "template" => b.end_template(),
+        "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details" | "dialog" | "dir" | "div" |
+        "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "listing" | "main" | "menu" |
+        "nav" | "ol" | "pre" | "search" | "section" | "select" | "summary" | "ul" | "dd" | "dt" => {
+            let _ = b.close(name, .Default)
+        },
+        "li" => { let _ = b.close("li", .List) },
+        "form" => {
+            if b.has_open("template") {
+                let _ = b.close("form", .Default)
+                return
+            }
+            let form = b.form
+            b.form = 0
+            if form == 0 || !b.in_scope("form", .Default) { return }
+            b.close_implied("")
+            remove_id(mut b.open, form)
+        },
+        "p" => {
+            if !b.in_scope("p", .Button) { let _ = b.open_implied("p")? }
+            b.close_p()
+        },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            if !b.heading_in_scope() { return }
+            b.close_implied("")
+            while true {
+                let node: view HtmlNode = b.tree.nodes[b.current()]
+                let done = node.kind == .Html && is_heading(node.tag)
+                b.pop()
+                if done { return }
+            }
+        },
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" =>
+            b.adopt(name)?,
+        "applet" | "marquee" | "object" => if b.close(name, .Default) { b.clear_to_marker() },
+        "br" => b.start_in_body(HtmlTag { name: "br" })?,
+        _ => b.end_other(name),
+    }
+}
+
+/// How many bytes of whitespace start `text`.
+priv fn leading_space(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn only_space(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) { if std.text.is_ascii_space(b) { out.push_byte(b) } }
+    out
+}
+
+priv fn TreeBuilder.text(mut b: TreeBuilder, move text: str) fails { html.ParseError } {
+    while !text.is_empty() {
+        let space = leading_space(text)
+        match b.mode {
+            .InBody | .InCaption | .InCell | .InTemplate => {
+                b.reconstruct()?
+                b.add_text(text)?
+                if space < text.len() { b.frameset_ok = false }
+                return
+            },
+            .InTable | .InTableBody | .InRow => {
+                let node: view HtmlNode = b.tree.nodes[b.current()]
+                if space == text.len() && node.kind == .Html &&
+                    node.tag is "table" | "tbody" | "tfoot" | "thead" | "tr" {
+                    b.add_text(text)?
+                    return
+                }
+                b.foster = true
+                b.reconstruct()?
+                b.add_text(text)?
+                b.foster = false
+                if space < text.len() { b.frameset_ok = false }
+                return
+            },
+            .InFrameset | .AfterFrameset => {
+                b.add_text(only_space(text))?
+                return
+            },
+            .AfterAfterFrameset => return,
+            _ => {},
+        }
+        if space > 0 {
+            if b.mode is .InHead | .AfterHead | .InColumnGroup {
+                b.add_text(text[0..space])?
+            } else if b.mode is .AfterBody | .AfterAfterBody {
+                b.reconstruct()?
+                b.add_text(text[0..space])?
+            }
+            text = text[space..].clone()
+            continue
+        }
+        if b.mode == .InColumnGroup {
+            if !b.leave_table_part() {
+                b.add_text(only_space(text))?
+                return
+            }
+        } else {
+            let _ = b.advance()?
+        }
+    }
+}
+
+// Foreign content.
+
+priv fn TreeBuilder.open_foreign(mut b: TreeBuilder, move tag: HtmlTag, kind: HtmlKind) fails { html.ParseError } {
+    let HtmlTag { name, attrs, self_closing } = move tag
+    if kind == .Svg {
+        name = restore_case(SVG_TAGS, name)
+        for i in 0..attrs.len() { attrs[i].name = restore_case(SVG_ATTRS, attrs[i].name) }
+    } else {
+        for i in 0..attrs.len() { if attrs[i].name == "definitionurl" { attrs[i].name = "definitionURL" } }
+    }
+    let traits = foreign_traits(kind, name)
+    let id = b.insert_node(HtmlNode { kind, tag: name, attrs, traits })?
+    if !self_closing { b.push(id)? }
+}
+
+priv fn TreeBuilder.is_text_point(b: TreeBuilder, id: u64) -> bool {
+    b.tree.nodes[id].kind == .MathMl && b.tree.nodes[id].tag is "mi" | "mo" | "mn" | "ms" | "mtext"
+}
+
+priv fn TreeBuilder.is_html_point(b: TreeBuilder, id: u64) -> bool {
+    let node: view HtmlNode = b.tree.nodes[id]
+    if node.kind == .Svg { return node.traits & SCOPE != 0 }
+    if node.kind != .MathMl || node.tag != "annotation-xml" { return false }
+    let .Some(encoding) = b.tree.attr(id, "encoding") else { return false }
+    std.text.eq_ignore_ascii_case(encoding, "text/html") || std.text.eq_ignore_ascii_case(encoding, "application/xhtml+xml")
+}
+
+/// Whether the current element applies the foreign content rules to text.
+priv fn TreeBuilder.in_foreign(b: TreeBuilder) -> bool {
+    let id = b.current()
+    b.tree.nodes[id].kind is .Svg | .MathMl && !b.is_text_point(id) && !b.is_html_point(id)
+}
+
+priv fn TreeBuilder.start_is_foreign(b: TreeBuilder, name: str) -> bool {
+    let id = b.current()
+    if !(b.tree.nodes[id].kind is .Svg | .MathMl) || b.is_html_point(id) { return false }
+    if b.is_text_point(id) { return name is "mglyph" | "malignmark" }
+    !(name == "svg" && b.tree.nodes[id].kind == .MathMl && b.tree.nodes[id].tag == "annotation-xml")
+}
+
+priv fn leaves_foreign(tag: HtmlTag) -> bool {
+    if tag.name == "font" {
+        for attr in tag.attrs { if attr.name is "color" | "face" | "size" { return true } }
+        return false
+    }
+    tag.name is "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" |
+        "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" |
+        "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" |
+        "table" | "tt" | "u" | "ul" | "var"
+}
+
+priv fn TreeBuilder.start_tag(mut b: TreeBuilder, move tag: HtmlTag) fails { html.ParseError } {
+    if b.start_is_foreign(tag.name) {
+        if !leaves_foreign(tag) {
+            let kind = b.tree.nodes[b.current()].kind
+            b.open_foreign(move tag, kind)?
+            return
+        }
+        while b.in_foreign() { b.pop() }
+    }
+    b.start(move tag)?
+}
+
+priv fn TreeBuilder.end_tag(mut b: TreeBuilder, name: str) fails { html.ParseError } {
+    if b.tree.nodes[b.current()].kind is .Svg | .MathMl {
+        if name is "br" | "p" {
+            while b.in_foreign() { b.pop() }
+        } else {
+            let i = b.open.len()
+            while i > 1 {
+                i -= 1
+                let node: view HtmlNode = b.tree.nodes[b.open[i]]
+                if node.kind == .Html { break }
+                if std.text.eq_ignore_ascii_case(node.tag, name) {
+                    b.open.truncate(i)
+                    return
+                }
+            }
+        }
+    }
+    b.end(name)?
+}
+
+// Input.
+
+priv fn TreeBuilder.text_token(mut b: TreeBuilder, raw: [u8], decode: bool) fails { html.ParseError } {
+    let text = if decode { decoded(raw, .Data) } else { std.text.from_utf8_lossy(raw) }
+    if b.skip_newline && text.starts_with("\n") { text = text[1..].clone() }
+    b.skip_newline = false
+    if b.content != .Markup {
+        b.add_text(text.replace("\0", "\u{fffd}"))?
+    } else if b.in_foreign() {
+        if leading_space(text) < text.len() { b.frameset_ok = false }
+        b.add_text(text.replace("\0", "\u{fffd}"))?
+    } else {
+        if std.bytes.find_byte(text, 0, text.len(), 0) < text.len() { text = text.replace("\0", "") }
+        b.text(move text)?
+    }
+}
+
+/// Handles `<!`, `<?` and `</` followed by something other than a letter. Returns the next position.
+priv fn TreeBuilder.declaration(mut b: TreeBuilder, data: [u8], at: u64) -> u64 fails { html.ParseError } {
+    let n = data.len()
+    let rest = data[at..]
+    b.skip_newline = false
+    if rest.starts_with(b"</>") { return at + 3 }
+    if rest.starts_with(b"<!--") {
+        let text = ""
+        let next = read_comment(data, at + 4, mut text)
+        b.add_comment(move text)?
+        return next
+    }
+    if rest.starts_with(b"<![CDATA[") && b.tree.nodes[b.current()].kind is .Svg | .MathMl {
+        let end = std.bytes.find(data, at + 9, n, b"]]>")
+        b.text_token(data[at + 9..end], false)?
+        return std.num.min(end + 3, n)
+    }
+    let end = find_or_end(data, at, '>')
+    let next = std.num.min(end + 1, n)
+    if tag_starts(rest, b"<!doctype") {
+        if b.mode == .Initial {
+            b.quirks = doctype_is_quirky(data[at + 9..end])
+            b.mode = .BeforeHtml
+        }
+        return next
+    }
+    let from = if data[at + 1] == '?' { at + 1 } else { at + 2 }
+    b.add_comment(text_of(data[from..end]))?
+    next
+}
+
+priv fn tag_starts(data: [u8], lower: [u8]) -> bool {
+    if data.len() < lower.len() { return false }
+    for i in 0..lower.len() { if std.text.ascii_lower(data[i]) != lower[i] { return false } }
+    true
+}
+
+/// Reads the content of a raw text element and closes it. Returns the position of its end tag.
+priv fn TreeBuilder.raw_content(mut b: TreeBuilder, data: [u8], at: u64) -> u64 fails { html.ParseError } {
+    let end = match b.content {
+        .Script => script_end(data, at),
+        .PlainText => data.len(),
+        _ => raw_end(data, at, b.tree.nodes[b.current()].tag),
+    }
+    // <plaintext> reopens formatting inside itself, unlike the other raw text elements.
+    if b.content == .PlainText { b.reconstruct()? }
+    b.text_token(data[at..end], b.content == .Rcdata)?
+    b.content = .Markup
+    b.pop()
+    end
+}
+
+priv fn parse_html(input: str) -> HtmlTree fails { html.ParseError } {
+    if input.len() > MAX_HTML_BYTES { fail html.ParseError.InputTooLarge { limit: MAX_HTML_BYTES } }
+    if std.bytes.find_byte(input, 0, input.len(), '\r') < input.len() {
+        return parse_lines(input.replace("\r\n", "\n").replace("\r", "\n"))?
+    }
+    parse_lines(input)?
+}
+
+/// Parses input whose line endings are all `\n`.
+priv fn parse_lines(source: str) -> HtmlTree fails { html.ParseError } {
+    let data: [u8] = source
+    let n = data.len()
+    let b = TreeBuilder { tree: HtmlTree { nodes: [HtmlNode { kind: .Document }] } }
+    let attrs_used: u64 = 0
+    let at: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    while at < n || b.content != .Markup {
+        if b.content != .Markup {
+            at = b.raw_content(data, at)?
+            // Its end tag closes the element, which is already done.
+            if at < n {
+                let ignored = HtmlTag {}
+                at = read_tag(data, at + 2, mut ignored, mut attrs_used)? ?? n
+            }
+            continue
+        }
+        let end = text_end(data, at)
+        if end > at {
+            b.text_token(data[at..end], true)?
+            at = end
+            continue
+        }
+        let closing = data[at + 1] == '/'
+        let name_at = if closing { at + 2 } else { at + 1 }
+        if !is_letter(data[name_at]) {
+            at = b.declaration(data, at)?
+            continue
+        }
+        b.skip_newline = false
+        let tag = HtmlTag {}
+        let .Some(next) = read_tag(data, name_at, mut tag, mut attrs_used)? else { break }
+        at = next
+        if closing { b.end_tag(tag.name)? } else { b.start_tag(move tag)? }
+    }
+    b.finish()?
+}
+
+/// Creates whatever the page left out once the input ends.
+priv fn TreeBuilder.finish(move b: TreeBuilder) -> HtmlTree fails { html.ParseError } {
+    while true {
+        if b.has_open("template") { b.end_template() } else if b.mode is .InBody | .AfterBody | .AfterAfterBody || !b.advance()? { break }
+    }
+    let TreeBuilder { tree, .. } = move b
+    tree
+}

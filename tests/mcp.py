@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""MCP stdio integration tests against loopback fixtures. Set CLI_BIN to test another build.
+
+A failed method is added to tests/regressions.json, see scripts/gate.py.
+"""
+import base64
+import http.client
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+import cli
+
+TOOLS = {"browser_" + name for name in
+         ("navigate", "back", "forward", "reload", "close", "snapshot", "markdown", "links", "search",
+          "interactive_elements", "detect_forms", "count", "get_attribute", "extract", "screenshot")}
+DEEP = "<div>" * 200
+FORM = f"""<title>Form</title><base href="/app/"><a href="x">Go</a><a>no</a><div hidden><a href="h">hid</a></div>
+<div aria-hidden="true"><button>gone</button></div><b id="who">Named</b><button aria-labelledby="who">x</button>
+<form id="f" action="go" method="POST"><label for="q">Query <i>text</i></label><input id="q" name="q" value="v" required>
+<label>Pass<input type="password" name="p" value="{cli.SECRET}"></label><input type="hidden" name="h" value="1">
+<input type="checkbox" name="c" checked><select name="s"><option value="1">One<option value="2" selected>Two</select>
+<textarea name="t">hello</textarea><button>Send</button></form><form></form><input form="f" name="late">
+<ul><li class="r">1 </li><li class="r"> 2</li></ul>"""
+PAGES = {
+    "/links": '<title>Links</title><base href="/dir/"><a href="a">A\n  b</a><a>none</a>'
+              '<a href="https://example.org/x">out</a>',
+    "/long": "<title>Long</title><p>" + "é" * 5000 + "</p>",
+    "/deep": DEEP,
+    "/form": FORM,
+    "/many": "<form>" + "<input name=n>" * 5000 + "</form>" + "<form></form>" * 200,
+    "/wide": "<select>" + "<option>o" * 20000 + "</select>" + "<p>" + "x" * 1000 + "</p>" + "<i>y</i>" * 40000,
+}
+
+
+class McpHandler(cli.Handler):
+    def do_GET(self):
+        self.server.paths.append(self.path)
+        kind, body = "text/html; charset=utf-8", PAGES.get(self.path)
+        if self.path == "/plain":
+            kind, body = "text/plain", "1 <b> 2"
+        elif self.path == "/image":
+            kind, body = "image/png", "png"
+        if body is None:
+            return super().do_GET()
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Client:
+    """One `ichor mcp` process, driven a line at a time."""
+
+    def __init__(self, *args):
+        self.home = tempfile.TemporaryDirectory()
+        env = {"HOME": self.home.name, "PATH": "/usr/bin:/bin", "TMPDIR": self.home.name}
+        self.process = subprocess.Popen([str(cli.BINARY), "mcp", *args], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        cwd=self.home.name, env=env, bufsize=0)
+        self.pending = b""
+        self.last = 0
+
+    def send(self, data):
+        self.process.stdin.write(data)
+
+    def receive(self, timeout=20):
+        while b"\n" not in self.pending:
+            if not select.select([self.process.stdout], [], [], timeout)[0]:
+                raise AssertionError("no reply")
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                raise AssertionError("server closed stdout")
+            self.pending += chunk
+        line, self.pending = self.pending.split(b"\n", 1)
+        return json.loads(line)
+
+    def raw(self, line):
+        self.send(line + b"\n")
+        return self.receive()
+
+    def request(self, method, **params):
+        self.last += 1
+        reply = self.raw(json.dumps({"jsonrpc": "2.0", "id": self.last, "method": method, "params": params}).encode())
+        assert reply["id"] == self.last and reply["jsonrpc"] == "2.0", reply
+        return reply
+
+    def finish(self):
+        """Close stdin and return (exit code, unread stdout, stderr)."""
+        self.process.stdin.close()
+        out, err = self.process.stdout.read(), self.process.stderr.read()
+        code = self.process.wait(20)
+        return code, self.pending + out, err
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait()
+        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+            pipe.close()
+        self.home.cleanup()
+
+
+class HttpServer:
+    """One `ichor mcp --http` process on a free port."""
+
+    def __init__(self, *args):
+        self.home = tempfile.TemporaryDirectory()
+        env = {"HOME": self.home.name, "PATH": "/usr/bin:/bin", "TMPDIR": self.home.name}
+        self.process = subprocess.Popen([str(cli.BINARY), "mcp", "--http", "--port", "0", *args],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        cwd=self.home.name, env=env)
+        if not select.select([self.process.stderr], [], [], 20)[0]:
+            self.stop()
+            raise AssertionError("server did not start")
+        line = self.process.stderr.readline().decode()
+        match = re.fullmatch(r"ichor: MCP listening on http://127\.0\.0\.1:(\d+)/mcp\n", line)
+        if not match:
+            self.stop()
+            raise AssertionError(line)
+        self.port = int(match[1])
+
+    def send(self, body=b"", session=None, method="POST", path="/mcp", headers=()):
+        """Return (status, headers, body). A header set to None is left out."""
+        fields = {"Host": f"127.0.0.1:{self.port}", "Content-Type": "application/json", "Mcp-Session-Id": session,
+                  "Content-Length": str(len(body)), **dict(headers)}
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        try:
+            connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            for name, value in fields.items():
+                for item in value if isinstance(value, list) else [value]:
+                    if item is not None:
+                        connection.putheader(name, item)
+            connection.endheaders(body)
+            reply = connection.getresponse()
+            return reply.status, reply.headers, reply.read()
+        finally:
+            connection.close()
+
+    def stop(self):
+        """End the process once and return everything it printed after the first line."""
+        if self.process.stdout.closed:
+            return b""
+        self.process.kill()
+        out, err = self.process.communicate()
+        self.home.cleanup()
+        return out + err
+
+
+INITIALIZE = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}).encode()
+PING = b'{"jsonrpc":"2.0","id":7,"method":"ping"}'
+
+
+class HttpClient:
+    """An initialized HTTP session with the same request() as Client."""
+
+    def __init__(self, server):
+        self.server, self.last = server, 0
+        status, headers, _ = server.send(INITIALIZE)
+        assert status == 200, status
+        self.session = headers["Mcp-Session-Id"]
+
+    def request(self, method, **params):
+        self.last += 1
+        body = json.dumps({"jsonrpc": "2.0", "id": self.last, "method": method, "params": params}).encode()
+        status, _, reply = self.server.send(body, self.session)
+        assert status == 200, (status, reply)
+        return json.loads(reply)
+
+
+class McpTests(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = cli.Server(("127.0.0.1", 0), McpHandler)
+        cls.server.paths = []
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.client = self.start("--allow-private-network")
+
+    def start(self, *args):
+        client = Client(*args)
+        self.addCleanup(client.stop)
+        return client
+
+    def call(self, name, client=None, **arguments):
+        reply = (client or self.client).request("tools/call", name="browser_" + name, arguments=arguments)
+        result = reply["result"]
+        self.assertEqual([item["type"] for item in result["content"]], ["text"])
+        return result["isError"], result["content"][0]["text"]
+
+    def ok(self, name, **arguments):
+        failed, text = self.call(name, **arguments)
+        self.assertFalse(failed, text)
+        return text
+
+    def fails(self, reason, name, **arguments):
+        failed, text = self.call(name, **arguments)
+        self.assertTrue(failed, text)
+        self.assertIn(reason, text)
+        self.assertNotIn(cli.SECRET, text)
+
+    def error(self, line, code, id=None):
+        reply = self.client.raw(line)
+        self.assertEqual((reply["error"]["code"], reply["id"]), (code, id))
+
+    def test_handshake_and_tool_list(self):
+        for asked, want in (("2024-11-05", "2024-11-05"), ("2025-06-18", "2025-06-18"), ("1999-01-01", "2025-11-25")):
+            result = self.client.request("initialize", protocolVersion=asked, capabilities={}, clientInfo={})["result"]
+            self.assertEqual(result["protocolVersion"], want)
+            self.assertEqual((result["capabilities"], result["serverInfo"]["name"]), ({"tools": {}}, "ichor"))
+        self.client.send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        self.assertEqual(self.client.request("ping")["result"], {})
+        tools = self.client.request("tools/list")["result"]["tools"]
+        self.assertEqual({tool["name"] for tool in tools}, TOOLS)
+        for tool in tools:
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.assertTrue(tool["description"])
+        self.assertEqual(self.client.finish(), (0, b"", b""))
+
+    def test_slim_lists_fewer_tools_but_runs_all(self):
+        slim = {"browser_" + name for name in ("navigate", "snapshot", "markdown", "close", "screenshot")}
+        for client in (self.start("--slim", "--allow-private-network"), HttpClient(self.serve("--slim", "--allow-private-network"))):
+            with self.subTest(client=type(client).__name__):
+                tools = client.request("tools/list")["result"]["tools"]
+                self.assertEqual({tool["name"] for tool in tools}, slim)
+                self.assertFalse(self.call("navigate", client=client, url=self.base + "/form")[0])
+                self.assertEqual(self.call("count", client=client, selector="li.r"), (False, "2"))
+
+    def serve(self, *args):
+        server = HttpServer(*args)
+        self.addCleanup(server.stop)
+        return server
+
+    def test_http_session_lifecycle(self):
+        server = self.serve()
+        status, headers, body = server.send(INITIALIZE)
+        self.assertEqual((status, headers["Content-Type"], headers["Cache-Control"]), (200, "application/json", "no-store"))
+        self.assertIsNone(headers["Access-Control-Allow-Origin"])
+        self.assertEqual(json.loads(body)["result"]["protocolVersion"], "2025-06-18")
+        session = headers["Mcp-Session-Id"]
+        self.assertRegex(session, r"\A[0-9a-f]{32}\Z")
+        note = b'{"jsonrpc":"2.0","method":"notifications/initialized"}'
+        status, _, body = server.send(note, session, headers={"MCP-Protocol-Version": "2025-06-18"})
+        self.assertEqual((status, body), (202, b""))
+        status, headers, body = server.send(PING, session)
+        self.assertEqual((status, json.loads(body)), (200, {"jsonrpc": "2.0", "id": 7, "result": {}}))
+        self.assertIsNone(headers["Mcp-Session-Id"])
+        self.assertEqual(server.send(INITIALIZE, session)[0], 400)
+        self.assertEqual(server.send(method="DELETE", session=session)[0], 204)
+        self.assertEqual(server.send(PING, session)[0], 404)
+        self.assertEqual(server.send(method="DELETE", session=session)[0], 404)
+
+    def test_http_clients_are_isolated(self):
+        server = self.serve("--allow-private-network")
+        one, two = HttpClient(server), HttpClient(server)
+        self.assertNotEqual(one.session, two.session)
+        self.assertFalse(self.call("navigate", client=one, url=self.base + "/form")[0])
+        ref = self.call("interactive_elements", client=one)[1].split(" ")[0].removeprefix("ref=")
+        for name, arguments in (("snapshot", {}), ("back", {}), ("reload", {}), ("screenshot", {}),
+                                ("get_attribute", {"ref": ref, "attribute": "href"})):
+            with self.subTest(name=name):
+                failed, text = self.call(name, client=two, **arguments)
+                self.assertTrue(failed)
+                self.assertNotIn("/form", text)
+        self.assertFalse(self.call("navigate", client=two, url=self.base + "/long")[0])
+        self.assertIn("Title: Long", self.call("snapshot", client=two)[1])
+        self.assertIn("Title: Form", self.call("snapshot", client=one)[1])
+        self.call("close", client=two)
+        self.assertEqual(server.send(method="DELETE", session=two.session)[0], 204)
+        self.assertIn("Title: Form", self.call("snapshot", client=one)[1])
+        # A new client starts empty, even on a slot another client used.
+        self.assertTrue(self.call("snapshot", client=HttpClient(server))[0])
+        # No session, a wrong one or a near miss reaches nobody's page.
+        call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "browser_snapshot"}}).encode()
+        near = one.session[:-1] + ("0" if one.session[-1] != "0" else "1")
+        for session, want in ((None, 400), ("", 404), (near, 404), (one.session[:8], 404)):
+            with self.subTest(session=session):
+                status, _, body = server.send(call, session)
+                self.assertEqual(status, want)
+                self.assertNotIn(b"Form", body)
+        self.assertNotIn(one.session.encode(), server.stop())
+
+    def test_http_refuses_browsers_and_foreign_hosts(self):
+        server = self.serve()
+        session = HttpClient(server).session
+        port = server.port
+        for host in (f"127.0.0.1:{port}", "127.0.0.1", f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}"):
+            with self.subTest(host=host):
+                self.assertEqual(server.send(PING, session, headers={"Host": host})[0], 200)
+        for host in ("evil.test", f"evil.test:{port}", f"127.0.0.1.evil.test:{port}", f"localhost.evil.test:{port}",
+                     "127.0.0.1:x", "127.0.0.1:", "user@127.0.0.1", "0.0.0.0", "", None,
+                     [f"127.0.0.1:{port}", "evil.test"], ["evil.test", f"127.0.0.1:{port}"]):
+            with self.subTest(host=host):
+                self.assertIn(server.send(PING, session, headers={"Host": host})[0], (400, 403))
+        for origin in ("https://evil.test", "null", f"http://127.0.0.1:{port}", "", "\xff"):
+            for method in ("POST", "DELETE", "OPTIONS", "GET"):
+                with self.subTest(origin=origin, method=method):
+                    status, headers, _ = server.send(PING, session, method=method, headers={"Origin": origin})
+                    self.assertEqual(status, 403)
+                    self.assertIsNone(headers["Access-Control-Allow-Origin"])
+        self.assertEqual(server.send(PING, session)[0], 200)
+
+    def test_http_rejects_bad_requests(self):
+        server = self.serve()
+        session = HttpClient(server).session
+        for want, options in ((404, {"path": "/"}), (404, {"path": "/mcp/x"}), (405, {"method": "GET"}),
+                              (405, {"method": "PUT"}), (415, {"headers": {"Content-Type": "text/plain"}}),
+                              (415, {"headers": {"Content-Type": None}}),
+                              (200, {"headers": {"Content-Type": "Application/JSON; charset=utf-8"}}),
+                              (400, {"headers": {"MCP-Protocol-Version": "1999-01-01"}}), (400, {"body": b"junk"}),
+                              (400, {"session": None}), (400, {"session": None, "method": "DELETE"}),
+                              (413, {"body": b" " * (1024 * 1024 + 1)})):
+            with self.subTest(want=want, options=str(options)[:80]):
+                self.assertEqual(server.send(**{"body": PING, "session": session, **options})[0], want)
+        batch = b"[" + INITIALIZE + b"]"
+        self.assertEqual(server.send(batch)[0], 400)
+        self.assertEqual(server.send(PING, session)[0], 200)
+
+    def test_http_binds_loopback_and_caps_sessions(self):
+        server = self.serve()
+        listing = subprocess.run(["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                                 capture_output=True, text=True).stdout if shutil.which("lsof") else None
+        if listing is not None:
+            self.assertEqual([line for line in listing.splitlines() if line[0] == "n"], [f"n127.0.0.1:{server.port}"])
+        clients = [HttpClient(server) for _ in range(32)]
+        self.assertEqual(len({client.session for client in clients}), 32)
+        self.assertEqual(server.send(INITIALIZE)[0], 503)
+        self.assertEqual(clients[0].request("ping")["result"], {})
+        self.assertEqual(server.send(method="DELETE", session=clients[1].session)[0], 204)
+        self.assertEqual(server.send(INITIALIZE)[0], 200)
+
+    def test_http_port_in_use(self):
+        with socket.create_server(("127.0.0.1", 0)) as busy:
+            port = busy.getsockname()[1]
+            result = cli.execute(cli.BINARY, "mcp", "--http", "--port", str(port))
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        self.assertIn(b"MCP server failed", result.stderr)
+
+    def test_read_the_page(self):
+        page = self.base + "/docs/article"
+        self.assertEqual(self.ok("navigate", url=self.base + "/redirect"), f"Loaded {page}\nTitle: Café & tea")
+        head = f"URL: {page}\nTitle: Café & tea"
+        self.assertEqual(self.ok("snapshot"), head + "\n\n" + cli.EXPECTED["text"].rstrip("\n"))
+        self.assertEqual(self.ok("snapshot", max_chars=0), head)
+        self.assertEqual(self.ok("markdown"), cli.EXPECTED["markdown"].rstrip("\n"))
+        self.assertEqual(self.ok("search", query="BOLD", context_chars=2), '"A bold a"')
+        self.assertEqual(self.ok("search", query="BOLD", case_sensitive=True), "No matches")
+
+    def test_links(self):
+        self.ok("navigate", url=self.base + "/links")
+        inside = {"text": "A b", "href": self.base + "/dir/a"}
+        outside = {"text": "out", "href": "https://example.org/x"}
+        for arguments, want in (({}, [inside, outside]), ({"limit": 1}, [inside]), ({"limit": 0}, []),
+                                ({"internal_only": True}, [inside])):
+            with self.subTest(arguments=arguments):
+                rows = self.ok("links", **arguments).splitlines()
+                self.assertEqual([json.loads(row) for row in rows], want)
+
+    def test_interactive_elements_and_refs(self):
+        self.ok("navigate", url=self.base + "/form")
+        rows = self.ok("interactive_elements").splitlines()
+        self.assertEqual([row.split(" ", 1)[1] for row in rows], [
+            'a "Go" role=link',
+            'button "Named" role=button',
+            'input "Query text" role=textbox type="text" name="q" value="v" required=true',
+            'input "Pass" role=textbox type="password" name="p"',
+            'input "" role=checkbox type="checkbox" name="c" value="on" checked=true',
+            'select "" role=combobox type="select" name="s" value="2"',
+            'textarea "" role=textbox type="textarea" name="t" value="hello"',
+            'button "Send" role=button',
+            'input "" role=textbox type="text" name="late" value=""',
+        ])
+        refs = [row.split(" ", 1)[0].removeprefix("ref=") for row in rows]
+        self.assertEqual(self.ok("get_attribute", ref=refs[0], attribute="href"), "x")
+        self.assertEqual(self.ok("get_attribute", ref=refs[2], attribute="NAME"), "q")
+        rows = self.ok("interactive_elements", limit=1).splitlines()
+        self.assertEqual(rows, [f'ref={refs[0]} a "Go" role=link', "[truncated, more elements follow]"])
+        page = refs[0].split("-")[0]
+        for ref in (page + "-999999", page + "-", page + "-0", "e", "x"):
+            with self.subTest(ref=ref):
+                self.fails("stale ref", "get_attribute", ref=ref, attribute="href")
+        self.ok("reload")
+        self.fails("stale ref", "get_attribute", ref=refs[0], attribute="href")
+        self.ok("close")
+        self.ok("navigate", url=self.base + "/form")
+        self.fails("stale ref", "get_attribute", ref=refs[0], attribute="href")
+
+    def test_detect_forms(self):
+        self.ok("navigate", url=self.base + "/form")
+        text = self.ok("detect_forms")
+        self.assertNotIn(cli.SECRET, text)
+        form, empty = json.loads(text)
+        self.assertEqual([form[key] for key in ("index", "id", "name", "action", "method")],
+                         [0, "f", "", self.base + "/app/go", "post"])
+        self.assertEqual((empty["method"], empty["action"], empty["fields"]), ("get", self.base + "/form", []))
+        fields = {field["name"] or field["tag"]: field for field in form["fields"]}
+        self.assertEqual(list(fields), ["q", "p", "h", "c", "s", "t", "button", "late"])
+        query = dict(fields["q"])
+        self.assertEqual(self.ok("get_attribute", ref=query.pop("ref"), attribute="id"), "q")
+        self.assertEqual(query, {"tag": "input", "type": "text", "name": "q", "value": "v", "checked": False,
+                                 "required": True, "disabled": False, "label": "Query text", "options": None})
+        self.assertEqual((fields["p"]["value"], fields["p"]["label"]), ("", "Pass"))
+        self.assertTrue(fields["c"]["checked"])
+        self.assertEqual(fields["s"]["value"], "2")
+        self.assertEqual(fields["s"]["options"], [{"value": "1", "text": "One"}, {"value": "2", "text": "Two"}])
+
+    def test_selectors(self):
+        self.ok("navigate", url=self.base + "/form")
+        self.assertEqual(self.ok("count", selector="li.r"), "2")
+        self.assertEqual(self.ok("count", selector="video"), "0")
+        self.assertEqual(self.ok("get_attribute", selector="a", attribute="href"), "x")
+        self.assertEqual(self.ok("get_attribute", selector="a", attribute="title"), "")
+        self.assertEqual(self.ok("get_attribute", selector="#who", attribute="id", max_chars=3), "who")
+        self.fails("no element matches", "get_attribute", selector="video", attribute="src")
+        got = self.ok("extract", schema={"rows[]": ".r", "one": ".r", "to": "a@href", "names[]": "#f > input@name",
+                                         "at": "a[href='x']", "none": "video", "empty[]": "video"})
+        self.assertEqual(json.loads(got), {"rows": ["1", "2"], "one": "1", "to": "x", "names": ["q", "h", "c"],
+                                           "at": "Go", "none": None, "empty": []})
+        for name, arguments in (("count", {"selector": "li["}), ("extract", {"schema": {"a": "li["}}),
+                                ("get_attribute", {"selector": "li[", "attribute": "id"})):
+            with self.subTest(name=name):
+                self.fails("invalid selector", name, **arguments)
+
+    def test_large_pages_give_bounded_output(self):
+        self.ok("navigate", url=self.base + "/many")
+        text = self.ok("detect_forms")
+        self.assertLess(len(text), 110_000)
+        self.assertEqual(json.loads(text)[-1], {"truncated": True})
+        text = self.ok("interactive_elements", limit=10**9)
+        self.assertLess(len(text), 110_000)
+        self.assertTrue(text.endswith("[truncated, more elements follow]"))
+        self.ok("navigate", url=self.base + "/wide")
+        self.assertEqual(self.ok("count", selector="i"), "40000")
+        self.fails("extract output exceeds", "extract", schema={"all[]": "i"})
+
+    def test_screenshot(self):
+        self.fails("no page is open", "screenshot")
+        self.ok("navigate", url=self.base + "/docs/article")
+        for arguments, size in (({}, (1280, 720)), ({"width": 320, "height": 200}, (320, 200))):
+            with self.subTest(arguments=arguments):
+                result = self.client.request("tools/call", name="browser_screenshot", arguments=arguments)["result"]
+                self.assertFalse(result["isError"], result)
+                (image,) = result["content"]
+                self.assertEqual((image["type"], image["mimeType"]), ("image", "image/png"))
+                data = base64.b64decode(image["data"], validate=True)
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack(">II", data[16:24]), size)
+        for arguments in ({"width": 0}, {"height": 32769}, {"width": 32768, "height": 32768}, {"width": 2**64 - 1}):
+            with self.subTest(arguments=arguments):
+                self.fails("width and height must be", "screenshot", **arguments)
+
+    def test_truncation_counts_characters(self):
+        self.ok("navigate", url=self.base + "/long")
+        self.assertEqual(self.ok("markdown").count("é"), 4000)
+        self.assertEqual(self.ok("snapshot", max_chars=7).count("é"), 7)
+        self.assertEqual(self.ok("markdown", max_chars=5000), "é" * 5000)
+
+    def test_text_and_binary_responses(self):
+        self.ok("navigate", url=self.base + "/plain")
+        self.assertTrue(self.ok("snapshot").endswith("\n\n1 <b> 2"))
+        self.fails("page is not text", "navigate", url=self.base + "/image")
+
+    def test_history_reload_and_close(self):
+        self.fails("no page is open", "snapshot")
+        self.fails("no page is open", "reload")
+        self.fails("no previous page", "back")
+        for path in ("/links", "/long", "/docs/article"):
+            self.ok("navigate", url=self.base + path)
+        self.assertIn("/long", self.ok("back"))
+        self.assertIn("/links", self.ok("back"))
+        self.fails("no previous page", "back")
+        self.assertIn("/long", self.ok("forward"))
+        before = self.server.paths.count("/long")
+        self.assertIn("Title: Long", self.ok("reload"))
+        self.assertEqual(self.server.paths.count("/long"), before + 1)
+        self.ok("navigate", url=self.base + "/docs/empty")
+        self.fails("no next page", "forward")
+        self.assertIn("/long", self.ok("back"))
+        self.assertEqual(self.ok("close"), "Closed")
+        self.fails("no page is open", "markdown")
+        self.fails("no previous page", "back")
+
+    def test_history_is_bounded(self):
+        for number in range(52):
+            self.ok("navigate", url=f"{self.base}/docs/empty?{number}")
+        for _ in range(49):
+            last = self.ok("back")
+        self.assertIn("/docs/empty?2\n", last)
+        self.fails("no previous page", "back")
+
+    def test_failed_navigation_keeps_the_page(self):
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            port = closed.getsockname()[1]
+        self.ok("navigate", url=self.base + "/links")
+        for url, reason in ((f"{self.base}/missing?token={cli.SECRET}", "HTTP status 404"),
+                            (f"http://127.0.0.1:{port}/?token={cli.SECRET}", "connection failed"),
+                            (f"http://user:{cli.SECRET}@127.0.0.1:{port}/", "invalid HTTP or HTTPS URL"),
+                            (f"file:///{cli.SECRET}", "invalid HTTP or HTTPS URL"),
+                            (self.base + "/deep", "HTML parse failed")):
+            with self.subTest(url=url):
+                self.fails(reason, "navigate", url=url)
+        self.assertIn("Title: Links", self.ok("snapshot"))
+        self.fails("no previous page", "back")
+        self.assertEqual(self.client.finish(), (0, b"", b""))
+
+    def test_private_network_denied_before_connecting(self):
+        client = self.start()
+        before = self.server.connections
+        for host in ("127.0.0.1", "localhost", "[::ffff:127.0.0.1]"):
+            with self.subTest(host=host):
+                self.fails("private network blocked", "navigate", client=client,
+                           url=f"http://{host}:{self.server.server_port}/links")
+        self.assertEqual(self.server.connections, before)
+
+    def test_bad_arguments(self):
+        self.fails("url must be", "navigate")
+        self.fails("url must be", "navigate", url=7)
+        self.ok("navigate", url=self.base + "/links")
+        for name, arguments, reason in (("snapshot", {"max_chars": -1}, "max_chars must be"),
+                                        ("markdown", {"max_chars": "9"}, "max_chars must be"),
+                                        ("links", {"limit": 1.5}, "limit must be"),
+                                        ("links", {"internal_only": 1}, "internal_only must be"),
+                                        ("search", {}, "query must be"),
+                                        ("search", {"query": "a", "context_chars": 1001}, "context_chars must be"),
+                                        ("count", {}, "selector must be"),
+                                        ("get_attribute", {"selector": "a"}, "attribute must be"),
+                                        ("get_attribute", {"attribute": "id"}, "selector must be"),
+                                        ("get_attribute", {"attribute": "id", "ref": "e1-1", "selector": "a"}, "not both"),
+                                        ("extract", {}, "schema must be"),
+                                        ("extract", {"schema": []}, "schema must be"),
+                                        ("extract", {"schema": {"a": 3}}, "schema values must be"),
+                                        ("extract", {"schema": {"a": "a", "a[]": "a"}}, "repeats a field"),
+                                        ("extract", {"schema": {str(n): "a" for n in range(101)}}, "at most 100"),
+                                        ("screenshot", {"width": "9"}, "width must be")):
+            with self.subTest(name=name, arguments=arguments):
+                self.fails(reason, name, **arguments)
+
+    def test_protocol_errors_do_not_stop_the_server(self):
+        self.error(b"garbage", -32700)
+        self.error(b'{"jsonrpc":"2.0","id":1,"method":"\xff"}', -32700)
+        self.error(b"[" * 100_000, -32700)
+        self.error(b"7", -32600)
+        self.error(b"[]", -32600)
+        self.error(b'{"id":1,"method":"ping"}', -32600)
+        self.error(b'{"jsonrpc":"2.0","id":4}', -32600, 4)
+        self.error(b'{"jsonrpc":"2.0","id":null,"method":"ping"}', -32600)
+        self.error(b'{"jsonrpc":"2.0","id":"a\\"b","method":"nope"}', -32601, 'a"b')
+        self.error(b'{"jsonrpc":"2.0","id":5,"method":"tools/call"}', -32602, 5)
+        self.error(b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"browser_click"}}', -32602, 6)
+        self.error(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_close","arguments":[]}}',
+                   -32602, 7)
+        big = 2**64 + 1
+        self.assertEqual(self.client.raw(b'{"jsonrpc":"2.0","id":%d,"method":"ping"}\r' % big)["id"], big)
+
+    def test_notifications_and_responses_get_no_reply(self):
+        before = len(self.server.paths)
+        self.client.send(b'\n{"jsonrpc":"2.0","id":9,"result":{}}\n{"jsonrpc":"2.0","method":"nope"}\n'
+                         + json.dumps({"jsonrpc": "2.0", "method": "tools/call", "params": {
+                             "name": "browser_navigate", "arguments": {"url": self.base + "/links"}}}).encode() + b"\n")
+        self.assertEqual(self.client.request("ping")["result"], {})
+        self.assertEqual(len(self.server.paths), before)
+
+    def test_batches(self):
+        ping = {"jsonrpc": "2.0", "method": "ping"}
+        replies = self.client.raw(json.dumps([{**ping, "id": 1}, ping, 3, {**ping, "id": 2}]).encode())
+        self.assertEqual([reply["id"] for reply in replies], [1, None, 2])
+        self.error(json.dumps([{**ping, "id": 1}] * 65).encode(), -32600)
+
+    def test_oversized_message_ends_the_session(self):
+        def feed():
+            try:
+                self.client.process.stdin.write(b" " * (1024 * 1024 + 1) + b"\n")
+            except BrokenPipeError:
+                pass
+        writer = threading.Thread(target=feed)
+        writer.start()
+        self.assertEqual(self.client.receive()["error"]["code"], -32600)
+        self.assertEqual(self.client.process.wait(20), 1)
+        writer.join()
+
+    def test_client_closing_stdout_is_a_clean_exit(self):
+        self.client.process.stdout.close()
+        self.client.send(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        self.assertEqual(self.client.process.wait(20), 0)
+
+
+def main():
+    if not os.access(cli.BINARY, os.X_OK):
+        sys.exit(f"not an executable: {cli.BINARY}")
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(McpTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    failed = set()
+    for test, _ in result.failures + result.errors:
+        test = getattr(test, "test_case", test)  # A subTest failure belongs to its method.
+        if isinstance(test, unittest.TestCase):
+            failed.add(f"{type(test).__name__}.{test._testMethodName}")
+    if message := cli.gate.remember(cli.gate.REGRESSIONS, failed):
+        print(message, file=sys.stderr)
+    return not result.wasSuccessful()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

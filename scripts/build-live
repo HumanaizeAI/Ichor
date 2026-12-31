@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Build .tools/ichor-live, the opt-in CLI that can run scripts of trusted pages in V8.
+
+The build happens in a temporary copy of the root package with live/ added, so the normal
+package never links V8. Usage: scripts/build-live [-o PATH]
+
+macOS on Apple Silicon needs Homebrew's node. Linux needs libnode-dev.
+"""
+import argparse
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BLOOD = ROOT / ".tools/blood/blood"
+NODE = pathlib.Path("/opt/homebrew/include/node" if sys.platform == "darwin" else "/usr/include/node")
+
+
+def replace_once(text, old, new, where):
+    if text.count(old) != 1:
+        sys.exit(f"build-live: expected one {old!r} in {where}, found {text.count(old)}")
+    return text.replace(old, new)
+
+
+def ffi():
+    """The manifest block that links live/v8.cc to the platform's shared libnode."""
+    try:
+        version = (NODE / "node_version.h").read_text()
+        (NODE / "v8.h").stat()
+    except OSError:
+        need = "Homebrew node (brew install node)" if sys.platform == "darwin" else "libnode-dev"
+        sys.exit(f"build-live: no V8 headers in {NODE}, install {need}")
+    if sys.platform == "darwin":
+        abi = re.search(r"^#define NODE_MODULE_VERSION (\d+)", version, re.M)[1]
+        system, libs, flags = "macos", f'"node.{abi}", "c++"', '"-L/opt/homebrew/lib"'
+    else:
+        system, libs, flags = "linux", '"node", "stdc++"', '"-pthread"'
+    return f"""    ffi: Ffi {{
+        symbols: ["ichor_v8_*", "ichor_live_*"]
+        {system}: Link {{
+            c_sources: ["live/v8.cc"]
+            c_flags: ["-std=c++20", "-I{NODE}"]
+            libs: [{libs}]
+            ld_flags: [{flags}]
+        }}
+    }}
+"""
+
+
+FUNCTION = re.compile(r"^(?:pub |priv )?fn ([\w.]+)[^\n]*(?:\n(?!\}|(?:pub |priv )?fn |test \")[^\n]*)*", re.M)
+
+
+def grant_v8(sources):
+    """Give `main` the V8 service and declare it on every function between main and run_live."""
+    reached, grew = {"run_live"}, True
+    while grew:
+        grew = False
+        for path, text in sources.items():
+            for match in FUNCTION.finditer(text):
+                name, body = match[1], match[0]
+                called = body[body.index("("):]
+                if name in reached or not any(re.search(rf"(?<![\w.]){re.escape(r)}\(", called) for r in reached):
+                    continue
+                if name == "main":
+                    new = replace_once(body, "provide { std.sys.Host,", "provide { V8, std.sys.Host,", "main")
+                elif re.search(r"\bneeds \{", body.split(" {\n", 1)[0]):
+                    new = body.replace("needs {", "needs { V8,", 1)
+                else:
+                    new = re.sub(r"( fails \{[^}\n]*\})? \{\n", lambda m: " needs { V8 }" + m[0], body, count=1)
+                sources[path] = text = text.replace(body, new, 1)
+                reached.add(name)
+                grew = True
+                break  # Offsets moved, so scan this file again.
+    if "main" not in reached:
+        sys.exit("build-live: main does not reach run_live, so the CLI cannot run scripts")
+
+
+def assemble(target):
+    sources = {p.name: p.read_text(encoding="utf-8") for p in ROOT.glob("*.blood")
+               if not p.name.endswith("_tests.blood")}
+    manifest = sources.pop("package.blood")
+    if re.search(r"^\s*ffi:", manifest, re.M) or not manifest.endswith("}\n"):
+        sys.exit("build-live: package.blood changed shape, update scripts/build-live")
+    del sources["js.blood"]
+    grant_v8(sources)
+    sources["package.blood"] = manifest[:-2] + ffi() + "}\n"
+    for name, text in sources.items():
+        (target / name).write_text(text, encoding="utf-8")
+    shutil.copy(ROOT / "package.lock", target)
+    live = target / "live"
+    live.mkdir()
+    for name in ("js.blood", "dom.blood", "v8.cc"):
+        shutil.copy(ROOT / "live" / name, live)
+    platform = (ROOT / "live/platform.js").read_text(encoding="utf-8")
+    web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
+                       platform, "live/web.js")
+    if '"#' in web:
+        sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")
+    (live / "web.blood").write_text(f'namespace ichor\n\nconst LIVE_WEB_JS: str = r#"{web}"#\n', encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("-o", "--output", type=pathlib.Path, default=ROOT / ".tools/ichor-live")
+    output = parser.parse_args().output.resolve()
+    with tempfile.TemporaryDirectory(prefix="ichor-live-") as folder:
+        assemble(pathlib.Path(folder))
+        command = [BLOOD, "--frozen", "build", "--offline", "-o", "built"]
+        if subprocess.run(command, cwd=folder).returncode:
+            sys.exit("build-live: the build failed")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(pathlib.Path(folder) / "built", output)
+    print(f"built {output}")
+
+
+if __name__ == "__main__":
+    main()

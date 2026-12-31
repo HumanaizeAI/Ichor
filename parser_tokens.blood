@@ -1,0 +1,225 @@
+/// HTML tokenizer: byte positions in, one tag, comment or doctype out.
+namespace ichor
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+@derive(std.Default)
+priv struct HtmlTag {
+    name: str = ""
+    attrs: Vec<HtmlAttr> = []
+    self_closing: bool = false
+}
+
+/// How the tokenizer reads the content of the element the tree builder just opened.
+@derive(Copy, Eq)
+priv enum HtmlContent { Markup, Rcdata, RawText, Script, PlainText }
+
+priv const MAX_HTML_ATTRS: u64 = 262_144
+
+/// Letters of either case compare equal once bit 32 is set.
+@inline
+priv fn is_letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+
+priv fn find_or_end(data: [u8], from: u64, needle: u8) -> u64 {
+    if from >= data.len() { data.len() } else { std.bytes.find_byte(data, from, data.len(), needle) }
+}
+
+/// Copies markup out of the input. The standard replaces NUL there.
+priv fn text_of(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() { text = text.replace("\0", "\u{fffd}") }
+    text
+}
+
+priv fn lower_name(bytes: [u8]) -> str { std.text.ascii_lower_str(text_of(bytes)) }
+
+priv fn decoded(bytes: [u8], context: html.DecodeContext) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    html.decode_entities_into(bytes, context, mut out)
+    out.into_str_lossy()
+}
+
+/// The next `<` that starts markup. Any other `<` is text.
+priv fn text_end(data: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        at = find_or_end(data, at, '<')
+        if at + 1 >= data.len() { return data.len() }
+        let next = data[at + 1]
+        if is_letter(next) || next == '!' || next == '?' || (next == '/' && at + 2 < data.len()) { return at }
+        at += 1
+    }
+}
+
+/// Reads the tag whose name starts at `at`. Returns the position after its `>`,
+/// or `.None` when the input ends first, which discards the tag.
+priv fn read_tag(data: [u8], at: u64, mut tag: HtmlTag, mut attrs_used: u64) -> Option<u64> fails { html.ParseError } {
+    let n = data.len()
+    let i = at
+    while i < n && !std.text.is_ascii_space(data[i]) && data[i] != '/' && data[i] != '>' { i += 1 }
+    tag.name = lower_name(data[at..i])
+    let seen: Set<str> = Set.new()
+    loop {
+        while i < n && (std.text.is_ascii_space(data[i]) || data[i] == '/') { i += 1 }
+        if i >= n { return .None }
+        if data[i] == '>' {
+            tag.self_closing = data[i - 1] == '/'
+            return .Some(i + 1)
+        }
+        let start = i
+        i += 1
+        while i < n && !std.text.is_ascii_space(data[i]) && data[i] != '/' && data[i] != '>' && data[i] != '=' { i += 1 }
+        let name = lower_name(data[start..i])
+        while i < n && std.text.is_ascii_space(data[i]) { i += 1 }
+        let value = ""
+        if i < n && data[i] == '=' {
+            i += 1
+            while i < n && std.text.is_ascii_space(data[i]) { i += 1 }
+            if i >= n { return .None }
+            let quote = data[i]
+            let from = i
+            if quote == '"' || quote == '\'' {
+                from = i + 1
+                i = find_or_end(data, from, quote)
+                if i >= n { return .None }
+            } else {
+                while i < n && !std.text.is_ascii_space(data[i]) && data[i] != '>' { i += 1 }
+            }
+            value = decoded(data[from..i], .Attribute).replace("\0", "\u{fffd}")
+            if quote == '"' || quote == '\'' { i += 1 }
+            // A slash that ends an unquoted value is not a self-closing mark.
+            else if i < n && data[i] == '>' {
+                add_attr(mut tag, mut seen, move name, move value, mut attrs_used)?
+                return .Some(i + 1)
+            }
+        }
+        add_attr(mut tag, mut seen, move name, move value, mut attrs_used)?
+    }
+}
+
+/// The first attribute of each name wins. The set keeps long attribute lists linear.
+priv fn add_attr(mut tag: HtmlTag, mut seen: Set<str>, move name: str, move value: str, mut used: u64) fails { html.ParseError } {
+    used += 1
+    if used > MAX_HTML_ATTRS { fail html.ParseError.AttrLimit { limit: MAX_HTML_ATTRS } }
+    if tag.attrs.len() < 16 {
+        for attr in tag.attrs { if attr.name == name { return } }
+    } else {
+        if seen.is_empty() { for attr in tag.attrs { let _ = seen.insert(attr.name.clone()) } }
+        if !seen.insert(name.clone()) { return }
+    }
+    tag.attrs.push(HtmlAttr { name, value })
+}
+
+/// Reads the comment body at `at`, just after `<!--`. Returns the position after its close.
+priv fn read_comment(data: [u8], at: u64, mut text: str) -> u64 {
+    let n = data.len()
+    if at < n && data[at] == '>' { return at + 1 }
+    if at + 1 < n && data[at] == '-' && data[at + 1] == '>' { return at + 2 }
+    let i = at
+    loop {
+        i = find_or_end(data, i, '-')
+        if i + 1 >= n || (data[i + 1] == '-' && (i + 2 >= n || (data[i + 2] == '!' && i + 3 >= n))) {
+            text = text_of(data[at..i])
+            return n
+        }
+        if data[i + 1] == '-' {
+            let skip: u64 = if data[i + 2] == '>' { 3 } else if data[i + 2] == '!' && data[i + 3] == '>' { 4 } else { 0 }
+            if skip != 0 {
+                text = text_of(data[at..i])
+                return i + skip
+            }
+        }
+        i += 1
+    }
+}
+
+/// Whether `<name` or `</name` at `at` is a whole tag name.
+priv fn tag_name_at(data: [u8], at: u64, name: str) -> bool {
+    let end = at + name.len()
+    if end >= data.len() { return false }
+    for i in 0..name.len() { if std.text.ascii_lower(data[at + i]) != name.byte(i) { return false } }
+    std.text.is_ascii_space(data[end]) || data[end] == '/' || data[end] == '>'
+}
+
+/// Where raw text or RCDATA in the element `name` ends.
+priv fn raw_end(data: [u8], from: u64, name: str) -> u64 {
+    let at = from
+    loop {
+        at = find_or_end(data, at, '<')
+        if at + 1 >= data.len() { return data.len() }
+        if data[at + 1] == '/' && tag_name_at(data, at + 2, name) { return at }
+        at += 1
+    }
+}
+
+/// Where script data ends. `<!--` hides `</script>` only after a nested `<script`.
+priv fn script_end(data: [u8], from: u64) -> u64 {
+    let escaped = false
+    let nested = false
+    let at = from
+    while at < data.len() {
+        if !escaped {
+            at = find_or_end(data, at, '<')
+            if at >= data.len() { break }
+        }
+        let rest = data[at..]
+        if rest[0] == '<' {
+            if rest.starts_with(b"</") && tag_name_at(data, at + 2, "script") {
+                if !nested { return at }
+                nested = false
+            } else if escaped && tag_name_at(data, at + 1, "script") {
+                nested = true
+            } else if !escaped && rest.starts_with(b"<!--") {
+                escaped = true
+                // The opening dashes can also be the closing ones, as in `<!-->`.
+                at += 2
+                continue
+            }
+        } else if rest[0] == '-' && rest.starts_with(b"-->") {
+            escaped = false
+            nested = false
+        }
+        at += 1
+    }
+    data.len()
+}
+
+/// The lowercase quoted identifier at `at`, or `.None`. Moves `at` past it.
+priv fn quoted_id(data: [u8], mut at: u64) -> Option<str> {
+    while at < data.len() && std.text.is_ascii_space(data[at]) { at += 1 }
+    if at >= data.len() || (data[at] != '"' && data[at] != '\'') { return .None }
+    let start = at + 1
+    let end = find_or_end(data, start, data[at])
+    at = std.num.min(end + 1, data.len())
+    .Some(lower_name(data[start..end]))
+}
+
+/// Whether the doctype text after `<!doctype` selects quirks mode.
+priv fn doctype_is_quirky(data: [u8]) -> bool {
+    let words = std.text.split_whitespace(lower_name(data))
+    if words.is_empty() || words[0] != "html" { return true }
+    if words.len() == 1 { return false }
+    let public = words[1].starts_with("public")
+    if !public && !words[1].starts_with("system") { return true }
+    let at: u64 = 0
+    while std.text.is_ascii_space(data[at]) { at += 1 }
+    at += words[0].len()
+    while std.text.is_ascii_space(data[at]) { at += 1 }
+    at += "public".len()
+    let public_id: Option<str> = if public { quoted_id(data, mut at) } else { .None }
+    if public && public_id.is_none() { return true }
+    let system_id = quoted_id(data, mut at)
+    if system_id is .Some(id) {
+        if id == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" { return true }
+    }
+    let .Some(id) = public_id else { return system_id.is_none() }
+    if id is "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en" | "html" { return true }
+    if system_id.is_none() &&
+        (id.starts_with("-//w3c//dtd html 4.01 frameset//") || id.starts_with("-//w3c//dtd html 4.01 transitional//")) {
+        return true
+    }
+    has_quirks_prefix(id)
+}

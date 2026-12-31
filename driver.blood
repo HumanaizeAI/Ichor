@@ -1,0 +1,304 @@
+namespace ichor
+
+// W3C WebDriver over HTTP for static pages. Each session owns one page, and its window handle is the tab id.
+
+priv struct DriverSession {
+    id: str
+    tab: str
+    load_ms: u64 = 300_000
+    script_ms: Option<u64> = .Some(30_000)
+    wait_ms: u64 = 0
+}
+
+priv fn driver_ok(value: str) -> ServeReply { ServeReply { status: 200, body: "{\"value\":$value}" } }
+
+priv fn driver_error(error: str, message: str) -> ServeReply {
+    let status: u16 = match error {
+        "invalid argument" | "invalid selector" => 400,
+        "invalid session id" | "no such window" | "no such element" | "stale element reference" | "unknown command" => 404,
+        "unknown method" => 405,
+        _ => 500,
+    }
+    ServeReply { status, body: "{\"value\":{\"error\":\"$error\",\"message\":${cdp_json(message)},\"stacktrace\":\"\"}}" }
+}
+
+/// W3C commands that need scripts, layout, input or cookies.
+priv fn driver_unsupported(name: str) -> bool {
+    name is "execute" | "screenshot" | "cookie" | "actions" | "print" | "alert" | "frame" | "window" | "element" | "elements" | "shadow"
+}
+
+/// The verbs of the commands this server implements, or "" for any other path.
+priv fn driver_verbs(parts: [str]) -> str {
+    match parts.len() {
+        2 => "DELETE",
+        3 => match parts[2] {
+            "timeouts" | "url" | "window" => if parts[2] == "window" { "GET POST DELETE" } else { "GET POST" },
+            "title" | "source" => "GET",
+            "back" | "forward" | "refresh" | "element" | "elements" => "POST",
+            _ => "",
+        },
+        4 => if parts[2] == "window" && parts[3] == "handles" { "GET" } else { "" },
+        5 => if parts[2] != "element" { "" } else {
+            match parts[4] { "text" | "name" => "GET", "element" | "elements" => "POST", _ => "" }
+        },
+        6 => if parts[2] == "element" && parts[4] == "attribute" { "GET" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, method: str, path: str, body: [u8]) -> ServeReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let parts: Vec<str> = []
+    let route = path.strip_prefix("/") catch { NotFound => return driver_error("unknown command", "invalid path") }
+    for part in route.split("/") {
+        let text = ""
+        std.url.decode_component(part, mut text) catch { std.Malformed { .. } => return driver_error("unknown command", "invalid path") }
+        parts.push(text)
+    }
+    if parts.len() == 1 && parts[0] == "status" {
+        if method != "GET" { return driver_error("unknown method", "use GET") }
+        let full = store.with(|mut s: BrowserState| -> bool { s.tabs.len() >= BROWSER_MAX_TABS })
+        return driver_ok("{\"ready\":${!full},\"message\":\"${if full { "too many sessions" } else { "ready" }}\"}")
+    }
+    if parts[0] != "session" { return driver_error("unknown command", "no such command") }
+    let params: std.json.Value = .Null
+    if method == "POST" {
+        params = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => return driver_error("invalid argument", "body is not valid JSON") }
+        if !params.is_object() { return driver_error("invalid argument", "body must be a JSON object") }
+    }
+    if parts.len() == 1 {
+        if method != "POST" { return driver_error("unknown method", "use POST") }
+        return driver_new(store, params)
+    }
+    let found = store.with(|mut s: BrowserState| -> Option<DriverSession> { s.drivers.find(|d| d.id == parts[1]) })
+    let .Some(session) = found else { return driver_error("invalid session id", "no such session") }
+    let verbs = driver_verbs(parts)
+    if verbs.is_empty() {
+        if parts.len() > 2 && driver_unsupported(parts[2]) { return driver_error("unsupported operation", "static pages do not support this command") }
+        return driver_error("unknown command", "no such command")
+    }
+    if !std.text.split_whitespace(verbs).contains(method) { return driver_error("unknown method", "use $verbs") }
+    if parts.len() == 2 { return driver_end(store, session, "null") }
+    match parts[2] {
+        "timeouts" => if method == "GET" { driver_timeouts(session) } else { driver_set_timeouts(store, session, params) },
+        "url" => {
+            if method == "GET" { return driver_read(store, session, |t| cdp_json(t.doc.url)) }
+            let url = cdp_text(params, "url")
+            let parsed = std.url.parse(url) catch { std.Malformed { .. } => return driver_error("invalid argument", "url must be an absolute URL") }
+            if parsed.scheme.is_empty() { return driver_error("invalid argument", "url must be an absolute URL") }
+            driver_go(store, config, session, url, .Push)
+        },
+        "back" | "forward" => {
+            let back = parts[2] == "back"
+            let step = store.with(|mut s: BrowserState| -> Option<(str, BrowserMove)> {
+                if browser_find(s, session.tab) is .Some(i) { browser_step(s.tabs[i], back) } else { .None }
+            })
+            let .Some((url, how)) = step else { return driver_ok("null") }
+            driver_go(store, config, session, url, how)
+        },
+        "refresh" => {
+            let url = store.with(|mut s: BrowserState| -> str { if browser_find(s, session.tab) is .Some(i) { s.tabs[i].doc.url.clone() } else { "" } })
+            driver_go(store, config, session, url, .Reload)
+        },
+        "title" => driver_read(store, session, |t| cdp_json(t.doc.title)),
+        "source" => driver_read(store, session, |t| cdp_json(t.doc.html)),
+        "window" => {
+            if parts.len() == 4 { return driver_ok("[\"${session.tab}\"]") }
+            if method == "GET" { return driver_ok("\"${session.tab}\"") }
+            if method == "DELETE" { return driver_end(store, session, "[]") }
+            if cdp_text(params, "handle") != session.tab { return driver_error("no such window", "no such window") }
+            driver_ok("null")
+        },
+        _ => store.with(|mut s: BrowserState| -> ServeReply {
+            let .Some(i) = browser_find(s, session.tab) else { return driver_error("no such window", BROWSER_NO_PAGE) }
+            driver_element(s.tabs[i].doc, parts, params)
+        }),
+    }
+}
+
+/// A capability this server can honor. The specification says that any other makes the match fail.
+priv fn driver_capable(caps: std.json.Value) -> Result<bool, str> {
+    let .Object { keys, values } = caps else { return .Err("capabilities must be objects") }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = values[i]
+        if value.is_null() { continue }
+        let text = std.text.ascii_lower_str(value.as_str() ?? "")
+        let fits = match key {
+            "browserName" => text == "ichor",
+            "browserVersion" => text == "0.1.0",
+            "acceptInsecureCerts" | "webSocketUrl" | "strictFileInteractability" => !(value.as_bool() ?? true),
+            "pageLoadStrategy" => text == "normal",
+            "unhandledPromptBehavior" => true,
+            "timeouts" => {
+                if driver_parse_timeouts(DriverSession { id: "", tab: "" }, value) is .Err(e) { return .Err(e.clone()) }
+                true
+            },
+            "proxy" => value.is_object() && value.len() == 0,
+            _ => false,
+        }
+        if !fits { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+priv fn driver_new(store: view std.sync.Mutex<BrowserState>, params: std.json.Value) -> ServeReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let .Some(caps) = params.get_view("capabilities") else { return driver_error("invalid argument", "capabilities are required") }
+    if !caps.is_object() { return driver_error("invalid argument", "capabilities must be an object") }
+    let always: std.json.Value = caps.get("alwaysMatch") catch { NotFound => std.json.object().finish() }
+    let first: std.json.Value = caps.get("firstMatch") catch { NotFound => std.json.Value.parse("[{}]") ?? .Null }
+    if !first.is_array() || first.len() == 0 { return driver_error("invalid argument", "firstMatch must be a non-empty array") }
+    let shared = match driver_capable(always) { .Ok(b) => b, .Err(e) => return driver_error("invalid argument", e) }
+    let chosen: Option<std.json.Value> = .None
+    for i in 0..first.len() {
+        let .Some(option) = first.at_view(i) else { continue }
+        match driver_capable(option) {
+            .Ok(fits) => if fits && shared && chosen is .None { chosen = .Some(option.to_owned()) },
+            .Err(e) => return driver_error("invalid argument", e),
+        }
+    }
+    let .Some(picked) = chosen else { return driver_error("session not created", "no matching capabilities, browserName is \"ichor\"") }
+    let session = DriverSession { id: browser_id(), tab: "" }
+    for source in [always, picked] {
+        if source.get_view("timeouts") is .Some(value) {
+            if driver_parse_timeouts(session, value) is .Ok(next) { session = next.clone() }
+        }
+    }
+    session.tab = match browser_open(store, "about:blank", "", false, CDP_TIMEOUT) {
+        .Ok(tab) => tab.clone(),
+        .Err(reason) => return driver_error("session not created", reason),
+    }
+    store.with(|mut s: BrowserState| -> () { s.drivers.push(session.clone()) })
+    driver_ok("{\"sessionId\":\"${session.id}\",\"capabilities\":{\"browserName\":\"ichor\",\"browserVersion\":\"0.1.0\",\"platformName\":\"any\",\"acceptInsecureCerts\":false,\"pageLoadStrategy\":\"normal\",\"setWindowRect\":false,\"strictFileInteractability\":false,\"unhandledPromptBehavior\":\"dismiss and notify\",\"proxy\":{},\"userAgent\":\"ichor/0.1.0\",\"timeouts\":${driver_timeouts_json(session)}}}")
+}
+
+priv fn driver_end(store: view std.sync.Mutex<BrowserState>, session: DriverSession, value: str) -> ServeReply {
+    store.with(|mut s: BrowserState| -> () {
+        s.drivers.retain(|d| d.id != session.id)
+        s.tabs.retain(|t| t.id != session.tab)
+    })
+    driver_ok(value)
+}
+
+priv fn driver_read(store: view std.sync.Mutex<BrowserState>, session: DriverSession, read: BrowserTab -> str) -> ServeReply {
+    let value = store.with(|mut s: BrowserState| -> Option<str> { if browser_find(s, session.tab) is .Some(i) { .Some(read(s.tabs[i])) } else { .None } })
+    match value {
+        .Some(text) => driver_ok(text),
+        .None => driver_error("no such window", BROWSER_NO_PAGE),
+    }
+}
+
+priv fn driver_go(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, url: str, how: BrowserMove) -> ServeReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let seconds = std.num.clamp((session.load_ms + 999) / 1000, 1, 86_400)
+    match browser_go(store, session.tab, url, how, config.allow_private, seconds) {
+        .Ok(_) => driver_ok("null"),
+        .Err(reason) => driver_error(if reason == "request timed out" { "timeout" } else { "unknown error" }, reason),
+    }
+}
+
+priv fn driver_timeouts_json(s: DriverSession) -> str {
+    let script = if s.script_ms is .Some(n) { "$n" } else { "null" }
+    "{\"script\":$script,\"pageLoad\":${s.load_ms},\"implicit\":${s.wait_ms}}"
+}
+
+priv fn driver_timeouts(s: DriverSession) -> ServeReply { driver_ok(driver_timeouts_json(s)) }
+
+/// The implicit wait is stored but never waited on, because a static page cannot change.
+priv fn driver_parse_timeouts(s: DriverSession, value: std.json.Value) -> Result<DriverSession, str> {
+    if !value.is_object() { return .Err("timeouts must be an object") }
+    let next = s.clone()
+    for key in ["script", "pageLoad", "implicit"] {
+        let .Some(raw) = value.get_view(key) else { continue }
+        if key == "script" && raw.is_null() { next.script_ms = .None; continue }
+        let ms = raw.as_u64() ?? std.u64.MAX
+        if ms > 9_007_199_254_740_991 { return .Err("$key must be a non-negative integer") }
+        match key {
+            "script" => { next.script_ms = .Some(ms) },
+            "pageLoad" => { next.load_ms = ms },
+            _ => { next.wait_ms = ms },
+        }
+    }
+    .Ok(next)
+}
+
+priv fn driver_set_timeouts(store: view std.sync.Mutex<BrowserState>, session: DriverSession, params: std.json.Value) -> ServeReply {
+    match driver_parse_timeouts(session, params) {
+        .Err(e) => driver_error("invalid argument", e),
+        .Ok(next) => {
+            store.with(|mut s: BrowserState| -> () {
+                if s.drivers.find_index(|d| d.id == session.id) is .Some(i) { s.drivers[i] = next.clone() }
+            })
+            driver_ok("null")
+        },
+    }
+}
+
+priv const DRIVER_ELEMENT: str = "element-6066-11e4-a52e-4f735466cecf"
+
+priv fn driver_find(doc: BrowserDoc, scope: u64, using: str, value: str) -> Result<Vec<u64>, ServeReply> {
+    let selector = match using {
+        "css selector" | "tag name" => value.clone(),
+        "link text" | "partial link text" => "a",
+        "xpath" => return .Err(driver_error("unsupported operation", "xpath is not supported, use a CSS selector")),
+        _ => return .Err(driver_error("invalid argument", "unknown location strategy")),
+    }
+    if value.is_empty() { return .Err(driver_error("invalid argument", "value must be a non-empty string")) }
+    match browser_query(doc.tree, scope, selector) {
+        .Err(reason) => .Err(driver_error("invalid selector", reason)),
+        .Ok(found) => {
+            if selector == "a" && using != "css selector" && using != "tag name" {
+                let hits = found.filter(|id| {
+                    let label = driver_text(doc, id)
+                    if using == "link text" { label == value } else { label.contains(value) }
+                })
+                return .Ok(hits)
+            }
+            .Ok(found.clone())
+        },
+    }
+}
+
+priv fn driver_text(doc: BrowserDoc, id: u64) -> str {
+    let out = ""
+    browser_text(mut out, doc.tree, id)
+    out.trim()
+}
+
+/// Finds elements, or reads one. An element id starts with its document's, so old ids are reported stale.
+priv fn driver_element(doc: BrowserDoc, parts: [str], params: std.json.Value) -> ServeReply {
+    let scope: u64 = 0
+    if parts.len() > 3 {
+        let pair = parts[3].split_once(".") catch { NotFound => return driver_error("no such element", "no such element") }
+        if pair.before != doc.loader { return driver_error("stale element reference", "the page has changed") }
+        scope = std.num.parse_u64(pair.after) catch { std.Malformed { .. } | std.Overflow { .. } => return driver_error("no such element", "no such element") }
+        if scope == 0 || scope >= doc.tree.nodes().len() { return driver_error("no such element", "no such element") }
+    }
+    let action: view str = if parts.len() == 3 { parts[2] } else { parts[4] }
+    match action {
+        "text" => driver_ok(cdp_json(driver_text(doc, scope))),
+        "name" => driver_ok(cdp_json(doc.tree.nodes()[scope].tag)),
+        "attribute" => {
+            let name = std.text.ascii_lower_str(parts[5])
+            let .Some(value) = doc.tree.attr(scope, name) else { return driver_ok("null") }
+            // The specification answers "true" for boolean attributes, whatever their value.
+            let flag = driver_boolean(name)
+            driver_ok(if flag { "\"true\"" } else { cdp_json(value.to_owned()) })
+        },
+        _ => match driver_find(doc, scope, cdp_text(params, "using"), cdp_text(params, "value")) {
+            .Err(reply) => reply.clone(),
+            .Ok(found) => {
+                let rows = found.map(|id| "{\"$DRIVER_ELEMENT\":\"${doc.loader}.$id\"}")
+                if action == "elements" { return driver_ok("[${std.text.join(rows, ",")}]") }
+                if rows.is_empty() { return driver_error("no such element", "no element matches") }
+                driver_ok(rows[0])
+            },
+        },
+    }
+}
+
+priv fn driver_boolean(name: str) -> bool {
+    name is "async" | "autofocus" | "checked" | "controls" | "default" | "defer" | "disabled" | "hidden" |
+        "loop" | "multiple" | "muted" | "novalidate" | "open" | "readonly" | "required" | "reversed" | "selected"
+}

@@ -1,0 +1,166 @@
+namespace ichor
+
+priv const IDENTITY_USAGE: str = "expected identity add NAME, show NAME, remove NAME or list"
+priv const IDENTITY_MAX_NAME: u64 = 64
+priv const IDENTITY_MAX_AGENT: u64 = 1024
+
+@derive(std.Json)
+priv struct Identity {
+    name: str
+    user_agent: str
+}
+
+@derive(std.Json)
+priv struct IdentityFile {
+    identities: Vec<Identity>
+}
+
+/// Names are keys in one JSON file and never become part of a path.
+priv fn identity_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > IDENTITY_MAX_NAME || name.starts_with("-") { return false }
+    std.text.find_byte_from(name, 0, |b| !is_token_byte(b)) is .None
+}
+
+/// Printable ASCII only, so a stored value is always safe as a header and on a terminal.
+priv fn identity_agent_ok(user_agent: str) -> bool {
+    if user_agent.trim().is_empty() || user_agent.len() > IDENTITY_MAX_AGENT { return false }
+    std.text.find_byte_from(user_agent, 0, |b| b < 32 || b > 126) is .None
+}
+
+priv fn identity_dir() -> Result<str, str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { return .Err("HOME must be an absolute path") }
+    .Ok("$home/.ichor")
+}
+
+/// A damaged file is an error, so a later write cannot replace it with an empty one.
+priv fn identity_load(dir: str) -> Result<Vec<Identity>, str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$dir/identities.json")? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok([]),
+        std.sys.IoError { kind, .. } => return .Err("could not read identities ($kind)"),
+        std.Malformed { .. } => return .Err("identities.json is damaged"),
+    }
+    let file = std.json.decode<IdentityFile>(text) catch { _ => return .Err("identities.json is damaged") }
+    for entry in file.identities {
+        if !identity_name_ok(entry.name) || !identity_agent_ok(entry.user_agent) {
+            return .Err("identities.json is damaged")
+        }
+    }
+    .Ok(move file.identities)
+}
+
+priv fn identity_change(dir: str, name: str, user_agent: Option<str>) -> Result<bool, str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = match move identity_load(dir) {
+        .Ok(found) => found,
+        .Err(reason) => return .Err(reason),
+    }
+    let at = all.find_index(|entry| entry.name == name)
+    if user_agent is .Some(agent) {
+        if at is .Some(_) { return .Err("identity $name already exists") }
+        all.push(Identity { name: name.clone(), user_agent: agent.clone() })
+        std.sort.sort_by_key(mut all, |entry| entry.name.clone())
+    } else {
+        if at is .None { return .Err("no identity named $name") }
+        all.retain(|entry| entry.name != name)
+    }
+    let text = std.json.encode(IdentityFile { identities: move all })
+    // Fs.write syncs a private temporary file and renames it into place.
+    std.sys.Fs.write("$dir/identities.json", std.bytes.of_str("$text\n"))?
+    .Ok(true)
+}
+
+/// Adds when `user_agent` is set, otherwise removes. The lock keeps concurrent changes from losing entries.
+priv fn identity_update(name: str, user_agent: Option<str>) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = match move identity_dir() {
+        .Ok(path) => path,
+        .Err(reason) => return .Err(reason),
+    }
+    try {
+        try { std.sys.Fs.create_dir_mode(dir, 448)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.make_dir_all(dir)?, // Fails if it is not a directory.
+            _ => ?,
+        }
+        std.sys.Fs.with_lock("$dir/identities.lock", .Exclusive, || identity_change(dir, name, user_agent)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("could not save identities ($kind)"),
+    }
+}
+
+priv fn identity_all() -> Result<Vec<Identity>, str> needs { std.sys.Fs, std.sys.Env } {
+    match move identity_dir() {
+        .Ok(dir) => identity_load(dir),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// The User-Agent saved under `name`.
+pub fn identity_agent(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if !identity_name_ok(name) { return .Err("invalid identity name") }
+    match move identity_all() {
+        .Ok(all) => {
+            for entry in all {
+                if entry.name == name { return .Ok(entry.user_agent.clone()) }
+            }
+            .Err("no identity named $name")
+        },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn identity_list() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    match move identity_all() {
+        .Ok(all) => .Ok(std.text.join(all.map(|entry| "${entry.name}\n"), "")),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn identity_usage_error(args: [str], user_agent: str) -> Option<str> {
+    if args.len() == 1 && args[0] == "list" { return .None }
+    if args.len() != 2 || !(args[0] == "add" || args[0] == "show" || args[0] == "remove") {
+        return .Some(IDENTITY_USAGE)
+    }
+    if !identity_name_ok(args[1]) {
+        return .Some("identity names use 1 to 64 letters, digits, - or _ and cannot start with -")
+    }
+    if args[0] == "add" && !identity_agent_ok(user_agent) {
+        return .Some("--user-agent must be 1 to 1024 printable ASCII characters")
+    }
+    .None
+}
+
+/// Runs `ichor identity ARGS`. Returns 2 for bad usage and 1 for a failed command.
+pub fn identity_main(args: Vec<str>, user_agent: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if identity_usage_error(args, user_agent) is .Some(reason) {
+        std.sys.Stdio.eprintln("ichor: $reason. See --help.")
+        return 2
+    }
+    let result: Result<str, str> = if args[0] == "list" {
+        identity_list()
+    } else if args[0] == "show" {
+        match move identity_agent(args[1]) {
+            .Ok(agent) => .Ok("$agent\n"),
+            .Err(reason) => .Err(reason),
+        }
+    } else {
+        match move identity_update(args[1], if args[0] == "add" { .Some(user_agent.clone()) } else { .None }) {
+            .Ok(_) => .Ok(""),
+            .Err(reason) => .Err(reason),
+        }
+    }
+    match result {
+        .Ok(text) => {
+            std.sys.Stdio.write_out(text) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("ichor: output failed ($kind)")
+                    return 1
+                },
+            }
+            0
+        },
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("ichor: $reason")
+            1
+        },
+    }
+}

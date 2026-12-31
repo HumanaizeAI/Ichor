@@ -1,0 +1,3 @@
+// Marks live/ as its own package so the default build ignores these files.
+// scripts/build-live compiles them with a copy of the root package. Do not build here.
+Package { name: "ichor_live" }

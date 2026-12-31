@@ -1,0 +1,234 @@
+namespace ichor
+
+/// Screenshots are checked by decoding the PNG and reading pixels, so the tests cover the whole path.
+priv fn shot(source: str, w: u64, h: u64) -> image.Image {
+    match screenshot(source, w, h) {
+        .Ok(png) => image.decode(png, image.Caps {}) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => image.Image { w: 0, h: 0, pixels: [] } },
+        .Err(_) => image.Image { w: 0, h: 0, pixels: [] },
+    }
+}
+
+priv fn rgb(p: image.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * p.w.to_u64() + x) * 4
+    (p.pixels[at], p.pixels[at + 1], p.pixels[at + 2])
+}
+
+@derive(Copy, Eq, Show)
+priv struct Ink { x0: u64, y0: u64, x1: u64, y1: u64, count: u64 }
+
+/// Bounds and number of pixels darker than mid gray.
+priv fn ink(p: image.Image) -> Ink {
+    let out = Ink { x0: 1_000_000, y0: 1_000_000, x1: 0, y1: 0, count: 0 }
+    for y in 0..p.h.to_u64() {
+        for x in 0..p.w.to_u64() {
+            let c = rgb(p, x, y)
+            if c.0.to_u32() + c.1.to_u32() + c.2.to_u32() >= 384 { continue }
+            out = Ink { x0: std.num.min(out.x0, x), y0: std.num.min(out.y0, y), x1: std.num.max(out.x1, x), y1: std.num.max(out.y1, y), count: out.count + 1 }
+        }
+    }
+    out
+}
+
+priv const BARE: str = "<style>body{margin:0}</style>"
+
+test "screenshot returns a PNG of the requested size" {
+    let .Ok(png) = screenshot("<p>Hi</p>", 320, 200) else { assert false; return }
+    assert png.view_of()[0..8].eq(b"\x89PNG\r\n\x1a\n")
+    let p = image.decode(png, image.Caps {})?
+    assert p.w == 320 && p.h == 200
+    assert rgb(p, 319, 199) == (255, 255, 255)
+}
+
+test "screenshot bounds its geometry" {
+    for size in [(0u64, 10u64), (10, 0), (16_385, 1), (1, 16_385), (8000, 8000), (std.u64.MAX, std.u64.MAX)] {
+        assert screenshot("x", size.0, size.1).is_err()
+    }
+    assert screenshot("x", 16_384, 1).is_ok()
+    assert screenshot("", 1, 1).is_ok()
+}
+
+test "screenshot reports parser limits" {
+    assert screenshot("<div>".repeat(200), 10, 10).is_err()
+}
+
+test "text is drawn as glyphs, not boxes" {
+    // Two bowls and two counters: the middle of an O is empty and its sides are not.
+    let p = shot("${BARE}<div style='font-size:100px;line-height:100px'>O</div>", 100, 100)
+    let b = ink(p)
+    assert b.x1 - b.x0 > 60 && b.y1 - b.y0 > 60
+    assert rgb(p, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2) == (255, 255, 255)
+    assert rgb(p, b.x0 + 4, (b.y0 + b.y1) / 2) == (0, 0, 0)
+    assert ink(shot("$BARE<b>O</b>", 100, 100)).count > ink(shot("${BARE}O", 100, 100)).count
+}
+
+test "hidden content and metadata stay invisible" {
+    let source = "<title>t</title><script>s</script><noscript>n</noscript><p hidden>h</p><p style='display:none'>d</p><p style='visibility:hidden'>v</p><p style='opacity:0'>o</p><div style='max-height:0;overflow:hidden'>c</div>"
+    assert ink(shot(source, 100, 300)).count == 0
+}
+
+test "words wrap at the viewport and nowrap does not" {
+    let words = "word ".repeat(12)
+    let wrapped = ink(shot("$BARE$words", 100, 200))
+    assert wrapped.y1 > 60 && wrapped.x1 < 100
+    assert ink(shot("$BARE<div style='white-space:nowrap'>$words</div>", 100, 200)).y1 < 24
+}
+
+test "pre drops its first line break and keeps the others" {
+    let plain = ink(shot("$BARE<pre style='margin:0'>a\n  b</pre>", 100, 100))
+    assert ink(shot("$BARE<pre style='margin:0'>\na\n  b</pre>", 100, 100)) == plain
+    assert ink(shot("$BARE<pre style='margin:0'>a</pre>", 100, 100)).y1 + 10 < plain.y1
+}
+
+test "the box model adds padding, borders and margins" {
+    let source = "$BARE<div style='margin:10px;border:5px solid #f00;padding:5px;width:20px;height:20px;background:#00f'></div>"
+    let p = shot(source, 60, 60)
+    assert rgb(p, 9, 9) == (255, 255, 255)
+    assert rgb(p, 10, 10) == (255, 0, 0) && rgb(p, 14, 14) == (255, 0, 0)
+    assert rgb(p, 15, 15) == (0, 0, 255) && rgb(p, 44, 44) == (0, 0, 255)
+    assert rgb(p, 49, 49) == (255, 0, 0) && rgb(p, 50, 50) == (255, 255, 255)
+    let inner = shot(source.replace("margin:10px", "box-sizing:border-box;margin:10px"), 60, 60)
+    assert rgb(inner, 29, 29) == (255, 0, 0) && rgb(inner, 30, 30) == (255, 255, 255)
+}
+
+test "sibling and parent margins collapse" {
+    let p = shot("$BARE<style>i{display:block;height:10px;background:#f00;margin:20px 0}</style><div><i></i></div><i></i>", 20, 100)
+    assert rgb(p, 5, 19) == (255, 255, 255) && rgb(p, 5, 20) == (255, 0, 0)
+    assert rgb(p, 5, 49) == (255, 255, 255) && rgb(p, 5, 50) == (255, 0, 0)
+}
+
+priv fn cascade(css: str) -> (u8, u8, u8) {
+    rgb(shot("$BARE<style>i{display:block;height:9px}$css</style><div class='box big' id=main><i class=a data-k=v></i></div>", 9, 9), 4, 4)
+}
+
+test "the cascade ranks importance, specificity and order" {
+    assert cascade("i{background:#f00}i{background:#00f}") == (0, 0, 255)
+    assert cascade(".a{background:#f00}i{background:#00f}") == (255, 0, 0)
+    assert cascade("#main i{background:#f00}.box.big .a{background:#00f}") == (255, 0, 0)
+    assert cascade("i{background:#f00!important}#main .a{background:#00f}") == (255, 0, 0)
+    assert cascade("i{background:#f00;background:nonsense(}") == (255, 0, 0)
+}
+
+test "selectors match structure and attributes" {
+    for selector in ["div > i", "div#main i", "[data-k]", "[data-k=v]", "i:first-child", "i:last-child", "i:nth-child(odd)", "i:nth-child(2n+1)", "i:not(.b)", ".x, .a", ":root i", "style ~ div i", "*"] {
+        assert cascade("$selector{background:#f00}") == (255, 0, 0)
+    }
+    for selector in ["html > i", "[data-k=w]", "i:nth-child(even)", "i:not(.a)", ".box + .a", "i:hover", "i::before", ".bo i", "i:nope"] {
+        assert cascade("$selector{background:#f00}") == (255, 255, 255)
+    }
+}
+
+test "at-rules, comments and custom properties apply" {
+    assert cascade("@media screen and (max-width: 100px){i{background:#f00}}") == (255, 0, 0)
+    assert cascade("@MEDIA (min-width: 100px){i{background:#f00}}") == (255, 255, 255)
+    assert cascade("@media print{i{background:#f00}}") == (255, 255, 255)
+    assert cascade("@media (width <= 9px){i{background:#f00}}") == (255, 0, 0)
+    assert cascade("@font-face{src:url(x)}@layer a{/* } */i{background:#f00}}") == (255, 0, 0)
+    assert cascade(":root{--c:var(--d,#f00)}i{background:var(--c)}") == (255, 0, 0)
+    assert cascade("i{background:var(--none,rgb(0,0,255))}") == (0, 0, 255)
+}
+
+test "lengths support units and math" {
+    let view = View { width: 1000.0, height: 500.0 }
+    for (text, want) in [("10px", 10.0f64), ("2em", 40.0), ("1rem", 16.0), ("5vw", 50.0), ("calc(10px + 2 * 5px)", 20.0), ("min(10vw, 30px)", 30.0), ("clamp(1px, 50vw, 90px)", 90.0), ("calc((4px + 6px) / 2)", 5.0)] {
+        let .Some(l) = css_length(text, 20.0, view) else { assert false; return }
+        assert l.px == want && l.pct == 0.0
+    }
+    let .Some(mixed) = css_length("calc(100% - 20px)", 20.0, view) else { assert false; return }
+    assert mixed.of(200.0) == 180.0
+    for bad in ["", "auto", "10", "px", "calc(1px +)", "1e999px", "nanpx", "10foo"] {
+        assert css_length(bad, 20.0, view) is .None || bad == "10"
+    }
+}
+
+test "flex rows grow, justify and center" {
+    let p = shot("$BARE<div style='display:flex;height:40px;align-items:center;gap:10px'><i style='width:20px;height:20px;background:#f00'></i><i style='flex:1;height:10px;background:#00f'></i></div>", 100, 40)
+    assert rgb(p, 10, 9) == (255, 255, 255) && rgb(p, 10, 10) == (255, 0, 0)
+    assert rgb(p, 25, 20) == (255, 255, 255)
+    assert rgb(p, 30, 20) == (0, 0, 255) && rgb(p, 99, 20) == (0, 0, 255)
+    let ends = shot("$BARE<div style='display:flex;justify-content:space-between'><i style='width:9px;height:9px;background:#f00'></i><i style='width:9px;height:9px;background:#f00'></i></div>", 100, 9)
+    assert rgb(ends, 0, 4) == (255, 0, 0) && rgb(ends, 50, 4) == (255, 255, 255) && rgb(ends, 99, 4) == (255, 0, 0)
+}
+
+test "grid tracks divide the row and wrap" {
+    let p = shot("$BARE<style>i{height:10px;background:#f00}</style><div style='display:grid;grid-template-columns:repeat(2,1fr);gap:10px'><i></i><i></i><i></i></div>", 100, 30)
+    assert rgb(p, 44, 5) == (255, 0, 0) && rgb(p, 50, 5) == (255, 255, 255) && rgb(p, 55, 5) == (255, 0, 0)
+    assert rgb(p, 5, 15) == (255, 255, 255) && rgb(p, 5, 25) == (255, 0, 0) && rgb(p, 60, 25) == (255, 255, 255)
+}
+
+test "floats push text aside until it clears them" {
+    let p = shot("$BARE<i style='float:left;width:50px;height:30px;background:#f00'></i>${"mm ".repeat(9)}", 100, 200)
+    assert rgb(p, 49, 29) == (255, 0, 0)
+    let first = ink(shot("$BARE<i style='float:left;width:50px;height:30px'></i>mm", 100, 100))
+    assert first.x0 >= 50 && first.y1 < 20
+    assert ink(p).x0 < 5 && ink(p).y1 > 36
+}
+
+test "positioned boxes follow their container" {
+    let p = shot("$BARE<div style='position:relative;margin:10px;height:50px'><i style='position:absolute;right:0;bottom:0;width:10px;height:10px;background:#f00'></i></div><i style='position:fixed;top:0;left:0;width:5px;height:5px;background:#00f'></i>", 100, 100)
+    assert rgb(p, 89, 59) == (255, 0, 0) && rgb(p, 90, 60) == (255, 255, 255) && rgb(p, 79, 59) == (255, 255, 255)
+    assert rgb(p, 4, 4) == (0, 0, 255)
+}
+
+test "tables align columns and honor spans" {
+    let p = shot("$BARE<table cellspacing=0 cellpadding=0><tr><td bgcolor=red width=30 height=10></td><td bgcolor=blue width=20></td></tr><tr><td colspan=2 bgcolor=lime height=10></td></tr></table>", 100, 30)
+    assert rgb(p, 29, 5) == (255, 0, 0) && rgb(p, 30, 5) == (0, 0, 255) && rgb(p, 50, 5) == (255, 255, 255)
+    assert rgb(p, 0, 15) == (0, 255, 0) && rgb(p, 49, 15) == (0, 255, 0)
+}
+
+test "the body background fills the viewport" {
+    let p = shot("<body style='background:#123456'>x", 40, 90)
+    assert rgb(p, 39, 89) == (0x12, 0x34, 0x56) && rgb(p, 0, 0) == (0x12, 0x34, 0x56)
+}
+
+test "inline SVG and data images are drawn" {
+    let source = "$BARE<svg width=10 height=10 viewBox='0 0 1 1' style='display:block'><rect width=1 height=1 fill='#f00'></rect></svg>"
+    assert rgb(shot(source, 20, 20), 9, 9) == (255, 0, 0)
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [0, 0, 255, 255] })?
+    let data = std.enc.base64_str(png, .Standard)
+    let p = shot("$BARE<img src='data:image/png;base64,$data' style='display:block;width:8px;height:8px'>", 20, 20)
+    assert rgb(p, 7, 7) == (0, 0, 255) && rgb(p, 8, 8) == (255, 255, 255)
+    let vector = shot("$BARE<img style='display:block' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6'%3E%3Crect width='6' height='6' fill='%23f00'/%3E%3C/svg%3E\">", 20, 20)
+    assert rgb(vector, 5, 5) == (255, 0, 0)
+}
+
+test "missing images show their alternative text and unknown characters a box" {
+    assert ink(shot("$BARE<img src=x.png alt='A picture'>", 100, 40)).count > 20
+    assert ink(shot("${BARE}\u{65e5}\u{672c}", 100, 40)).count > 20
+}
+
+test "odd leading puts the extra pixel below the text" {
+    // 16px text is 14 up and 3 down, so a 24px line has 7px to share: 3 above, 4 below. The baseline is at 17.
+    assert ink(shot("$BARE<div style='font-size:16px;line-height:24px'>H</div>", 40, 40)).y1 == 16
+    // Normal line height adds the font's rounded line gap: 18px per line.
+    assert ink(shot("${BARE}H<br>H", 40, 60)).y1 == 18 + 13
+}
+
+test "non-ASCII property names are skipped" {
+    assert cascade("i{marginé:9px;padding日:9px;insetß:0;background:#f00}") == (255, 0, 0)
+}
+
+test "ordered lists number their items" {
+    let long = "$BARE<ol style='margin:0'>${"<li>x</li>".repeat(20_000)}</ol>"
+    assert screenshot(long, 50, 50).is_ok()
+    // Three digits and a dot reach further left than one digit and a dot.
+    let one = ink(shot("$BARE<ol style='margin:0'><li></li></ol>", 60, 20))
+    let hundred = ink(shot("$BARE<ol start=99 style='margin:0'><li style='display:none'></li><li></li></ol>", 60, 20))
+    assert one.count > 0 && hundred.x0 + 10 < one.x0
+}
+
+test "adjacent siblings match quickly in long lists" {
+    let source = "$BARE<style>b+b{color:red}</style>${"<b></b>".repeat(60_000)}"
+    assert screenshot(source, 50, 50).is_ok()
+}
+
+test "hostile pages end in an error or an image, not a hang" {
+    let vars = "--a0:xxxxxxxxxxxxxxxx;"
+    for i in 1..40u64 { vars.push("--a$i:var(--a${i - 1}) var(--a${i - 1});") }
+    assert screenshot("<style>:root{$vars}p{color:var(--a39)}</style><p>x", 50, 50).is_ok()
+    assert screenshot("<div style='display:flex'>".repeat(110), 50, 50).is_ok()
+    assert screenshot("<div style='float:left;width:60%;height:1px'></div>".repeat(3000), 50, 50).is_ok()
+    assert screenshot("<style>${"q * * * * * * * b,".repeat(200)}i{color:red}</style>${"<div>".repeat(100)}${"<b>x</b>".repeat(2000)}", 50, 50).is_err()
+    assert screenshot("<style>i{position:fixed;inset:0;background:red}</style>${"<i></i>".repeat(3000)}", 1500, 1500).is_err()
+    assert screenshot("<table><tr>${"<td colspan=1000 rowspan=1000>x".repeat(500)}</table>", 50, 50).is_ok()
+    assert screenshot("<p style='font-size:1e9px;margin:-1e9px;width:1e9px'>x</p><svg width=99999 height=99999></svg>", 50, 50).is_ok()
+}

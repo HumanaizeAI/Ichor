@@ -1,0 +1,451 @@
+/// Screenshots: HTML in, PNG bytes out, with no browser, network or file access.
+namespace ichor
+
+/// Every side is at least 1, and together they stay within what the PNG decoder accepts by default.
+priv const RENDER_MAX_SIDE: u64 = 16_384
+priv const RENDER_MAX_PIXELS: u64 = 32_000_000
+/// Overlapping boxes can repaint one pixel many times, so total painted area is bounded too.
+priv const RENDER_MAX_PAINT: f64 = 4_000_000_000.0
+
+/// Renders `source` in a `width` by `height` viewport and returns that viewport as a PNG.
+/// Inline and embedded styles apply. Scripts, linked style sheets and remote images are not loaded.
+pub fn screenshot(source: str, width: u64, height: u64) -> Result<Vec<u8>, str> {
+    if width == 0 || height == 0 || width > RENDER_MAX_SIDE || height > RENDER_MAX_SIDE || width * height > RENDER_MAX_PIXELS {
+        return .Err("screenshot size must be 1 to $RENDER_MAX_SIDE pixels per side and at most $RENDER_MAX_PIXELS pixels")
+    }
+    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    if tree.find_first(0, "body") is .None {
+        // Selectors, inheritance and margins need the body that HTML implies. A page too deep for it keeps its own tree.
+        tree = html.parse(with_body(source)) catch { html.ParseError.DepthLimit { .. } => tree, e => return .Err("HTML parse failed: $e") }
+    }
+    let faces = match faces_new() { .Some(f) => f, .None => return .Err("embedded fonts are damaged") }
+    let d = doc_new(move tree)
+    let view = View { width: width.to_f64(), height: height.to_f64() }
+    let sheet = Sheet { rules: [], blocks: [], vars: Map.new<str, str>(), texts: [""], view }
+    for id in 0..d.tree.nodes().len() {
+        if d.tree.nodes()[id].tag != "style" { continue }
+        if d.tree.attr(id, "media") is .Some(media) && !css_media(css_lower(media.to_owned()), view) { continue }
+        sheet.add(css_uncomment(d.tree.nodes()[id].text.replace("<!--", "").replace("-->", "")), 0)
+    }
+    let styles = styles_of(d, mut sheet)
+    if sheet.steps > CSS_MAX_STEPS { return .Err("page styles are too complex to render") }
+
+    // The page background covers the whole viewport, not just the element that sets it.
+    let backdrop = svg.rgba(255, 255, 255, 255)
+    let body = d.tree.find_first(0, "body")
+    for found in [d.tree.find_first(0, "html"), body] {
+        if found is .Some(id) && styles[id].background.a > 0 {
+            backdrop = styles[id].background
+            styles[id].background = svg.rgba_transparent()
+            break
+        }
+    }
+    let inset = if body is .None { 8.0 } else { 0.0 }
+    let pictures = pictures_of(d)
+    let count = d.tree.nodes().len()
+    let l = Layout {
+        d, styles, texts: std.mem.take(mut sheet.texts), faces, pictures, view: sheet.view,
+        extents: Vec.filled(count, .None), numbers: Map.new<u64, (u64, i64)>(),
+    }
+    let _ = l.flow(0, inset, inset, std.f64.max(view.width - 2.0 * inset, 0.0), view.height, false)
+    l.place_pending(0, 0.0, 0.0, view.width, view.height)
+    if l.stopped() { return .Err("page layout is too complex to render") }
+
+    let canvas = svg.canvas_try_new(width, height) catch { e => return .Err(svg.error_message(e)) }
+    svg.canvas_clear(mut canvas, svg.pack_premul(svg.rgba(255, 255, 255, 255), 1.0))
+    let painter = Painter { canvas, scratch: svg.raster_scratch_new(width, height), path: svg.path_buf_new(256), glyphs: text.font.Scratch.new() }
+    painter.rect(0.0, 0.0, view.width, view.height, 0.0, backdrop, 1.0)
+    for item in l.items {
+        painter.item(l, item)
+        if painter.area > RENDER_MAX_PAINT { return .Err("page is too complex to paint") }
+    }
+    let surface = svg.canvas_into_surface(move painter.canvas)
+    let shot = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move surface.pixels }
+    let png = image.png_encode(shot) catch { _ => return .Err("PNG encoding failed") }
+    .Ok(png)
+}
+
+/// Writes out the <html> and <body> tags that a page may leave to the parser.
+priv fn with_body(source: str) -> str {
+    let lower = css_lower(source)
+    let root = lower.find("<html") catch { NotFound { .. } => return "<html><body>$source" }
+    let start = lower.find_from("</head>", root) catch { NotFound { .. } => root }
+    let at = css_find(source, start, ">") + 1
+    if at >= source.len() { return source.clone() }
+    "${source[0..at]}<body>${source[at..source.len()]}"
+}
+
+/// Three embedded faces with their ASCII advances cached, in units of one em.
+priv struct Faces {
+    store: text.font.Store,
+    ids: [text.font.FaceId; 3],
+    ascii: Vec<f64>,
+}
+
+priv fn faces_new() -> Option<Faces> {
+    let store = text.font.Store.new()
+    let ids: Vec<text.font.FaceId> = []
+    for encoded in [RENDER_FONT_SANS, RENDER_FONT_BOLD, RENDER_FONT_MONO] {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch { std.Malformed { .. } => return .None }
+        let id = store.insert(move bytes) catch { text.font.Error { .. } => return .None }
+        ids.push(id)
+    }
+    let faces = Faces { store, ids: [ids[0], ids[1], ids[2]], ascii: [] }
+    for face in 0..3u64 {
+        for c in 0..128u32 { faces.ascii.push(if c < 32 { 0.0 } else { faces.lookup(face, c) }) }
+    }
+    .Some(faces)
+}
+
+fn Style.face(s: Style) -> u64 { if s.mono { 2 } else if s.bold { 1 } else { 0 } }
+
+/// Glyph and face for a character, trying the regular face when the wanted one lacks it.
+fn Faces.glyph(f: Faces, face: u64, c: u32) -> Option<(u64, text.font.GlyphId)> {
+    for i in [face, 0u64] {
+        if f.store.face(f.ids[i]) is .Some(have) && have.glyph_id(c) is .Some(glyph) && glyph.to_u32() != 0 { return .Some((i, glyph)) }
+    }
+    .None
+}
+
+fn Faces.lookup(f: Faces, face: u64, c: u32) -> f64 {
+    if f.glyph(face, c) is .Some(found) && f.store.face(f.ids[found.0]) is .Some(have) {
+        return have.advance_width(found.1).to_f64() / have.metrics().units_per_em.to_f64()
+    }
+    if is_invisible(c) { 0.0 } else if c >= 0x2E80 { 1.0 } else { 0.6 }
+}
+
+/// Controls, joiners, combining marks and variation selectors take no space.
+priv fn is_invisible(c: u32) -> bool {
+    c < 32 || (c >= 0x7F && c < 0xA0) || c == 0xAD || (c >= 0x300 && c < 0x370) || (c >= 0x200B && c <= 0x200F) ||
+        (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF
+}
+
+fn Faces.advance(f: Faces, s: Style, c: u32) -> f64 {
+    let em = if c < 128 { f.ascii[s.face() * 128 + c.to_u64()] } else { f.lookup(s.face(), c) }
+    em * s.size + (if is_invisible(c) { 0.0 } else { s.spacing })
+}
+
+fn Faces.width(f: Faces, text: str, s: Style) -> f64 {
+    let w = 0.0
+    for ch in text.chars() { let c: u32 = ch; w += f.advance(s, c) }
+    w
+}
+
+/// Text after text-transform.
+priv fn shown(text: str, s: Style) -> str {
+    match s.transform {
+        1 => std.text.upper(text),
+        2 => std.text.lower(text),
+        3 => {
+            let out = ""
+            let start = true
+            for ch in text.chars() {
+                let one = ""
+                std.text.push_char(mut one, ch)
+                out.push(if start { std.text.upper(one) } else { one })
+                let c: u32 = ch
+                start = c <= 32
+            }
+            out
+        },
+        _ => text.clone(),
+    }
+}
+
+fn Faces.extent(f: Faces, s: Style) -> (f64, f64) {
+    let .Some(face) = f.store.face(f.ids[s.face()]) else { return (s.size, 0.0) }
+    let m = face.metrics()
+    let em = m.units_per_em.to_f64()
+    (std.f64.round(s.size * m.ascent.to_f64() / em), std.f64.round(s.size * std.f64.abs(m.descent.to_f64()) / em))
+}
+
+/// Space a line of this style takes above and below its baseline.
+fn Faces.line(f: Faces, s: Style) -> (f64, f64) {
+    let (up, down) = f.extent(s)
+    let height = if s.line == 0.0 { up + down + std.f64.round(s.size * 0.033) } else if s.line < 0.0 { -s.line } else { s.line * s.size }
+    // Browsers round the space above down, so an odd pixel goes below the text.
+    let above = up + std.f64.floor((height - up - down) / 2.0)
+    (above, height - above)
+}
+
+/// Images embedded in the page as data: URLs, decoded within a page-wide pixel budget.
+priv fn pictures_of(d: Doc) -> Map<u64, image.Image> {
+    let out = Map.new<u64, image.Image>()
+    let budget = RENDER_MAX_PIXELS
+    for id in 0..d.tree.nodes().len() {
+        if d.tree.nodes()[id].tag != "img" { continue }
+        let src = (d.tree.attr(id, "src") ?? "").trim().clone()
+        if !src.starts_with("data:image/") { continue }
+        if picture_decode(src, budget) is .Some(p) {
+            budget -= std.num.min(p.w.to_u64() * p.h.to_u64(), budget)
+            out.insert(id, p)
+        }
+        if budget == 0 { break }
+    }
+    out
+}
+
+priv fn picture_decode(src: str, budget: u64) -> Option<image.Image> {
+    let comma = src.find(",") catch { NotFound { .. } => return .None }
+    let head = src[0..comma]
+    let body = src[comma + 1..src.len()].clone()
+    let bytes: Vec<u8> = if head.ends_with(";base64") {
+        let packed = body.replace("\n", "").replace(" ", "")
+        std.enc.base64_decode_vec(std.bytes.of_str(packed), .Standard) catch { std.Malformed { .. } => return .None }
+    } else { percent_decode(body) }
+    if head.contains("svg") {
+        let size = svg.probe_svg_viewport(bytes, 0, 0) catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+        if size.width * size.height > budget { return .None }
+        return svg_picture(bytes, size.width, size.height)
+    }
+    let p = image.decode(bytes, image.Caps { max_pixels: budget }) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    .Some(p)
+}
+
+priv fn percent_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && hex_digit(s.byte(i + 1)) is .Some(hi) && hex_digit(s.byte(i + 2)) is .Some(lo) {
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(s.byte(i))
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = std.text.ascii_lower(c)
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+priv fn svg_picture(bytes: [u8], w: u64, h: u64) -> Option<image.Image> {
+    let drawn = svg.render(bytes, w, h) catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+    .Some(image.Image { w: drawn.width.to_u32(), h: drawn.height.to_u32(), pixels: move drawn.pixels })
+}
+
+/// Collects glyph outlines as one path in page coordinates.
+priv struct Pen { path: svg.PathBuf, x: f64 = 0.0, y: f64 = 0.0, scale: f64 = 1.0, slant: f64 = 0.0 }
+
+fn Pen.at(p: Pen, x: f32, y: f32) -> (f64, f64) {
+    (p.x + (x.to_f64() + y.to_f64() * p.slant) * p.scale, p.y - y.to_f64() * p.scale)
+}
+
+impl text.font.OutlineSink for Pen {
+    fn move_to(mut sink: Pen, x: f32, y: f32) { let (a, b) = sink.at(x, y); sink.path.move_to(a, b) }
+    fn line_to(mut sink: Pen, x: f32, y: f32) { let (a, b) = sink.at(x, y); sink.path.line_to(a, b) }
+    fn quad_to(mut sink: Pen, cx: f32, cy: f32, x: f32, y: f32) {
+        let (a, b) = sink.at(cx, cy)
+        let (c, d) = sink.at(x, y)
+        sink.path.quad_to(a, b, c, d)
+    }
+    fn cubic_to(mut sink: Pen, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let (a, b) = sink.at(c1x, c1y)
+        let (c, d) = sink.at(c2x, c2y)
+        let (e, f) = sink.at(x, y)
+        sink.path.cubic_to(a, b, c, d, e, f)
+    }
+    fn close(mut sink: Pen) { sink.path.close() }
+}
+
+priv struct Painter {
+    canvas: svg.Canvas,
+    scratch: svg.RasterScratch,
+    path: svg.PathBuf,
+    glyphs: text.font.Scratch,
+    area: f64 = 0.0,
+}
+
+fn Painter.fill(mut p: Painter, rule: svg.FillRule, color: svg.Rgba8, alpha: f64) {
+    svg.raster_fill_solid(mut p.canvas, p.path, svg.tf_identity(), rule, svg.pack_premul(color, alpha), mut p.scratch)
+    p.path.clear()
+}
+
+/// svg.build_rect_path starts a new path, so shapes with several outlines are joined here.
+priv fn add_rect(mut path: svg.PathBuf, x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) {
+    let one = svg.path_buf_new(12)
+    svg.build_rect_path(mut one, x, y, w, h, rx, ry)
+    for cmd in one.cmds { path.cmds.push(cmd) }
+}
+
+/// Whether any part shows, counting the visible part against the paint budget.
+fn Painter.visible(mut p: Painter, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let cw = std.f64.min(x + w, p.canvas.width.to_f64()) - std.f64.max(x, 0.0)
+    let ch = std.f64.min(y + h, p.canvas.height.to_f64()) - std.f64.max(y, 0.0)
+    if !(cw > 0.0 && ch > 0.0) { return false }
+    p.area += cw * ch + 64.0
+    true
+}
+
+fn Painter.rect(mut p: Painter, x: f64, y: f64, w: f64, h: f64, radius: f64, color: svg.Rgba8, alpha: f64) {
+    if color.a == 0 || w <= 0.0 || h <= 0.0 || !p.visible(x, y, w, h) { return }
+    add_rect(mut p.path, x, y, w, h, radius, radius)
+    p.fill(.NonZero, color, alpha)
+}
+
+/// Edges snap to whole pixels, as browsers do, so thin borders stay crisp.
+priv fn snap(v: f64) -> f64 { std.f64.floor(v + 0.5) }
+
+fn Painter.item(mut p: Painter, l: Layout, item: Item) {
+    let s = l.styles[item.node]
+    if s.hidden || s.alpha <= 0.0 { return }
+    match item.kind {
+        .Box => p.frame(s, item),
+        .Text => {
+            let tag: view str = l.d.tree.nodes()[item.node].tag
+            if tag is "input" | "textarea" && !l.has_value(item.node) { s.color = svg.rgba(117, 117, 117, 255) }
+            p.text(l, s, item.x, item.y, item.w, item.text)
+        },
+        .Dot(marker) => {
+            if !p.visible(item.x, item.y, item.w, item.h) { return }
+            let r = item.w / 2.0
+            if marker is .Square { add_rect(mut p.path, item.x, item.y, item.w, item.h, 0.0, 0.0) }
+            else { svg.build_ellipse_path(mut p.path, item.x + r, item.y + r, r, r) }
+            if marker is .Circle && r > 1.0 { add_rect(mut p.path, item.x + 1.0, item.y + 1.0, item.w - 2.0, item.h - 2.0, r - 1.0, r - 1.0) }
+            p.fill(.EvenOdd, s.color, s.alpha)
+        },
+        .Picture(id) => p.picture(l, s, item, id),
+    }
+}
+
+fn Painter.frame(mut p: Painter, s: Style, item: Item) {
+    let x = snap(item.x)
+    let y = snap(item.y)
+    let w = snap(item.x + item.w) - x
+    let h = snap(item.y + item.h) - y
+    if w <= 0.0 || h <= 0.0 { return }
+    let radius = std.f64.min(std.f64.max(s.radius.of(item.w), 0.0), std.f64.min(w, h) / 2.0)
+    p.rect(x, y, w, h, radius, s.background, s.alpha)
+    let b = [0.0f64; 4]
+    // A border never rounds away: anything above zero is at least one pixel.
+    for i in 0..4u64 { b[i] = if s.border[i] > 0.0 { std.f64.max(std.f64.floor(s.border[i]), 1.0) } else { 0.0 } }
+    let same = b[0] > 0.0 && b[0] == b[1] && b[0] == b[2] && b[0] == b[3] && s.edge[0] == s.edge[1] && s.edge[0] == s.edge[2] && s.edge[0] == s.edge[3]
+    if same {
+        if s.edge[0].a == 0 || !p.visible(x, y, w, h) { return }
+        add_rect(mut p.path, x, y, w, h, radius, radius)
+        let inner = std.f64.max(radius - b[0], 0.0)
+        if w > 2.0 * b[0] && h > 2.0 * b[0] { add_rect(mut p.path, x + b[0], y + b[0], w - 2.0 * b[0], h - 2.0 * b[0], inner, inner) }
+        p.fill(.EvenOdd, s.edge[0], s.alpha)
+        return
+    }
+    p.rect(x, y, w, std.f64.min(b[0], h), 0.0, s.edge[0], s.alpha)
+    p.rect(x, y + h - std.f64.min(b[2], h), w, std.f64.min(b[2], h), 0.0, s.edge[2], s.alpha)
+    p.rect(x, y, std.f64.min(b[3], w), h, 0.0, s.edge[3], s.alpha)
+    p.rect(x + w - std.f64.min(b[1], w), y, std.f64.min(b[1], w), h, 0.0, s.edge[1], s.alpha)
+}
+
+fn Painter.text(mut p: Painter, l: Layout, s: Style, x: f64, y: f64, w: f64, text: str) {
+    let base = snap(y)
+    if s.size <= 0.0 || !p.visible(x, base - s.size, w + s.size, s.size * 1.4) { return }
+    let edge = p.canvas.width.to_f64()
+    let pen = Pen { path: std.mem.replace(mut p.path, svg.path_buf_new(0)), y: base, slant: if s.italic { 0.2 } else { 0.0 } }
+    let cursor = x
+    for ch in text.chars() {
+        let c: u32 = ch
+        let step = l.faces.advance(s, c)
+        if cursor > edge { break }
+        if cursor + step + s.size > 0.0 && c > 32 && c != 0xA0 && !is_invisible(c) {
+            pen.x = cursor
+            let drawn = if l.faces.glyph(s.face(), c) is .Some(found) && l.faces.store.face(l.faces.ids[found.0]) is .Some(face) {
+                pen.scale = s.size / face.metrics().units_per_em.to_f64()
+                try { face.outline_into(found.1, mut p.glyphs, mut pen)?; true } catch { text.font.Error { .. } => false }
+            } else { false }
+            if !drawn {
+                // A hollow box marks a character that the embedded fonts lack.
+                let line = std.f64.max(s.size / 16.0, 1.0)
+                let bw = step - 2.0 * line
+                let bh = s.size * 0.72
+                add_rect(mut pen.path, cursor + line, base - bh, bw, bh, 0.0, 0.0)
+                pen.path.move_to(cursor + 2.0 * line, base - bh + line)
+                pen.path.line_to(cursor + 2.0 * line, base - line)
+                pen.path.line_to(cursor + bw, base - line)
+                pen.path.line_to(cursor + bw, base - bh + line)
+                pen.path.close()
+            }
+        }
+        cursor += step
+    }
+    p.path = move pen.path
+    p.fill(.NonZero, s.color, s.alpha)
+    let thick = std.f64.max(snap(s.size / 14.0), 1.0)
+    if s.underline { p.rect(x, base + std.f64.max(snap(s.size * 0.1), 1.0), w, thick, 0.0, s.color, s.alpha) }
+    if s.strike { p.rect(x, base - snap(s.size * 0.28), w, thick, 0.0, s.color, s.alpha) }
+}
+
+fn Painter.picture(mut p: Painter, l: Layout, s: Style, item: Item, id: u64) {
+    if !p.visible(item.x, item.y, item.w, item.h) { return }
+    let x = snap(item.x)
+    let y = snap(item.y)
+    let w = std.f64.max(snap(item.x + item.w) - x, 1.0)
+    let h = std.f64.max(snap(item.y + item.h) - y, 1.0)
+    let tag: view str = l.d.tree.nodes()[id].tag
+    // Scaled copies are only made at sizes that could plausibly be seen.
+    let fits = w * h <= RENDER_MAX_PIXELS.to_f64()
+    if tag == "svg" {
+        if !fits { return }
+        p.area += w * h
+        let source = ""
+        write_node(mut source, l.d.tree, id)
+        p.area += source.len().to_f64() * 16.0
+        // HTML lowercases names that SVG spells in camel case.
+        for name in ["viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "spreadMethod", "linearGradient"] {
+            source = source.replace(css_lower(name), name)
+        }
+        let c = s.color
+        source = source.replace("currentColor", "rgb(${c.r},${c.g},${c.b})").replace("currentcolor", "rgb(${c.r},${c.g},${c.b})")
+        if svg_picture(std.bytes.of_str(source), w.to_u64(), h.to_u64()) is .Some(drawn) { p.blit(drawn, x, y, w, h, s.alpha) }
+        return
+    }
+    if l.pictures.get_view(id) is .Some(found) {
+        if fits && (found.w.to_f64() != w || found.h.to_f64() != h) {
+            p.area += w * h
+            if picture_resize(found, w, h) is .Some(scaled) { p.blit(scaled, x, y, w, h, s.alpha); return }
+        }
+        p.blit(found, x, y, w, h, s.alpha)
+        return
+    }
+    // Remote media is not fetched. Show its alternative text, framed when the page gave it a size.
+    let alt = (l.d.tree.attr(id, "alt") ?? "").to_owned()
+    let gray = svg.rgba(192, 192, 192, 255)
+    if tag != "img" || h > 20.0 {
+        add_rect(mut p.path, x, y, w, h, 0.0, 0.0)
+        if w > 2.0 && h > 2.0 { add_rect(mut p.path, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0.0, 0.0) }
+        p.fill(.EvenOdd, gray, s.alpha)
+    }
+    if !alt.is_empty() {
+        let (up, _) = l.faces.extent(s)
+        p.text(l, s, x + (if h > 20.0 { 4.0 } else { 0.0 }), y + up + (if h > 20.0 { 4.0 } else { 0.0 }), l.faces.width(alt, s), alt)
+    }
+}
+
+priv fn picture_resize(source: view image.Image, w: f64, h: f64) -> Option<image.Image> {
+    let out = image.resize(source, w.to_u32(), h.to_u32()) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    .Some(out)
+}
+
+/// Draws straight-alpha pixels over the canvas, picking the nearest source pixel when sizes differ.
+fn Painter.blit(mut p: Painter, source: image.Image, x: f64, y: f64, w: f64, h: f64, alpha: f64) {
+    let sw = source.w.to_f64()
+    let sh = source.h.to_f64()
+    let x0 = std.f64.max(x, 0.0).to_u64()
+    let y0 = std.f64.max(y, 0.0).to_u64()
+    let x1 = std.f64.min(x + w, p.canvas.width.to_f64()).to_u64()
+    let y1 = std.f64.min(y + h, p.canvas.height.to_f64()).to_u64()
+    let strength = (std.f64.clamp(alpha, 0.0, 1.0) * 255.0).to_u32()
+    for row in y0..y1 {
+        let sy = std.num.min(((row.to_f64() - y + 0.5) * sh / h).to_u64(), source.h.to_u64() - 1)
+        for column in x0..x1 {
+            let sx = std.num.min(((column.to_f64() - x + 0.5) * sw / w).to_u64(), source.w.to_u64() - 1)
+            let from = (sy * source.w.to_u64() + sx) * 4
+            let to = (row * p.canvas.width + column) * 4
+            let a = source.pixels[from + 3].to_u32() * strength / 255
+            for i in 0..3u64 {
+                p.canvas.pixels[to + i] = ((source.pixels[from + i].to_u32() * a + p.canvas.pixels[to + i].to_u32() * (255 - a) + 127) / 255).to_u8()
+            }
+        }
+    }
+}

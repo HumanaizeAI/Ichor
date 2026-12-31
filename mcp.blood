@@ -1,0 +1,424 @@
+namespace ichor
+
+priv const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const MCP_MAX_LINE: u64 = 1024 * 1024
+priv const MCP_MAX_BATCH: u64 = 64
+priv const MCP_MAX_HISTORY: u64 = 50
+priv const MCP_TIMEOUT: u64 = 30
+/// What `--slim` lists. Other tools still work by name, so this only saves client context.
+priv const MCP_SLIM: [str; 5] = ["browser_navigate", "browser_snapshot", "browser_markdown", "browser_close", "browser_screenshot"]
+priv const MCP_NO_PAGE: str = "no page is open, call browser_navigate first"
+
+/// Only tools that work on a static page. Anything that needs JavaScript or input is left out.
+priv const MCP_TOOLS: str = r#"{"tools":[
+{"name":"browser_navigate","description":"Fetch an HTTP or HTTPS page and make it the current page. JavaScript does not run. A failed navigation keeps the current page.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"Absolute HTTP or HTTPS URL"}},"required":["url"]}},
+{"name":"browser_back","description":"Fetch the previous page in the history again.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_forward","description":"Fetch the next page in the history again.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_reload","description":"Fetch the current page again.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_close","description":"Close the current page and clear the history.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_snapshot","description":"Get the URL, title and readable text of the current page. Leaves out nav, header, footer and aside, and does not apply CSS. Use browser_interactive_elements for controls.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters of page text (default 4000). URL and title are capped at 256 each"}}}},
+{"name":"browser_markdown","description":"Get the current page as Markdown. Link targets stay as written in the page.","inputSchema":{"type":"object","properties":{"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters (default 4000)"}}}},
+{"name":"browser_links","description":"List the links on the current page, one JSON object per line: {text, href}, with absolute URLs.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Maximum links (default 100)"},"internal_only":{"type":"boolean","description":"Only links on the same origin as the page"}}}},
+{"name":"browser_search","description":"Find a substring in the text that browser_snapshot reads. Returns one JSON string per match, with its context.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"case_sensitive":{"type":"boolean","description":"Default false, which ignores case for ASCII letters"},"limit":{"type":"integer","minimum":0,"description":"Maximum matches (default 10)"},"context_chars":{"type":"integer","minimum":0,"maximum":1000,"description":"Characters on each side of a match (default 80)"}},"required":["query"]}},
+{"name":"browser_interactive_elements","description":"List links, buttons and form controls with a ref, name, role and state. Leaves out elements hidden by HTML or ARIA attributes, but does not apply CSS. Refs work in browser_get_attribute until the next navigation. Password values are left out.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Maximum elements (default 100)"}}}},
+{"name":"browser_detect_forms","description":"List every form as a JSON array with its action URL, method and fields as they are in the page source. Password values are empty. A cut list ends with {truncated: true}.","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_count","description":"Count the elements that match a CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]}},
+{"name":"browser_get_attribute","description":"Read an attribute, as written in the page, of the element with a ref or of the first match for a CSS selector. Empty when the attribute is missing.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"attribute":{"type":"string","description":"Attribute name, such as href or value"},"max_chars":{"type":"integer","minimum":0,"description":"Maximum characters (default 4000)"}},"required":["attribute"]}},
+{"name":"browser_extract","description":"Extract one JSON object from a map of field name to CSS selector. A field holds the text of the first match, or null. End the selector with @attr to read an attribute, and the field name with [] to get every match.","inputSchema":{"type":"object","properties":{"schema":{"type":"object","description":"Map of field name to CSS selector, at most 100 fields","additionalProperties":{"type":"string"}}},"required":["schema"]}},
+{"name":"browser_screenshot","description":"Render the static page to a PNG image. JavaScript does not run.","inputSchema":{"type":"object","properties":{"width":{"type":"integer","minimum":1,"maximum":32768,"description":"Width in CSS pixels (default 1280)"},"height":{"type":"integer","minimum":1,"maximum":32768,"description":"Height in CSS pixels (default 720). The image can have at most 16777216 pixels"}}}}
+]}"#
+
+priv struct McpPage {
+    url: str
+    title: str
+    source: str
+    number: u64 = 0
+}
+
+/// History keeps URLs only, so moving through it fetches again and memory stays at one page.
+priv struct McpSession {
+    allow_private: bool
+    slim: bool = false
+    page: Option<McpPage> = .None
+    history: Vec<str> = []
+    at: u64 = 0
+    loads: u64 = 0
+}
+
+priv fn mcp_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn mcp_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+/// The byte offset `count` characters after `from`, or the end of the text.
+priv fn mcp_ahead(text: str, from: u64, count: u64) -> u64 {
+    let at = from
+    let left = count
+    while at < text.len() && left > 0 {
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+priv fn mcp_behind(text: str, from: u64, count: u64) -> u64 {
+    let at = from
+    let left = count
+    while at > 0 && left > 0 {
+        at -= 1
+        while !text.is_char_boundary(at) { at -= 1 }
+        left -= 1
+    }
+    at
+}
+
+priv fn mcp_clip(text: str, max: u64) -> str {
+    let end = mcp_ahead(text, 0, max)
+    if end == text.len() { return text.clone() }
+    "${text[0..end]}\n[truncated, raise max_chars for more]"
+}
+
+priv fn mcp_label(text: str) -> str {
+    let line = std.text.join(std.text.split_whitespace(text), " ")
+    let end = mcp_ahead(line, 0, 256)
+    line[0..end].clone()
+}
+
+priv fn mcp_uint(args: std.json.Value, key: str, fallback: u64) -> Result<u64, str> {
+    let .Some(value) = args.get_view(key) else { return .Ok(fallback) }
+    let .Some(n) = value.as_u64() else { return .Err("$key must be a non-negative integer") }
+    .Ok(n)
+}
+
+priv fn mcp_bool(args: std.json.Value, key: str) -> Result<bool, str> {
+    let .Some(value) = args.get_view(key) else { return .Ok(false) }
+    let .Some(flag) = value.as_bool() else { return .Err("$key must be true or false") }
+    .Ok(flag)
+}
+
+priv fn mcp_text(args: std.json.Value, key: str) -> Result<str, str> {
+    let text = if args.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+    if text.is_empty() { return .Err("$key must be a non-empty string") }
+    .Ok(text)
+}
+
+/// Turns a response into HTML source. Other text is wrapped the way browsers show it.
+priv fn mcp_page(move page: Page) -> Result<McpPage, str> {
+    let kind = std.text.ascii_lower_str(page.content_type)
+    let markup = kind.trim().is_empty() || kind.contains("html") || kind.contains("xml")
+    if !markup && !kind.trim().starts_with("text/") && !kind.contains("json") && !kind.contains("javascript") {
+        return .Err("page is not text")
+    }
+    let source = match decode(page.body, page.content_type) {
+        .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
+        .Err(_) => return .Err("unsupported page charset"),
+    }
+    let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+    let title = mcp_label((tree.title() ?? "").to_owned())
+    .Ok(McpPage { url: page.url.clone(), title, source })
+}
+
+priv fn mcp_load(mut s: McpSession, url: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let page = match move fetch_url(url, s.allow_private, "ichor/0.1.0", MCP_TIMEOUT) {
+        .Ok(fetched) => match move mcp_page(move fetched) {
+            .Ok(ready) => ready,
+            .Err(reason) => return .Err(reason),
+        },
+        .Err(reason) => return .Err(reason),
+    }
+    s.loads += 1
+    page.number = s.loads
+    let done = "Loaded ${mcp_label(page.url)}\nTitle: ${page.title}"
+    s.page = .Some(move page)
+    .Ok(done)
+}
+
+priv fn mcp_navigate(mut s: McpSession, url: str) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let result = mcp_load(mut s, url)
+    if result is .Err(_) { return result }
+    if !s.history.is_empty() { s.history = s.history.slice(0, s.at + 1) }
+    if s.history.len() == MCP_MAX_HISTORY { s.history = s.history.slice(1, MCP_MAX_HISTORY) }
+    s.history.push(url.clone())
+    s.at = s.history.len() - 1
+    result
+}
+
+priv fn mcp_revisit(mut s: McpSession, at: u64) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let url = s.history[at].clone()
+    let result = mcp_load(mut s, url)
+    if result is .Ok(_) { s.at = at }
+    result
+}
+
+priv fn mcp_render(page: McpPage, mode: str) -> Result<str, str> {
+    let text = render(page.source, page.url, mode) catch { e => return .Err("HTML parse failed: $e") }
+    .Ok(text)
+}
+
+priv fn mcp_origin(url: str) -> str {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    parsed.origin()
+}
+
+priv fn mcp_links(page: McpPage, limit: u64, internal_only: bool) -> Result<str, str> {
+    let tree = html.parse(page.source) catch { e => return .Err("HTML parse failed: $e") }
+    let base = document_base(tree, page.url)
+    let origin = mcp_origin(page.url)
+    let rows: Vec<str> = []
+    for id in 0..tree.nodes().len() {
+        if rows.len() >= limit { break }
+        if tree.nodes()[id].tag != "a" { continue }
+        let .Some(raw) = tree.attr(id, "href") else { continue }
+        let href = absolute_url(base, raw.trim())
+        if internal_only && mcp_origin(href) != origin { continue }
+        let text = std.text.join(std.text.split_whitespace(tree.text_content(id)), " ")
+        rows.push("{\"text\":${std.json.encode(text)},\"href\":${std.json.encode(href)}}")
+    }
+    .Ok(std.text.join(rows, "\n"))
+}
+
+/// ASCII case folding keeps byte offsets, so a match in the folded text locates the original.
+priv fn mcp_search(text: str, query: str, case_sensitive: bool, limit: u64, context: u64) -> str {
+    let hay = if case_sensitive { text.clone() } else { std.text.ascii_lower_str(text) }
+    let needle = if case_sensitive { query.clone() } else { std.text.ascii_lower_str(query) }
+    let rows: Vec<str> = []
+    let from: u64 = 0
+    while rows.len() < limit {
+        let at = hay.find_from(needle, from) catch { NotFound => break }
+        from = at + needle.len()
+        let start = mcp_behind(text, at, context)
+        let end = mcp_ahead(text, from, context)
+        rows.push(std.json.encode(text[start..end].clone()))
+    }
+    if rows.is_empty() { "No matches" } else { std.text.join(rows, "\n") }
+}
+
+/// Runs a tool that only reads the current page. A screenshot is Base64, everything else is text.
+priv fn mcp_read(page: McpPage, name: str, args: std.json.Value) -> Result<str, str> {
+    if name == "browser_links" {
+        let limit = mcp_uint(args, "limit", 100)?
+        let internal = mcp_bool(args, "internal_only")?
+        return mcp_links(page, limit, internal)
+    }
+    if name == "browser_search" {
+        let query = mcp_text(args, "query")?
+        let exact = mcp_bool(args, "case_sensitive")?
+        let limit = mcp_uint(args, "limit", 10)?
+        let context = mcp_uint(args, "context_chars", 80)?
+        if context > 1000 { return .Err("context_chars must be at most 1000") }
+        return match mcp_render(page, "text") {
+            .Ok(text) => .Ok(mcp_search(text, query, exact, limit, context)),
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+    if name == "browser_interactive_elements" { return mcp_elements(page, mcp_uint(args, "limit", 100)?) }
+    if name == "browser_detect_forms" { return mcp_forms(page) }
+    if name == "browser_count" { return mcp_count(page, mcp_text(args, "selector")?) }
+    if name == "browser_extract" {
+        let .Some(schema) = args.get_view("schema") else { return .Err("schema must be an object") }
+        return mcp_extract(page, schema)
+    }
+    if name == "browser_screenshot" { return mcp_screenshot(page, args) }
+    let max = mcp_uint(args, "max_chars", 4000)?
+    if name == "browser_get_attribute" {
+        let attribute = mcp_text(args, "attribute")?
+        let by_ref = args.get_view("ref") is .Some(_)
+        if by_ref && args.get_view("selector") is .Some(_) { return .Err("give ref or selector, not both") }
+        let target = mcp_text(args, if by_ref { "ref" } else { "selector" })?
+        return mcp_get_attribute(page, target, by_ref, attribute, max)
+    }
+    let snapshot = name == "browser_snapshot"
+    let head = if snapshot { "URL: ${mcp_label(page.url)}\nTitle: ${page.title}" } else { "" }
+    if snapshot && max == 0 { return .Ok(head) }
+    match mcp_render(page, if snapshot { "text" } else { "markdown" }) {
+        .Ok(text) => .Ok(if snapshot { "$head\n\n${mcp_clip(text, max)}" } else { mcp_clip(text, max) }),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// `.None` means the tool does not exist.
+priv fn mcp_tool(mut s: McpSession, name: str, args: std.json.Value) -> Option<Result<str, str>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    match name {
+        "browser_navigate" => match mcp_text(args, "url") {
+            .Ok(url) => .Some(mcp_navigate(mut s, url)),
+            .Err(reason) => .Some(.Err(reason.clone())),
+        },
+        "browser_back" => {
+            if s.at == 0 { return .Some(.Err("no previous page")) }
+            let at = s.at - 1
+            .Some(mcp_revisit(mut s, at))
+        },
+        "browser_forward" => {
+            let at = s.at + 1
+            if at >= s.history.len() { return .Some(.Err("no next page")) }
+            .Some(mcp_revisit(mut s, at))
+        },
+        "browser_reload" => {
+            if s.history.is_empty() { return .Some(.Err(MCP_NO_PAGE)) }
+            let at = s.at
+            .Some(mcp_revisit(mut s, at))
+        },
+        "browser_close" => {
+            s.page = .None
+            s.history = []
+            s.at = 0
+            .Some(.Ok("Closed"))
+        },
+        "browser_snapshot" | "browser_markdown" | "browser_links" | "browser_search" |
+        "browser_interactive_elements" | "browser_detect_forms" | "browser_count" | "browser_get_attribute" |
+        "browser_extract" | "browser_screenshot" => match s.page {
+            .Some(page) => .Some(mcp_read(page, name, args)),
+            .None => .Some(.Err(MCP_NO_PAGE)),
+        },
+        _ => .None,
+    }
+}
+
+priv fn mcp_call(mut s: McpSession, id: str, params: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let name = if params.get_view("name") is .Some(value) { value.as_str() ?? "" } else { "" }
+    if name.is_empty() { return mcp_error(id, -32602, "tools/call needs a tool name") }
+    let args: std.json.Value = params.get("arguments") catch { NotFound => .Null }
+    if !args.is_object() && !args.is_null() { return mcp_error(id, -32602, "arguments must be an object") }
+    match mcp_tool(mut s, name, args) {
+        .Some(.Ok(data)) if name == "browser_screenshot" =>
+            mcp_result(id, "{\"content\":[{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}],\"isError\":false}"),
+        .Some(.Ok(text)) =>
+            mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":false}"),
+        .Some(.Err(reason)) =>
+            mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode("Error: $reason")}}],\"isError\":true}"),
+        .None => mcp_error(id, -32602, "unknown tool"),
+    }
+}
+
+/// `MCP_TOOLS` holds one tool per line.
+priv fn mcp_tool_list(slim: bool) -> str {
+    if !slim { return MCP_TOOLS.replace("\n", "") }
+    let rows: Vec<str> = []
+    for line in MCP_TOOLS.lines() {
+        for name in MCP_SLIM {
+            if line.starts_with("{\"name\":\"$name\"") {
+                rows.push(if line.ends_with(",") { line[0..line.len() - 1].clone() } else { line.clone() })
+            }
+        }
+    }
+    "{\"tools\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn mcp_initialize(params: std.json.Value) -> str {
+    let asked = if params.get_view("protocolVersion") is .Some(value) { value.as_str() ?? "" } else { "" }
+    let version = MCP_VERSIONS[0].clone()
+    for known in MCP_VERSIONS { if known == asked { version = asked.clone() } }
+    "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ichor\",\"version\":\"0.1.0\"}}"
+}
+
+/// Answers one message. Notifications and client responses get no reply.
+priv fn mcp_message(mut s: McpSession, message: std.json.Value) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let version = if message.get_view("jsonrpc") is .Some(value) { value.as_str() ?? "" } else { "" }
+    if version != "2.0" { return .Some(mcp_error("null", -32600, "invalid request")) }
+    let has_id = message.get_view("id") is .Some(_)
+    let id = "null"
+    if message.get_view("id") is .Some(value) {
+        if value.is_str() || value.is_number() { id = value.encode() }
+    }
+    let method = if message.get_view("method") is .Some(value) { value.as_str() ?? "" } else { "" }
+    if method.is_empty() {
+        if message.get_view("result") is .Some(_) || message.get_view("error") is .Some(_) { return .None }
+        return .Some(mcp_error(id, -32600, "invalid request"))
+    }
+    if !has_id { return .None }
+    if id == "null" { return .Some(mcp_error(id, -32600, "id must be a string or number")) }
+    let params: std.json.Value = message.get("params") catch { NotFound => .Null }
+    .Some(match method {
+        "initialize" => mcp_result(id, mcp_initialize(params)),
+        "ping" => mcp_result(id, "{}"),
+        "tools/list" => mcp_result(id, mcp_tool_list(s.slim)),
+        "tools/call" => mcp_call(mut s, id, params),
+        _ => mcp_error(id, -32601, "method not found"),
+    })
+}
+
+/// Parses one payload. The error is a complete JSON-RPC reply.
+priv fn mcp_parse(bytes: [u8]) -> Result<std.json.Value, str> {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => return .Err(mcp_error("null", -32700, "message is not valid UTF-8")),
+    }
+    let message = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err(mcp_error("null", -32700, "message is not valid JSON")),
+    }
+    .Ok(move message)
+}
+
+/// Answers one message or batch.
+priv fn mcp_payload(mut s: McpSession, message: std.json.Value) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if !message.is_array() { return mcp_message(mut s, message) }
+    let count = message.len()
+    if count == 0 || count > MCP_MAX_BATCH {
+        return .Some(mcp_error("null", -32600, "a batch must hold 1 to 64 messages"))
+    }
+    let replies: Vec<str> = []
+    for i in 0..count {
+        if message.at_view(i) is .Some(item) {
+            if mcp_message(mut s, item) is .Some(reply) { replies.push(reply.clone()) }
+        }
+    }
+    if replies.is_empty() { return .None }
+    .Some("[${std.text.join(replies, ",")}]")
+}
+
+priv fn mcp_line(mut s: McpSession, line: [u8]) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let blank = true
+    for b in line { if !std.text.is_ascii_space(b) { blank = false } }
+    if blank { return .None }
+    match mcp_parse(line) {
+        .Ok(message) => mcp_payload(mut s, message),
+        .Err(reply) => .Some(reply.clone()),
+    }
+}
+
+/// Serves MCP over stdio, one JSON-RPC message per line, until stdin closes or the client goes away.
+/// Returns 1 when stdio fails or a message is too long to recover from.
+priv fn mcp_stdio(allow_private: bool, slim: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let s = McpSession { allow_private, slim }
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(MCP_MAX_LINE))
+    try {
+        while input.next_line_bytes()? is .Some(line) {
+            if mcp_line(mut s, line) is .Some(reply) { std.sys.Stdio.write_out_no_sigpipe("$reply\n")? }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => 0,
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ichor: MCP stdio failed ($kind)")
+            1
+        },
+        std.io.TooLong { .. } => {
+            let reply = mcp_error("null", -32600, "message exceeds 1 MiB, closing")
+            let sent = try {
+                std.sys.Stdio.write_out_no_sigpipe("$reply\n")?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            std.sys.Stdio.eprintln(if sent { "ichor: MCP message exceeds 1 MiB" } else { "ichor: MCP message exceeds 1 MiB, reply failed" })
+            1
+        },
+    }
+}
+
+/// Runs `ichor mcp`: stdio by default, or HTTP on loopback with `--http`.
+pub fn mcp_start(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if o.http { return mcp_http((o.port ?? 3000).to_u16(), o.allow_private_network, o.slim) }
+    mcp_stdio(o.allow_private_network, o.slim)
+}

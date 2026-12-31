@@ -1,5 +1,7 @@
 namespace ichor
 
+priv const DEFAULT_USER_AGENT: str = "ichor/0.1.0"
+
 priv fn stdin_page() -> Result<Page, str> needs { std.sys.Stdio } {
     try {
         .Ok(Page { url: "", content_type: "", body: std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(MAX_PAGE_BYTES)?) })
@@ -9,17 +11,56 @@ priv fn stdin_page() -> Result<Page, str> needs { std.sys.Stdio } {
     }
 }
 
-/// `original` keeps the exact bytes. Other modes decode and parse the page.
-priv fn extract(move page: Page, o: Options) -> Result<Vec<u8>, str> {
-    if o.dump == "original" { return .Ok(move page.body) }
-    let from_stdin = page.url.is_empty()
-    let source = if from_stdin {
-        std.text.from_utf8_slice(page.body) catch { std.Malformed { .. } => return .Err("stdin is not valid UTF-8") }
-    } else {
-        match decode(page.body, page.content_type) {
+/// Only a page from stdin has no URL.
+priv fn page_source(page: Page) -> Result<str, str> {
+    if !page.url.is_empty() { return decode(page.body, page.content_type) }
+    let text = std.text.from_utf8_slice(page.body) catch {
+        std.Malformed { .. } => return .Err("stdin is not valid UTF-8"),
+    }
+    .Ok(move text)
+}
+
+/// Requires the selector to match.
+priv fn prepare(move page: Page, o: Options) -> Result<Page, str> {
+    if o.selector is .Some(selector) {
+        let source = match page_source(page) {
             .Ok(text) => text.clone(),
             .Err(reason) => return .Err(reason.clone()),
         }
+        let tree = html.parse(source) catch { e => return .Err("HTML parse failed: $e") }
+        match select_nodes(tree, selector) {
+            .Ok(found) => { if found.is_empty() { return .Err("no element matches --selector") } },
+            .Err(reason) => return .Err(reason.clone()),
+        }
+    }
+    .Ok(move page)
+}
+
+/// An empty expression returns the changed HTML. Any other returns its value.
+/// usage_error allows scripts only for stdin. Checked again here so no network page can ever run one.
+priv fn run_page(page: Page, o: Options, expression: str) -> Result<str, str> {
+    if !o.trusted_scripts || !page.url.is_empty() { return .Err("scripts run only in trusted HTML from stdin") }
+    match page_source(page) {
+        .Ok(source) => run_live(source, o.base_url ?? "about:blank", expression, o.timeout * 1000),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+priv fn capture(page: Page, o: Options) -> Result<Vec<u8>, str> {
+    match page_source(page) {
+        .Ok(source) => screenshot(source, o.width, o.height),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// `original` keeps the exact bytes and `cookies` has its own JSON. Other modes decode and parse the page.
+priv fn extract(move page: Page, o: Options) -> Result<Vec<u8>, str> {
+    if o.dump == "original" { return .Ok(move page.body) }
+    if o.dump == "cookies" { return .Ok(std.bytes.of_str(page.cookies)) }
+    let from_stdin = page.url.is_empty()
+    let source = match page_source(page) {
+        .Ok(text) => text.clone(),
+        .Err(reason) => return .Err(reason.clone()),
     }
     let base: view str = if from_stdin { o.base_url ?? "" } else { page.url }
     let output = render(source, base, o.dump) catch { e => return .Err("HTML parse failed: $e") }
@@ -65,10 +106,66 @@ priv fn write_batch(start: u64, results: [Result<str, str>]) -> u8 needs { std.s
     exit
 }
 
+pub fn request(url: str, o: Options) -> Result<Page, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if o.obey_robots || o.dump == "cookies" {
+        return fetch_with_policy(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout, o.obey_robots)
+    }
+    fetch_url(url, o.allow_private_network, o.user_agent ?? DEFAULT_USER_AGENT, o.timeout)
+}
+
+priv fn prepare_result(move result: Result<Page, str>, o: Options) -> Result<Page, str> {
+    match move result {
+        .Ok(page) => prepare(move page, o),
+        .Err(reason) => .Err(reason),
+    }
+}
+
 priv fn load(url: str, o: Options) -> Result<Vec<u8>, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    match move fetch_url(url, o.allow_private_network, o.user_agent, o.timeout) {
+    match move prepare_result(request(url, o), o) {
         .Ok(page) => extract(move page, o),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// The screenshot is written before the page, so a failed capture prints nothing.
+priv fn fetch_one(o: Options) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError } {
+    let url = o.urls[0]
+    if !o.quiet && url != "-" { std.sys.Stdio.eprintln("Fetching 1 of 1...") }
+    let fetched = if url == "-" { stdin_page() } else { request(url, o) }
+    if o.trusted_scripts {
+        let ran: Result<str, str> = match fetched {
+            .Ok(page) => run_page(page, o, o.eval ?? ""),
+            .Err(reason) => .Err(reason.clone()),
+        }
+        match ran {
+            .Ok(text) => {
+                if o.eval is .Some(_) {
+                    write_fetch(std.bytes.of_str(text), o)?
+                    return .Ok(())
+                }
+                fetched = .Ok(Page { url: "", content_type: "", body: std.bytes.of_str(text) })
+            },
+            .Err(reason) => return .Err(reason.clone()),
+        }
+    }
+    match move prepare_result(move fetched, o) {
+        .Ok(page) => {
+            if o.screenshot is .Some(path) {
+                match capture(page, o) {
+                    .Ok(png) => std.sys.Fs.write_atomic(path, png)?,
+                    .Err(reason) => return .Err(reason.clone()),
+                }
+            }
+            match extract(move page, o) {
+                .Ok(output) => write_fetch(output, o)?,
+                .Err(reason) => return .Err(reason.clone()),
+            }
+            .Ok(())
+        },
         .Err(reason) => .Err(reason),
     }
 }
@@ -97,23 +194,28 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("ichor: $reason. See --help.")
             return 2
         }
+        if o.command == "mcp" { return mcp_start(o) }
+        if o.command == "worker" { return worker_main(o.allow_private_network) }
+        if o.command == "identity" { return identity_main(o.urls, o.user_agent ?? DEFAULT_USER_AGENT) }
+        if o.command == "serve" || o.command == "webdriver" {
+            let webdriver = o.command == "webdriver"
+            let port = o.port ?? (if webdriver { 4444 } else { 9222 })
+            return serve_main(port.to_u16(), o.allow_private_network, webdriver)
+        }
+        if o.identity is .Some(name) && o.user_agent is .None {
+            match identity_agent(name) {
+                .Ok(agent) => { o.user_agent = .Some(agent.clone()) },
+                .Err(reason) => {
+                    std.sys.Stdio.eprintln("ichor: $reason")
+                    return 1
+                },
+            }
+        }
         try {
             if o.command == "scrape" { return scrape(o)? }
-            let url = o.urls[0]
-            if !o.quiet && url != "-" { std.sys.Stdio.eprintln("Fetching 1 of 1...") }
-            let result: Result<Vec<u8>, str> = if url == "-" {
-                match move stdin_page() {
-                    .Ok(page) => extract(move page, o),
-                    .Err(reason) => .Err(reason),
-                }
-            } else {
-                load(url, o)
-            }
-            match result {
-                .Ok(output) => {
-                    write_fetch(output, o)?
-                    0
-                },
+            if o.file is .Some(path) { return fetch_file(path, o)? }
+            match fetch_one(o)? {
+                .Ok(_) => 0,
                 .Err(reason) => {
                     std.sys.Stdio.eprintln("ichor: $reason")
                     1

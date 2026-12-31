@@ -2,11 +2,11 @@ namespace ichor
 
 @derive(cli.Command)
 pub struct Options {
-    @cli.Command(positional: true, help: "fetch one page or scrape several as JSON Lines")
+    @cli.Command(positional: true, help: "fetch, scrape, mcp, serve, webdriver, worker or identity")
     command: str,
     @cli.Command(positional: true, help: "HTTP(S) URL or - for UTF-8 HTML on stdin")
     urls: Vec<str>,
-    @cli.Command(help: "html, original, text, markdown, links or assets", default: "html")
+    @cli.Command(help: "html, original, text, markdown, links, assets or cookies", default: "html")
     dump: str,
     @cli.Command(help: "Time limit per URL in seconds", default: "30")
     timeout: u64,
@@ -18,17 +18,48 @@ pub struct Options {
     output: Option<str>,
     @cli.Command(help: "Resolve relative links against this URL when reading stdin")
     base_url: Option<str>,
-    @cli.Command(help: "User-Agent header to send", default: "ichor/0.1.0")
-    user_agent: str,
-    @cli.Command(help: "URLs scrape fetches at once, 1 to 64", default: "10")
+    @cli.Command(help: "User-Agent header to send (default ichor/0.1.0)")
+    user_agent: Option<str>,
+    @cli.Command(help: "Send the User-Agent of this saved identity. --user-agent wins over it")
+    identity: Option<str>,
+    @cli.Command(help: "URLs scrape or --file fetches at once, 1 to 64", default: "10")
     concurrency: u64,
+    @cli.Command(help: "Fetch each URL listed in this file (- for stdin) and print one JSON status line for each")
+    file: Option<str>,
+    @cli.Command(help: "Follow robots.txt rules")
+    obey_robots: bool,
+    @cli.Command(help: "Fail unless this CSS selector matches an element")
+    selector: Option<str>,
+    @cli.Command(short: "s", help: "Also write a PNG of the page to this file")
+    screenshot: Option<str>,
+    @cli.Command(help: "Screenshot width in pixels, 1 to 4096", default: "1280")
+    width: u64,
+    @cli.Command(help: "Screenshot height in pixels, 1 to 4096", default: "720")
+    height: u64,
+    @cli.Command(help: "Run the scripts in HTML from stdin. Use only with HTML you trust")
+    trusted_scripts: bool,
+    @cli.Command(short: "e", help: "Print the result of this JavaScript instead of the page. Needs --trusted-scripts")
+    eval: Option<str>,
+    @cli.Command(short: "p", help: "Port for serve (default 9222), webdriver (default 4444) or mcp --http (default 3000)")
+    port: Option<u64>,
+    @cli.Command(help: "Serve MCP over HTTP on 127.0.0.1 instead of stdio")
+    http: bool,
+    @cli.Command(help: "List only the basic MCP tools. The others can still be called by name")
+    slim: bool,
 }
 
 pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
     let spec = cli.with_usage_lines(cli.with_version(cli.describe<Options>("ichor"), "0.1.0"), [
         "ichor fetch [OPTIONS] URL",
         "ichor fetch [OPTIONS] [--base-url URL] -",
+        "ichor fetch [OPTIONS] --file FILE",
         "ichor scrape [OPTIONS] URL...",
+        "ichor identity add NAME [--user-agent VALUE]",
+        "ichor identity show NAME | list | remove NAME",
+        "ichor worker [--allow-private-network]",
+        "ichor mcp [--slim] [--http [--port PORT]] [--allow-private-network]",
+        "ichor serve [--port PORT] [--allow-private-network]",
+        "ichor webdriver [--port PORT] [--allow-private-network]",
     ])
     cli.parse_spec<Options>(move spec, args)?
 }
@@ -43,11 +74,65 @@ test "global and fetch flags" {
     assert o.allow_private_network
 }
 
-pub fn usage_error(o: Options) -> Option<str> {
-    if o.command != "fetch" && o.command != "scrape" {
-        return .Some("expected fetch or scrape")
+/// Commands that load no page of their own. Page options they would ignore are errors.
+priv fn service_usage_error(o: Options) -> Option<str> {
+    // identity_main checks its own arguments.
+    if o.command != "identity" {
+        if !o.urls.is_empty() { return .Some("${o.command} takes no URL") }
+        if o.user_agent is .Some(_) { return .Some("--user-agent requires fetch, scrape or identity") }
     }
-    if o.urls.is_empty() || (o.command == "fetch" && o.urls.len() != 1) {
+    if o.dump != "html" || o.obey_robots || o.trusted_scripts || o.file is .Some(_) || o.output is .Some(_) ||
+        o.base_url is .Some(_) || o.selector is .Some(_) || o.screenshot is .Some(_) || o.eval is .Some(_) || o.identity is .Some(_) {
+        return .Some("page options require fetch or scrape")
+    }
+    if (o.http || o.slim) && o.command != "mcp" { return .Some("--http and --slim require mcp") }
+    if o.port is .Some(port) {
+        if o.command != "serve" && o.command != "webdriver" && !o.http {
+            return .Some("--port requires serve, webdriver or mcp --http")
+        }
+        if port > 65535 { return .Some("--port must be at most 65535") }
+    }
+    .None
+}
+
+/// Options that need a parsed page, a screenshot or a script engine.
+priv fn page_usage_error(o: Options) -> Option<str> {
+    if o.width == 0 || o.width > 4096 || o.height == 0 || o.height > 4096 {
+        return .Some("--width and --height must be between 1 and 4096")
+    }
+    let from_stdin = o.command == "fetch" && o.urls.len() == 1 && o.urls[0] == "-"
+    if o.trusted_scripts && !from_stdin { return .Some("--trusted-scripts requires fetch from stdin") }
+    if o.dump == "cookies" && from_stdin { return .Some("--dump cookies requires a URL") }
+    if (o.dump == "original" || o.dump == "cookies") &&
+        (o.trusted_scripts || o.selector is .Some(_) || o.screenshot is .Some(_)) {
+        return .Some("--selector, --screenshot and --trusted-scripts cannot be used with --dump original or cookies")
+    }
+    if o.screenshot is .Some(_) && o.command != "fetch" { return .Some("--screenshot requires fetch") }
+    if o.eval is .Some(expression) {
+        if !o.trusted_scripts { return .Some("--eval requires --trusted-scripts") }
+        if expression.trim().is_empty() { return .Some("--eval requires an expression") }
+        if o.dump != "html" || o.selector is .Some(_) || o.screenshot is .Some(_) {
+            return .Some("--eval cannot be used with --dump, --selector or --screenshot")
+        }
+    }
+    .None
+}
+
+pub fn usage_error(o: Options) -> Option<str> {
+    let services: Vec<str> = ["mcp", "serve", "webdriver", "worker", "identity"]
+    if services.contains(o.command) { return service_usage_error(o) }
+    if o.command != "fetch" && o.command != "scrape" {
+        return .Some("expected fetch, scrape, mcp, serve, webdriver, worker or identity")
+    }
+    if o.port is .Some(_) { return .Some("--port requires serve, webdriver or mcp --http") }
+    if o.http || o.slim { return .Some("--http and --slim require mcp") }
+    if o.file is .Some(_) {
+        if o.command != "fetch" || !o.urls.is_empty() { return .Some("--file requires fetch without a URL") }
+        if (o.dump != "html" && o.dump != "original") || o.output is .Some(_) || o.base_url is .Some(_) ||
+            o.selector is .Some(_) || o.screenshot is .Some(_) {
+            return .Some("--file prints only status lines, so page and output options do not apply")
+        }
+    } else if o.urls.is_empty() || (o.command == "fetch" && o.urls.len() != 1) {
         return .Some("fetch requires one URL or -, scrape requires one or more URLs")
     }
     if o.timeout == 0 || o.timeout > 86400 {
@@ -56,10 +141,11 @@ pub fn usage_error(o: Options) -> Option<str> {
     if o.concurrency == 0 || o.concurrency > 64 {
         return .Some("--concurrency must be between 1 and 64")
     }
-    let modes: Vec<str> = ["html", "original", "text", "markdown", "links", "assets"]
+    let modes: Vec<str> = ["html", "original", "text", "markdown", "links", "assets", "cookies"]
     if !modes.contains(o.dump) {
         return .Some("unknown --dump mode")
     }
+    if page_usage_error(o) is .Some(reason) { return .Some(reason) }
     if o.command == "scrape" {
         if o.output is .Some(_) { return .Some("--output requires fetch") }
         if o.urls.contains("-") { return .Some("stdin requires fetch") }
@@ -96,4 +182,35 @@ test "valid scrape and stdin command lines" {
     assert usage_error(batch) is .None
     let input = parse_options(["fetch", "--base-url=https://example.org", "--output", "result", "-"])?
     assert usage_error(input) is .None
+}
+
+priv fn line_error(line: str) -> Option<str> fails { cli.Usage } {
+    usage_error(parse_options(line.split(" "))?)
+}
+
+test "service commands take only their own options" {
+    for line in ["mcp", "serve", "serve --port 9333", "webdriver --port 65535", "mcp --allow-private-network", "mcp --slim", "mcp --http --slim --port 0", "worker", "identity list", "identity add work --user-agent x", "fetch --identity work url"] {
+        assert line_error(line)? is .None
+    }
+    for line in ["mcp url", "mcp --port 1", "mcp --slim --port 1", "mcp --http --port 65536", "serve --http", "worker --slim", "fetch --http url", "scrape --slim url", "serve --port 65536", "serve --obey-robots", "webdriver --file f", "fetch --port 1 url", "worker url", "worker --port 1", "mcp --identity work", "serve --user-agent x"] {
+        assert line_error(line)? is .Some(_)
+    }
+}
+
+test "scripts run only for trusted HTML on stdin" {
+    for line in ["fetch --trusted-scripts -", "fetch --trusted-scripts --eval 1 -"] {
+        assert line_error(line)? is .None
+    }
+    for line in ["fetch --trusted-scripts url", "scrape --trusted-scripts url", "fetch --trusted-scripts --file f", "fetch --eval 1 -", "fetch --eval 1 url", "fetch --trusted-scripts --eval= -"] {
+        assert line_error(line)? is .Some(_)
+    }
+}
+
+test "page options reject combinations they cannot honor" {
+    for line in ["fetch --dump cookies url", "fetch --selector p url", "fetch --screenshot p.png -", "fetch --file f"] {
+        assert line_error(line)? is .None
+    }
+    for line in ["fetch --file f url", "fetch --file f --dump text", "scrape --file f", "scrape --screenshot p url", "fetch --width 0 -", "fetch --height 4097 -", "fetch --dump original --selector p -"] {
+        assert line_error(line)? is .Some(_)
+    }
 }

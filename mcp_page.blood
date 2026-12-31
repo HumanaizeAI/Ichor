@@ -1,0 +1,409 @@
+namespace ichor
+
+/// Listings and extracted values stop at this many bytes, plus at most one bounded item.
+priv const MCP_MAX_OUTPUT: u64 = 100_000
+priv const MCP_MAX_FORMS: u64 = 100
+priv const MCP_MAX_FIELDS: u64 = 100
+
+/// One control in document order. `form` is the nearest form around it.
+@derive(Copy)
+priv struct McpControl {
+    id: u64
+    label: Option<u64> = .None
+    form: Option<u64> = .None
+    hidden: bool = false
+}
+
+priv struct McpOutline {
+    controls: Vec<McpControl> = []
+    labels: Vec<(str, u64)> = []
+    ids: Vec<(str, u64)> = []
+    forms: Vec<u64> = []
+}
+
+priv fn mcp_attr(tree: html.Tree, id: u64, name: str) -> str {
+    (tree.attr(id, name) ?? "").to_owned()
+}
+
+priv fn mcp_kind(tree: html.Tree, id: u64) -> str {
+    let raw = mcp_attr(tree, id, "type")
+    let kind = std.text.ascii_lower_str(raw.trim())
+    match tree.nodes()[id].tag {
+        "input" => if kind.is_empty() { "text" } else { kind },
+        "button" => if kind.is_empty() { "submit" } else { kind },
+        "select" => "select",
+        "textarea" => "textarea",
+        _ => "",
+    }
+}
+
+/// The explicit ARIA role, else the one HTML implies. "" means the element is not interactive.
+priv fn mcp_role(tree: html.Tree, id: u64) -> str {
+    let explicit = std.text.split_whitespace(std.text.ascii_lower_str(mcp_attr(tree, id, "role")))
+    if explicit.len() > 0 && explicit[0] is "button" | "link" | "checkbox" | "radio" | "switch" | "textbox" |
+        "searchbox" | "combobox" | "listbox" | "option" | "slider" | "spinbutton" | "tab" | "treeitem" |
+        "menuitem" | "menuitemcheckbox" | "menuitemradio" { return explicit[0].clone() }
+    match tree.nodes()[id].tag {
+        "a" => if tree.has_attr(id, "href") { "link" } else { "" },
+        "button" | "summary" => "button",
+        "select" => if tree.has_attr(id, "multiple") { "listbox" } else { "combobox" },
+        "textarea" => "textbox",
+        "input" => match mcp_kind(tree, id) {
+            "hidden" => "",
+            "submit" | "button" | "reset" | "image" | "file" | "color" => "button",
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            "range" => "slider",
+            "number" => "spinbutton",
+            "search" => "searchbox",
+            _ => "textbox",
+        },
+        _ => {
+            let editable = std.text.ascii_lower_str(mcp_attr(tree, id, "contenteditable"))
+            if tree.has_attr(id, "contenteditable") && editable != "false" { "textbox" } else { "" }
+        },
+    }
+}
+
+/// The parser caps nesting at 128 elements, which bounds this recursion.
+priv fn McpOutline.visit(mut out: McpOutline, tree: html.Tree, id: u64, around: McpControl) {
+    let tag = tree.nodes()[id].tag.clone()
+    if tag is "head" | "script" | "style" | "noscript" | "template" { return }
+    let here = around
+    here.id = id
+    if tree.nodes()[id].kind is .Element {
+        if tree.has_attr(id, "hidden") || mcp_attr(tree, id, "aria-hidden") == "true" { here.hidden = true }
+        let name = mcp_attr(tree, id, "id")
+        if !name.is_empty() { out.ids.push((move name, id)) }
+        if tag == "form" {
+            out.forms.push(id)
+            here.form = .Some(id)
+        } else if tag == "label" {
+            if tree.has_attr(id, "for") {
+                out.labels.push((mcp_attr(tree, id, "for"), id))
+            } else {
+                here.label = .Some(id)
+            }
+        }
+        if tag is "input" | "select" | "textarea" | "button" || !mcp_role(tree, id).is_empty() {
+            out.controls.push(here)
+        }
+    }
+    for child in tree.children(id) { out.visit(tree, child, here) }
+}
+
+priv fn mcp_outline(tree: html.Tree) -> McpOutline {
+    let out = McpOutline {}
+    out.visit(tree, 0, McpControl { id: 0 })
+    out
+}
+
+priv fn mcp_lookup(entries: Vec<(str, u64)>, name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == name { return .Some(entries[i].1) }
+    }
+    .None
+}
+
+/// Collects text until the size or node budget ends, so one huge label cannot be copied per control.
+priv fn mcp_gather(mut out: str, mut budget: u64, tree: html.Tree, id: u64) {
+    if budget == 0 || out.len() > 1024 { return }
+    budget -= 1
+    let node: view html.Node = tree.nodes()[id]
+    if node.tag is "script" | "style" | "template" | "select" | "textarea" { return }
+    if node.tag is "br" | "div" | "p" | "li" { out.push(" ") }
+    let text: view str = node.text
+    out.push(text[0..mcp_ahead(text, 0, 1024)])
+    if node.tag == "img" { out.push(tree.attr(id, "alt") ?? "") }
+    for child in tree.children(id) {
+        if budget == 0 || out.len() > 1024 { return }
+        mcp_gather(mut out, mut budget, tree, child)
+    }
+}
+
+/// Collapses whitespace and keeps at most `max` characters.
+priv fn mcp_short(text: str, max: u64) -> str {
+    let line = std.text.join(std.text.split_whitespace(text[0..mcp_ahead(text, 0, max * 8)]), " ")
+    line[0..mcp_ahead(line, 0, max)].clone()
+}
+
+priv fn mcp_text_of(tree: html.Tree, id: u64) -> str {
+    let out = ""
+    let budget: u64 = 1000
+    mcp_gather(mut out, mut budget, tree, id)
+    mcp_short(out, 80)
+}
+
+/// The text of the element's `<label>`, or "".
+priv fn mcp_label_of(tree: html.Tree, outline: McpOutline, control: McpControl) -> str {
+    let id = mcp_attr(tree, control.id, "id")
+    if !id.is_empty() && mcp_lookup(outline.labels, id) is .Some(label) { return mcp_text_of(tree, label) }
+    if control.label is .Some(label) { return mcp_text_of(tree, label) }
+    ""
+}
+
+priv fn mcp_name(tree: html.Tree, outline: McpOutline, control: McpControl) -> str {
+    let id = control.id
+    let parts: Vec<str> = []
+    let refs = std.text.split_whitespace(mcp_attr(tree, id, "aria-labelledby"))
+    for i in 0..std.num.min(refs.len(), 8) {
+        if mcp_lookup(outline.ids, refs[i]) is .Some(target) { parts.push(mcp_text_of(tree, target)) }
+    }
+    let name = mcp_short(std.text.join(parts, " "), 80)
+    if name.is_empty() { name = mcp_short(mcp_attr(tree, id, "aria-label"), 80) }
+    if name.is_empty() { name = mcp_label_of(tree, outline, control) }
+    let field = tree.nodes()[id].tag is "input" | "select" | "textarea"
+    if name.is_empty() && !field { name = mcp_text_of(tree, id) }
+    if name.is_empty() && mcp_kind(tree, id) is "submit" | "button" | "reset" {
+        name = mcp_short(mcp_attr(tree, id, "value"), 80)
+    }
+    for attr in ["alt", "title", "placeholder"] {
+        if name.is_empty() { name = mcp_short(mcp_attr(tree, id, attr), 80) }
+    }
+    name
+}
+
+priv fn mcp_options(tree: html.Tree, id: u64, mut found: Vec<u64>) {
+    for child in tree.children(id) {
+        if tree.nodes()[child].tag == "option" { found.push(child) } else { mcp_options(tree, child, mut found) }
+    }
+}
+
+priv fn mcp_option_value(tree: html.Tree, id: u64) -> str {
+    if tree.has_attr(id, "value") { mcp_short(mcp_attr(tree, id, "value"), 256) } else { mcp_text_of(tree, id) }
+}
+
+/// The initial value. Passwords are never returned.
+priv fn mcp_value(tree: html.Tree, id: u64) -> str {
+    match mcp_kind(tree, id) {
+        "password" => "",
+        "textarea" => mcp_short(tree.text_content(id), 256),
+        "select" => {
+            let options: Vec<u64> = []
+            mcp_options(tree, id, mut options)
+            for option in options { if tree.has_attr(option, "selected") { return mcp_option_value(tree, option) } }
+            if options.is_empty() || tree.has_attr(id, "multiple") { return "" }
+            mcp_option_value(tree, options[0])
+        },
+        "checkbox" | "radio" => if tree.has_attr(id, "value") { mcp_short(mcp_attr(tree, id, "value"), 256) } else { "on" },
+        _ => mcp_short(mcp_attr(tree, id, "value"), 256),
+    }
+}
+
+priv fn mcp_ref(page: McpPage, id: u64) -> str {
+    "e${page.number}-$id"
+}
+
+/// Page numbers never repeat in a session, so a reference from an earlier page cannot match.
+priv fn mcp_deref(page: McpPage, tree: html.Tree, text: str) -> Result<u64, str> {
+    let prefix = "e${page.number}-"
+    let stale = "unknown or stale ref, list the elements again"
+    if !text.starts_with(prefix) { return .Err(stale) }
+    let id = std.num.parse_u64(text[prefix.len()..].clone()) catch { _ => return .Err(stale) }
+    if id >= tree.nodes().len() { return .Err(stale) }
+    if tree.nodes()[id].kind is .Element { .Ok(id) } else { .Err(stale) }
+}
+
+priv fn mcp_tree(page: McpPage) -> Result<html.Tree, str> {
+    let tree = html.parse(page.source) catch { e => return .Err("HTML parse failed: $e") }
+    .Ok(move tree)
+}
+
+priv fn mcp_elements(page: McpPage, limit: u64) -> Result<str, str> {
+    let tree = mcp_tree(page)?
+    let outline = mcp_outline(tree)
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    for i in 0..outline.controls.len() {
+        let control: view McpControl = outline.controls[i]
+        let id = control.id
+        let role = mcp_role(tree, id)
+        if control.hidden || role.is_empty() { continue }
+        if rows.len() >= limit || size > MCP_MAX_OUTPUT {
+            rows.push("[truncated, more elements follow]")
+            break
+        }
+        let tag = tree.nodes()[id].tag.clone()
+        let row = "ref=${mcp_ref(page, id)} $tag ${std.json.encode(mcp_name(tree, outline, control))} role=$role"
+        if tag is "input" | "select" | "textarea" {
+            row.push(" type=${std.json.encode(mcp_short(mcp_kind(tree, id), 80))}")
+            row.push(" name=${std.json.encode(mcp_short(mcp_attr(tree, id, "name"), 80))}")
+            if mcp_kind(tree, id) != "password" { row.push(" value=${std.json.encode(mcp_short(mcp_value(tree, id), 80))}") }
+        }
+        for flag in ["disabled", "required", "checked"] {
+            if tree.has_attr(id, flag) { row.push(" $flag=true") }
+        }
+        size += row.len()
+        rows.push(row)
+    }
+    .Ok(std.text.join(rows, "\n"))
+}
+
+priv fn mcp_field(page: McpPage, tree: html.Tree, outline: McpOutline, control: McpControl, room: u64) -> str {
+    let id = control.id
+    let options = "null"
+    let cut = false
+    if tree.nodes()[id].tag == "select" {
+        let found: Vec<u64> = []
+        mcp_options(tree, id, mut found)
+        let rows: Vec<str> = []
+        let size: u64 = 0
+        for option in found {
+            if size > room {
+                cut = true
+                break
+            }
+            let row = "{\"value\":${std.json.encode(mcp_option_value(tree, option))},\"text\":${std.json.encode(mcp_text_of(tree, option))}}"
+            size += row.len()
+            rows.push(row)
+        }
+        options = "[${std.text.join(rows, ",")}]"
+    }
+    let out = "{\"tag\":${std.json.encode(tree.nodes()[id].tag)},\"type\":${std.json.encode(mcp_short(mcp_kind(tree, id), 80))}"
+    out.push(",\"name\":${std.json.encode(mcp_short(mcp_attr(tree, id, "name"), 256))}")
+    out.push(",\"value\":${std.json.encode(mcp_value(tree, id))}")
+    for flag in ["checked", "required", "disabled"] { out.push(",\"$flag\":${tree.has_attr(id, flag)}") }
+    out.push(",\"label\":${std.json.encode(mcp_label_of(tree, outline, control))},\"ref\":\"${mcp_ref(page, id)}\"")
+    out.push(",\"options\":$options")
+    if cut { out.push(",\"options_truncated\":true") }
+    out.push("}")
+    out
+}
+
+/// A JSON array of forms. When the output is cut, its last item is `{"truncated":true}`.
+priv fn mcp_forms(page: McpPage) -> Result<str, str> {
+    let tree = mcp_tree(page)?
+    let outline = mcp_outline(tree)
+    let base = document_base(tree, page.url)
+    let count = std.num.min(outline.forms.len(), MCP_MAX_FORMS)
+    let cut = outline.forms.len() > count
+    let names: Vec<(str, u64)> = []
+    let fields: Vec<Vec<u64>> = []
+    for f in 0..count {
+        names.push((mcp_attr(tree, outline.forms[f], "id"), f))
+        fields.push([])
+    }
+    for i in 0..outline.controls.len() {
+        let control: view McpControl = outline.controls[i]
+        if !(tree.nodes()[control.id].tag is "input" | "select" | "textarea" | "button") { continue }
+        if tree.has_attr(control.id, "form") {
+            let owner = mcp_attr(tree, control.id, "form")
+            if !owner.is_empty() && mcp_lookup(names, owner) is .Some(f) { fields[f].push(i) }
+        } else if control.form is .Some(form) {
+            for f in 0..count { if outline.forms[f] == form { fields[f].push(i) } }
+        }
+    }
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    for f in 0..count {
+        if size > MCP_MAX_OUTPUT {
+            cut = true
+            break
+        }
+        let id = outline.forms[f]
+        let items: Vec<str> = []
+        for i in fields[f] {
+            if size > MCP_MAX_OUTPUT {
+                cut = true
+                break
+            }
+            let item = mcp_field(page, tree, outline, outline.controls[i], MCP_MAX_OUTPUT - size)
+            size += item.len()
+            items.push(item)
+        }
+        let method = std.text.ascii_lower_str(mcp_attr(tree, id, "method"))
+        if !(method is "post" | "dialog") { method = "get" }
+        let target = mcp_attr(tree, id, "action")
+        // An empty action submits to the page itself, not to <base>.
+        let action = absolute_url(if target.trim().is_empty() { page.url } else { base }, target.trim())
+        let row = "{\"index\":$f,\"id\":${std.json.encode(mcp_short(names[f].0, 256))}"
+        row.push(",\"name\":${std.json.encode(mcp_short(mcp_attr(tree, id, "name"), 256))}")
+        row.push(",\"action\":${std.json.encode(mcp_short(action, 2048))},\"method\":\"$method\"")
+        row.push(",\"fields\":[${std.text.join(items, ",")}]}")
+        size += row.len()
+        rows.push(row)
+    }
+    if cut { rows.push("{\"truncated\":true}") }
+    .Ok("[${std.text.join(rows, ",")}]")
+}
+
+priv fn mcp_count(page: McpPage, selector: str) -> Result<str, str> {
+    let tree = mcp_tree(page)?
+    let found = select_nodes(tree, selector)?
+    .Ok("${found.len()}")
+}
+
+priv fn mcp_get_attribute(page: McpPage, target: str, by_ref: bool, attribute: str, max: u64) -> Result<str, str> {
+    let tree = mcp_tree(page)?
+    let id: u64 = 0
+    if by_ref {
+        id = mcp_deref(page, tree, target)?
+    } else {
+        let found = select_nodes(tree, target)?
+        if found.is_empty() { return .Err("no element matches the selector") }
+        id = found[0]
+    }
+    .Ok(mcp_clip(mcp_attr(tree, id, std.text.ascii_lower_str(attribute)), max))
+}
+
+/// Splits `selector@attr`. An `@` inside a selector string is not followed by a bare name.
+priv fn mcp_spec(spec: str) -> (str, str) {
+    let at = spec.len()
+    while at > 0 {
+        let b = spec.byte(at - 1)
+        if b == '@' {
+            if at == spec.len() { break }
+            return (spec[0..at - 1].clone(), std.text.ascii_lower_str(spec[at..].clone()))
+        }
+        let named = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+        if !named { break }
+        at -= 1
+    }
+    (spec.clone(), "")
+}
+
+priv fn mcp_extract(page: McpPage, schema: std.json.Value) -> Result<str, str> {
+    let .Object { keys, values } = schema else { return .Err("schema must be an object") }
+    if keys.len() > MCP_MAX_FIELDS { return .Err("schema must have at most 100 fields") }
+    let tree = mcp_tree(page)?
+    let names: Vec<str> = []
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    for k in 0..keys.len() {
+        let list = keys[k].ends_with("[]")
+        let name = if list { keys[k][0..keys[k].len() - 2].clone() } else { keys[k].clone() }
+        if names.contains(name) { return .Err("schema repeats a field name") }
+        let spec = values[k].as_str() ?? ""
+        if spec.is_empty() { return .Err("schema values must be CSS selectors") }
+        let (selector, attribute) = mcp_spec(spec)
+        let found = select_nodes(tree, selector)?
+        let items: Vec<str> = []
+        for id in found {
+            let item = if attribute.is_empty() {
+                std.json.encode(tree.text_content(id).trim())
+            } else {
+                std.json.encode(mcp_attr(tree, id, attribute))
+            }
+            size += item.len()
+            if size > MCP_MAX_OUTPUT { return .Err("extract output exceeds 100000 bytes, use narrower selectors") }
+            items.push(item)
+            if !list { break }
+        }
+        let value = if list { "[${std.text.join(items, ",")}]" } else if items.is_empty() { "null" } else { items[0].clone() }
+        rows.push("${std.json.encode(name)}:$value")
+        names.push(name)
+    }
+    .Ok("{${std.text.join(rows, ",")}}")
+}
+
+/// Base64 PNG of the page. The pixel and byte caps keep one reply bounded.
+priv fn mcp_screenshot(page: McpPage, args: std.json.Value) -> Result<str, str> {
+    let width = mcp_uint(args, "width", 1280)?
+    let height = mcp_uint(args, "height", 720)?
+    if width == 0 || height == 0 || width > 32768 || height > 32768 || width * height > 16_777_216 {
+        return .Err("width and height must be 1 to 32768 and cover at most 16777216 pixels")
+    }
+    let png = screenshot(page.source, width, height)?
+    if png.len() > MAX_PAGE_BYTES { return .Err("screenshot exceeds 8 MiB, use a smaller size") }
+    .Ok(std.enc.base64_str(png, .Standard))
+}

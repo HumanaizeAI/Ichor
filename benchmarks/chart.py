@@ -52,13 +52,14 @@ def main():
     legend = "".join(f'<span><span class="key {side}"></span>{label}</span>' for side, label in LABELS.items())
     print(f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>CLI latency by workload</title><style>{STYLE}</style></head><body>
-<h1>CLI latency by workload, first phase</h1>
+<title>CLI latency on static pages</title><style>{STYLE}</style></head><body>
+<h1>CLI latency on static pages</h1>
 <p>Median wall time in milliseconds, spawn to exit. Lower is better. Lines and brackets show min–max.</p>
 <p class="legend">{legend}</p>
 {rows}<p style="margin-top:14px"><b>{failed} errors in {total} timed runs</b> ({report['runs']} per bar), counting timeouts, wrong output and missing requests.</p>
-<p>Not equal work: Ichor has no JavaScript engine or renderer yet, while Obscura loads its browser layer for markdown.
-Pages are static and local, so network time is excluded. Expect these gaps to change as features land.</p>
+<p>Not equal work: these cases only start the program, copy a page or convert static HTML to Markdown. Ichor runs no
+scripts and does no layout in them, while Obscura loads its browser layer for markdown. Pages are served locally, so
+internet latency is excluded. These times do not predict speed on pages that need a browser.</p>
 <p>{escape(host['cpu'])}, {escape(host['os'])}, {report['date']}. {escape(versions['reference']['version'])} with <span style="white-space:nowrap">{escape(' '.join(report['flags']['reference markdown'][5:]) or 'default flags')}</span> for markdown.</p>
 </body></html>""")
 

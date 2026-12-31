@@ -1,0 +1,76 @@
+namespace ichor
+
+/// One URL per line. Blank lines and lines starting with # are skipped.
+priv fn url_list(text: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    for line in text.lines() {
+        let url = line.trim()
+        if !url.is_empty() && !url.starts_with("#") { urls.push(url.clone()) }
+    }
+    urls
+}
+
+/// `index` counts listed URLs from 0. The URL itself may hold secrets, so it is not printed.
+priv fn status_line(index: u64, result: Result<str, str>) -> str {
+    match result {
+        .Ok(fields) => "{\"index\":$index,\"ok\":true,$fields}\n",
+        .Err(reason) => "{\"index\":$index,\"ok\":false,\"error\":${std.json.encode(reason)}}\n",
+    }
+}
+
+/// Dropping the body here means only one window of pages is ever in memory.
+priv fn page_status(result: Result<Page, str>) -> Result<str, str> {
+    match result {
+        .Ok(page) => .Ok("\"content_type\":${std.json.encode(page.content_type)},\"bytes\":${page.body.len()}"),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+priv fn read_list(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = try {
+        if path == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(MAX_PAGE_BYTES)?) } else { std.sys.Fs.read(path)? }
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read --file"),
+    }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .Err("--file is not valid UTF-8") }
+    let urls = url_list(text)
+    if urls.is_empty() { return .Err("--file lists no URLs") }
+    .Ok(move urls)
+}
+
+/// Returns 1 when the list is unusable or any URL fails.
+pub fn fetch_file(path: str, o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+    fails { std.sys.IoError } {
+    let urls = match move read_list(path) {
+        .Ok(list) => list,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("ichor: $reason")
+            return 1
+        },
+    }
+    let exit: u8 = 0
+    let done: u64 = 0
+    while done < urls.len() {
+        let start = done
+        let count = std.num.min(o.concurrency, urls.len() - start)
+        if !o.quiet { std.sys.Stdio.eprintln("Fetching ${start + 1} to ${start + count} of ${urls.len()}...") }
+        let results = std.tasks.for_n_bounded(count, o.concurrency, |i| page_status(request(urls[start + i], o)))
+        for i in 0..count {
+            if results[i] is .Err(_) { exit = 1 }
+            std.sys.Stdio.write_out(status_line(start + i, results[i]))?
+        }
+        done = start + count
+    }
+    exit
+}
+
+test "URL lists skip blanks and comments" {
+    assert url_list("# list\n\n https://a.test/ \r\nhttps://b.test/#x\n") == ["https://a.test/", "https://b.test/#x"]
+}
+
+test "status lines report the size or the error but never the URL" {
+    let page = Page { url: "https://a.test/?token=secret", content_type: "text/html", body: [97, 98] }
+    assert status_line(0, page_status(.Ok(move page))) == "{\"index\":0,\"ok\":true,\"content_type\":\"text/html\",\"bytes\":2}\n"
+    assert status_line(1, page_status(.Err("offline"))) == "{\"index\":1,\"ok\":false,\"error\":\"offline\"}\n"
+}
