@@ -61,7 +61,7 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64) -> Re
         for request in reply.requests { waiting.push(request.clone()) }
         if answered == waiting.len() {
             if !failed.is_empty() { return .Err(failed) }
-            return .Ok(LiveUpdate { handle: page, html: reply.html, value: reply.value, navigate })
+            return .Ok(LiveUpdate { handle: page, html: reply.html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer })
         }
         let request = waiting[answered].clone()
         answered += 1
@@ -92,6 +92,8 @@ priv struct LiveAnswer {
     error: str = ""
     html: str = ""
     navigate: str = ""
+    waiting: bool = false
+    timer: Option<u64> = .None
     requests: Vec<LiveRequest> = []
 }
 
@@ -122,7 +124,10 @@ priv fn live_answer(text: str) -> (LiveAnswer, str) fails { std.json.Bad } {
         error: root.opt_str("error")? ?? "",
         html: root.opt_str("html")? ?? "",
         navigate: root.opt_str("navigate")? ?? "",
+        waiting: live_raw(root, "waiting")? == "true",
     }
+    let timer = live_raw(root, "timer")?
+    if timer != "null" { answer.timer = .Some(std.num.parse_u64(timer) ?? 0) }
     if root.opt_field("requests")? is .Some(list) {
         let requests = list
         while requests.next_elem()? is .Some(one) {

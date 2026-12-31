@@ -5,7 +5,10 @@ if (expression === null) {
 const born = Date.now();
 const TIMER_BUDGET_MS = 50; // Real time one command may spend on timers that keep coming due.
 const view = { width: 1280, height: 720 };
-let answer = {}, promised = null, target = null;
+let answer = {}, target = null;
+// Awaited promises by the host's key: null while pending, then the result. `awaited` is the current command's key.
+const promises = new Map();
+let awaited = null;
 
 // Requests
 
@@ -614,23 +617,29 @@ function key({ type, key: name = '', code = '', text = '', autoRepeat = false, m
   } else if (text === ' ' && !isText(at) && /^(button|input)$/.test(at.localName)) at.click();
   else edit(text, 'insertText');
 }
-/** Sets the reply's value. Results travel by value, as JSON. */
-function give(value) {
-  answer.type = typeof value;
-  try { answer.value = JSON.stringify(value) ?? 'null'; } catch (e) { threw(e); }
+/** Reply fields for a result, which travels by value as JSON, or for an error. */
+function given(value) {
+  try { return { type: typeof value, value: JSON.stringify(value) ?? 'null' }; } catch (e) { return thrown(e); }
 }
-function threw(error) { answer.value = 'null'; answer.error = describe(error); }
+function thrown(error) { return { value: 'null', error: describe(error) || 'an empty error' }; }
 const commands = {
   __proto__: null,
   open() { prepare(); },
-  eval({ expression: source, awaitPromise }) {
+  /** With `key`, the result is awaited. A reply with `waiting` means to ask again with `await`. */
+  eval({ expression: source, key: name = null }) {
     let value;
-    try { value = runScript(`${source}`, 'expression'); } catch (e) { threw(e); return; }
-    if (!awaitPromise || typeof value?.then !== 'function') { give(value); return; }
-    const mine = promised = {};
-    const done = f => result => { if (promised === mine) { promised = null; f(result); } };
-    Promise.resolve(value).then(done(give), done(threw));
+    try { value = runScript(`${source}`, 'expression'); } catch (e) { Object.assign(answer, thrown(e)); return; }
+    if (name === null) { Object.assign(answer, given(value)); return; }
+    promises.set(awaited = name, null);
+    const done = f => result => { if (promises.has(name)) promises.set(name, f(result)); };
+    Promise.resolve(value).then(done(given), done(thrown));
   },
+  await({ key: name }) {
+    if (promises.has(name)) awaited = name;
+    else Object.assign(answer, thrown('the page changed before the promise settled'));
+  },
+  /** The host gave up. A later result is dropped. */
+  forget({ key: name }) { promises.delete(name); },
   insert({ text }) { edit(`${text}`, 'insertText'); },
   mouse, key,
   tick() {},
@@ -647,7 +656,7 @@ function runTimers() {
 return text => {
   const command = JSON.parse(text);
   // A response continues the command that asked for it, so its result stays in the reply.
-  if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; promised = null; }
+  if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; awaited = null; }
   for (const side of ['width', 'height']) if (command[side] > 0) view[side] = command[side];
   clock = Math.max(clock, realTime());
   try {
@@ -657,12 +666,18 @@ return text => {
   settle();
   if (stage !== 'loaded') advance();
   runTimers();
+  const settled = awaited !== null && promises.get(awaited);
+  if (settled) {
+    Object.assign(answer, settled);
+    promises.delete(awaited);
+    awaited = null;
+  }
   answer.errors.push(...failures.splice(0).map(describe));
   let next = null;
-  for (const timer of timers.values()) next = Math.min(next ?? Infinity, Math.max(0, timer.due - realTime()));
+  for (const timer of timers.values()) next = Math.min(next ?? Infinity, Math.max(0, Math.ceil(timer.due - realTime())));
   const { value, ...rest } = answer;
   const html = command.known === version ? null : '<!DOCTYPE html>\n' + call('inner', 0);
-  const reply = JSON.stringify({ ...rest, waiting: promised !== null, html, version, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next });
+  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, html, version, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next });
   return `{"value":${value},${reply.slice(1)}`;
 };
 }

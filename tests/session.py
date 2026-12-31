@@ -45,6 +45,11 @@ PAGES = {
                "<div id=panel><button id=go></button></div><p id=gone style='display:none'>x</p>"
                "<script>globalThis.hits = []; document.addEventListener('click', (event) => hits.push(event.target.id));"
                "globalThis.rect = (id) => { const r = document.getElementById(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };</script>",
+    "/keys": "<form id=form><input id=name><input id=other><button id=go>Go</button></form><div id=pad style='width:200px;height:100px'></div>"
+             "<script>globalThis.log = []; const get = (id) => document.getElementById(id);"
+             "for (const type of ['keydown', 'keypress', 'keyup']) document.addEventListener(type, (e) => log.push([type, e.target.id, e.key, e.code, e.shiftKey, e.repeat]));"
+             "get('form').addEventListener('submit', (e) => { e.preventDefault(); log.push('submit ' + get('name').value); });"
+             "get('pad').addEventListener('wheel', (e) => log.push(['wheel', e.deltaX, e.deltaY, e.clientX, e.ctrlKey]));</script>",
     "/paint": "<body style='margin:0;background:#0000ff'><div id=box style='width:50px;height:40px;background:#ff0000'></div>"
               "<script>const made = document.createElement('div'); made.setAttribute('style', 'width:50px;height:40px;background:#ffff00'); document.body.append(made);</script></body>",
 }
@@ -123,7 +128,11 @@ class SessionCase(unittest.TestCase):
     def refuses_scripts(self, tab):
         """The page was loaded, but its script did not run and commands cannot run one either."""
         self.assertEqual(tab.markup("#mark"), '<p id="mark">static</p>')
-        self.assertTrue(tab.fails("Runtime.evaluate", {"expression": "document.getElementById('mark').textContent = 'eval'", "returnByValue": True}))
+        for wait in (False, True):
+            self.assertTrue(tab.fails("Runtime.evaluate", {"expression": "document.getElementById('mark').textContent = 'eval'", "returnByValue": True, "awaitPromise": wait}))
+        for method, params in (("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "text": "a"}),
+                               ("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 1, "y": 1, "deltaX": 0, "deltaY": 1})):
+            self.assertEqual(tab.client.call(method, params, tab.session)["error"]["code"], -32601)
         self.assertEqual(tab.markup("#mark"), '<p id="mark">static</p>')
 
 
@@ -148,6 +157,14 @@ class Tab:
         if "exceptionDetails" in done:
             raise AssertionError(f"{expression} threw: {done['exceptionDetails']}")
         return done["result"].get("value")
+
+    def wait(self, expression):
+        """Evaluate and await the result."""
+        return self.ok("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True})
+
+    def key(self, key, code, text="", modifiers=0):
+        for kind in ("keyDown" if text else "rawKeyDown", "keyUp"):
+            self.ok("Input.dispatchKeyEvent", {"type": kind, "key": key, "code": code, "modifiers": modifiers, **({"text": text} if text and kind == "keyDown" else {})})
 
     def markup(self, selector):
         """Read through the DOM domain, which must agree with the page's scripts."""
@@ -310,6 +327,107 @@ class SessionTests(SessionCase):
         tab.click("#go")
         self.assertEqual(tab.value("log"), ["go mousedown", "go mouseup", "go click"])
         self.assertEqual(tab.markup("#result"), f'<p id="result">Hello {SECRET}</p>')
+
+    def test_keys_edit_the_focused_field(self):
+        tab = self.tab("/keys")
+        tab.value("get('name').focus(); 1")
+        tab.key("A", "KeyA", "A", modifiers=8)
+        self.assertEqual(tab.value("log"), [["keydown", "name", "A", "KeyA", True, False], ["keypress", "name", "A", "KeyA", True, False],
+                                            ["keyup", "name", "A", "KeyA", True, False]])
+        for letter in "bc\"é":
+            tab.key(letter, "", letter)
+        tab.key("Backspace", "Backspace")
+        self.assertEqual(tab.value("get('name').value"), 'Abc"')
+        tab.ok("Input.dispatchKeyEvent", {"type": "char", "text": "z"})
+        tab.value("log.length = 0; 1")
+        tab.ok("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "q", "text": "q", "autoRepeat": True})  # Types nothing by itself.
+        self.assertEqual(tab.value("[get('name').value, log]"), ['Abc"z', [["keydown", "name", "q", "", False, True]]])
+        tab.value("log.length = 0; 1")
+        tab.key("Enter", "Enter", "\r")
+        self.assertIn('submit Abc"z', tab.value("log"))
+        tab.key("Tab", "Tab")
+        self.assertEqual(tab.value("document.activeElement.id"), "other")
+        tab.key("Tab", "Tab", modifiers=8)
+        self.assertEqual(tab.value("document.activeElement.id"), "name")
+        tab.value("document.addEventListener('keydown', (e) => e.preventDefault()); 1")
+        tab.key("x", "KeyX", "x")
+        self.assertEqual(tab.value("get('name').value"), 'Abc"z')
+
+    def test_the_wheel_reaches_listeners_without_scrolling(self):
+        tab = self.tab("/keys")
+        x, y = tab.value("(() => { const r = get('pad').getBoundingClientRect(); return [r.x + 5, r.y + 5]; })()")
+        wheel = {"type": "mouseWheel", "x": x, "y": y, "deltaX": 1.5, "deltaY": -120, "modifiers": 2}
+        tab.ok("Input.dispatchMouseEvent", wheel)
+        self.assertEqual(tab.value("log"), [["wheel", 1.5, -120, x, True]])
+        self.assertEqual(tab.value("[scrollX, scrollY, get('pad').getBoundingClientRect().x + 5]"), [0, 0, x])
+        tab.ok("Input.dispatchMouseEvent", {**wheel, "x": 1200, "y": 700})  # Nothing listens there.
+        self.assertEqual(tab.value("log.length"), 1)
+
+    def test_invalid_input_events_do_not_reach_the_page(self):
+        tab = self.tab("/keys")
+        for method, params in (("Input.dispatchKeyEvent", {"type": "keyPress"}), ("Input.dispatchKeyEvent", {"type": "keyDown", "text": 1}),
+                               ("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "commands": ["selectAll"]}),
+                               ("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 20, "y": 60})):
+            with self.subTest(method=method, params=params):
+                self.assertEqual(tab.client.call(method, params, tab.session)["error"]["code"], -32602)
+        self.assertEqual(tab.value("log"), [])
+
+    def test_awaited_promises(self):
+        tab = self.tab("/app/order")
+        for expression, want in ((f"Promise.resolve('{SECRET}')", SECRET), ("7", 7), ("Promise.resolve(null)", None),
+                                 ("(async () => [1, {a: await 2}])()", [1, {"a": 2}]), ("new Promise((done) => setTimeout(done, 120, 'late'))", "late"),
+                                 ("(async () => { for (let i = 0; i < 3; i++) await new Promise((next) => setTimeout(next, 10)); return 'steps'; })()", "steps"),
+                                 ("fetch('data.json').then((r) => r.json()).then((d) => new Promise((done) => setTimeout(() => done(d.secret), 20)))", SECRET),
+                                 ("({then(done) { done('thenable'); }})", "thenable")):
+            with self.subTest(expression=expression):
+                done = tab.wait(expression)
+                self.assertNotIn("exceptionDetails", done)
+                self.assertEqual(done["result"]["value"], want)
+        self.assertEqual(tab.wait("Promise.resolve()")["result"], {"type": "undefined"})
+        tab.wait("new Promise((done) => setTimeout(() => { document.title = 'Waited'; done(); }, 20))")
+        self.assertEqual(tab.markup("title"), "<title>Waited</title>")
+
+    def test_rejected_promises_are_exceptions(self):
+        tab = self.tab("/count")
+        for expression, why in (("Promise.reject(new TypeError('early'))", "early"), ("new Promise((_, no) => setTimeout(no, 30, 'late'))", "late"),
+                                ("Promise.reject('')", ""), ("Promise.reject()", ""), ("(() => { throw new Error('direct'); })()", "direct"),
+                                ("Promise.resolve(1n)", "")):
+            with self.subTest(expression=expression):
+                self.assertIn(why, tab.wait(expression)["exceptionDetails"]["exception"]["description"])
+        self.assertEqual(tab.wait("Promise.resolve(bump())")["result"]["value"], 2)  # Nothing stale is left.
+
+    def test_a_promise_that_never_settles_is_given_up(self):
+        tab = self.tab("/count")
+        tab.client.raw.settimeout(30)
+        began = time.monotonic()
+        reply = tab.client.call("Runtime.evaluate", {"expression": "new Promise((done) => { globalThis.finish = done; })", "awaitPromise": True}, tab.session)
+        self.assertIn("did not settle", reply["error"]["message"])
+        self.assertLess(time.monotonic() - began, 20)
+        tab.value("finish('stale'); 1")
+        self.assertEqual(tab.wait("Promise.resolve('fresh')")["result"]["value"], "fresh")
+
+    def test_other_clients_can_use_a_page_that_awaits(self):
+        tab = self.tab("/count")
+        other = server.Socket(self.browser.port, "/devtools/browser")
+        self.addCleanup(other.close)
+        second = Tab(other, tab.target, other.ok("Target.attachToTarget", {"targetId": tab.target, "flatten": True})["sessionId"])
+        for finish, want in (("finish(bump())", 2), (None, None)):
+            with self.subTest(finish=finish):
+                tab.value("globalThis.finish = null; 1")
+                params = {"expression": "new Promise((done) => { globalThis.finish = done; })", "returnByValue": True, "awaitPromise": True}
+                tab.client.raw.sendall(server.encode(1, json.dumps({"id": 5000, "method": "Runtime.evaluate", "params": params, "sessionId": tab.session}).encode()))
+                self.eventually(second, "finish !== null", True)
+                self.assertEqual(second.wait("Promise.resolve('mine')")["result"]["value"], "mine")
+                if finish:
+                    second.value(finish + "; 1")
+                else:
+                    second.goto(self.site.base + "/count")  # The promise goes away with its page.
+                while (reply := tab.client.receive()).get("id") != 5000:
+                    pass
+                if finish:
+                    self.assertEqual(reply["result"]["result"]["value"], want)
+                else:
+                    self.assertIn("page changed", reply["result"]["exceptionDetails"]["exception"]["description"])
 
     def test_screenshots_show_script_changes(self):
         tab = self.tab("/paint")

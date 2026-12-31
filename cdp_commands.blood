@@ -369,12 +369,19 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
                 .Err(reason) => cdp_invalid(reason),
             }
         },
+        "Input.dispatchKeyEvent" => {
+            if !view_now.live { return missing }
+            match cdp_key(params) {
+                .Ok(command) => cdp_input(store, mut c, at, tab, method, command),
+                .Err(reason) => cdp_invalid(reason),
+            }
+        },
         _ => missing,
     }
 }
 
 /// Runs a command in a trusted page's scripts, or returns `.None` for any other page.
-priv fn cdp_live(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str) -> Option<Result<str, str>>
+priv fn cdp_live(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str) -> Option<Result<BrowserRun, str>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let allow = c.policy.allow_private
     // The page lays itself out for the viewport of the session that asks.
@@ -394,25 +401,48 @@ priv fn cdp_live(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at:
                 if !browser_trusts(c.policy, run.navigate) { return .Some(.Err("the page tried to open another origin, which is blocked")) }
                 if cdp_navigate(store, mut c, tab, run.navigate, .Push) is .Err(reason) { return .Some(.Err(reason.clone())) }
             }
-            .Some(.Ok(run.value.clone()))
+            .Some(.Ok(run.clone()))
         },
     }
 }
 
+/// How long Runtime.evaluate waits for a promise. The client's other commands wait with it.
+priv const CDP_PROMISE_MS: u64 = 10_000
+/// The longest pause between looks at a pending promise. A page timer that is due sooner shortens it.
+priv const CDP_POLL_MS: u64 = 50
+
 /// Evaluates in a trusted page's main context. Results are always copied, never kept as remote objects.
 priv fn cdp_evaluate(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, source: str, params: std.json.Value) -> Option<Result<str, CdpError>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if cdp_flag(params, "awaitPromise") { return .Some(cdp_invalid("awaitPromise is not supported")) }
     if params.get_view("contextId") is .Some(value) {
         if c.sessions[at].isolated.contains(value.as_u64() ?? 0) { return .Some(cdp_invalid("isolated worlds cannot run scripts")) }
     }
-    let .Some(ran) = cdp_live(store, mut c, at, tab, "{\"op\":\"eval\",\"expression\":${cdp_json(source)}}") else { return .None }
+    let wait = cdp_flag(params, "awaitPromise")
+    // The key is new each time, so an answer can never belong to an earlier promise or to another page.
+    let key = if wait { ",\"key\":\"${browser_id()}\"" } else { "" }
+    let .Some(first) = cdp_live(store, mut c, at, tab, "{\"op\":\"eval\",\"expression\":${cdp_json(source)}$key}") else { return .None }
+    let ran: Result<BrowserRun, str> = first
+    let deadline = std.sys.Clock.now() + CDP_PROMISE_MS * 1_000_000
+    while ran is .Ok(run) && run.waiting {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            let _ = cdp_live(store, mut c, at, tab, "{\"op\":\"forget\"$key}")
+            return .Some(cdp_fail("the promise did not settle within $CDP_PROMISE_MS ms"))
+        }
+        // The page is free meanwhile, so another client can do what the promise waits for.
+        let left = (deadline - now) / 1_000_000 + 1
+        std.sys.Clock.sleep(std.time.millis(std.num.min(left, std.num.clamp(run.timer ?? CDP_POLL_MS, 1, CDP_POLL_MS)).to_i64()))
+        let .Some(next) = cdp_live(store, mut c, at, tab, "{\"op\":\"await\"$key}") else {
+            return .Some(cdp_fail("the page changed before the promise settled"))
+        }
+        ran = next
+    }
     match ran {
         .Err(reason) => {
             let error = "{\"type\":\"object\",\"subtype\":\"error\",\"description\":${cdp_json(reason)}}"
             .Some(.Ok("{\"result\":$error,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\",\"lineNumber\":0,\"columnNumber\":0,\"exception\":$error}}"))
         },
-        .Ok(value) => .Some(cdp_result(value, cdp_flag(params, "returnByValue"))),
+        .Ok(run) => .Some(cdp_result(run.value, cdp_flag(params, "returnByValue"))),
     }
 }
 
@@ -454,14 +484,15 @@ priv fn cdp_input(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at
     }
 }
 
-/// The session command for a mouse event.
+/// The session command for a mouse event. A wheel event reaches the page's listeners but scrolls nothing.
 priv fn cdp_mouse(params: std.json.Value) -> Result<str, str> {
     let kind = cdp_text(params, "type")
-    if !(kind is "mousePressed" | "mouseReleased" | "mouseMoved") { return .Err("type must be mousePressed, mouseReleased or mouseMoved") }
+    if !(kind is "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel") { return .Err("type must be mousePressed, mouseReleased, mouseMoved or mouseWheel") }
     let button = if params.get_view("button") is .Some(value) { value.as_str() ?? "" } else { "none" }
     if !(button is "none" | "left" | "middle" | "right" | "back" | "forward") { return .Err("unknown button") }
     let numbers = ""
-    for key in ["x", "y"] {
+    let places: Vec<str> = if kind == "mouseWheel" { ["x", "y", "deltaX", "deltaY"] } else { ["x", "y"] }
+    for key in places {
         let given: Option<f64> = if params.get_view(key) is .Some(value) { value.as_f64() } else { .None }
         let .Some(n) = given else { return .Err("$key must be a number") }
         numbers.push(",\"$key\":${std.json.encode(n)}")
@@ -477,7 +508,8 @@ priv fn cdp_mouse(params: std.json.Value) -> Result<str, str> {
 test "mouse events are checked before they reach a page" {
     for (text, want) in [
         ("{\"type\":\"mousePressed\",\"x\":1.5,\"y\":2,\"button\":\"left\",\"buttons\":1,\"clickCount\":1,\"extra\":\"no\"}", true),
-        ("{\"type\":\"mouseWheel\",\"x\":1,\"y\":2}", false), ("{\"type\":\"mouseMoved\",\"x\":1}", false),
+        ("{\"type\":\"mouseWheel\",\"x\":1.5,\"y\":2,\"deltaX\":0,\"deltaY\":-120.5}", true),
+        ("{\"type\":\"mouseWheel\",\"x\":1,\"y\":2}", false), ("{\"type\":\"mouseWheel\",\"x\":1,\"y\":2,\"deltaX\":0,\"deltaY\":\"1\"}", false), ("{\"type\":\"mouseMoved\",\"x\":1}", false),
         ("{\"type\":\"mouseMoved\",\"x\":1,\"y\":\"2\"}", false), ("{\"type\":\"mouseMoved\",\"x\":1,\"y\":2,\"button\":\"\\\"\"}", false),
     ] {
         let made = cdp_mouse(std.json.Value.parse(text)?)
@@ -486,6 +518,41 @@ test "mouse events are checked before they reach a page" {
             assert std.json.Value.parse(command)?.get_view("x") is .Some(x) && x.as_f64() == .Some(1.5)
             assert !command.contains("extra")
         }
+    }
+}
+
+/// The session command for a key event. Fields that only describe the hardware key are ignored.
+priv fn cdp_key(params: std.json.Value) -> Result<str, str> {
+    let kind = cdp_text(params, "type")
+    if !(kind is "keyDown" | "keyUp" | "rawKeyDown" | "char") { return .Err("type must be keyDown, keyUp, rawKeyDown or char") }
+    let fields = ""
+    for key in ["key", "code", "text"] {
+        let given: Option<str> = if params.get_view(key) is .Some(value) { value.as_str() } else { .Some("") }
+        let .Some(text) = given else { return .Err("$key must be a string") }
+        fields.push(",\"$key\":${cdp_json(text)}")
+    }
+    let repeat: Option<bool> = if params.get_view("autoRepeat") is .Some(value) { value.as_bool() } else { .Some(false) }
+    let .Some(again) = repeat else { return .Err("autoRepeat must be a boolean") }
+    let held: Option<u64> = if params.get_view("modifiers") is .Some(value) { value.as_u64() } else { .Some(0) }
+    let bits = held ?? 16
+    if bits > 15 { return .Err("modifiers must be an integer from 0 to 15") }
+    // These are editing actions such as selectAll, and dropping them would look like success.
+    if params.get_view("commands") is .Some(value) {
+        if !value.is_array() || value.len() > 0 { return .Err("commands are not supported") }
+    }
+    .Ok("{\"op\":\"key\",\"type\":\"$kind\"$fields,\"autoRepeat\":$again,\"modifiers\":$bits}")
+}
+
+test "key events are checked before they reach a page" {
+    let made = cdp_key(std.json.Value.parse("{\"type\":\"keyDown\",\"key\":\"\\\"\",\"code\":\"Quote\",\"text\":\"\\\"\",\"autoRepeat\":true,\"modifiers\":8,\"commands\":[],\"location\":1}")?)
+    assert made == .Ok("{\"op\":\"key\",\"type\":\"keyDown\",\"key\":\"\\\"\",\"code\":\"Quote\",\"text\":\"\\\"\",\"autoRepeat\":true,\"modifiers\":8}")
+    for kind in ["keyUp", "rawKeyDown", "char"] { assert cdp_key(std.json.Value.parse("{\"type\":\"$kind\"}")?) is .Ok(_) }
+    for text in [
+        "{}", "{\"type\":\"keyPress\"}", "{\"type\":\"keyDown\",\"key\":1}", "{\"type\":\"keyDown\",\"code\":null}", "{\"type\":\"char\",\"text\":[]}",
+        "{\"type\":\"keyDown\",\"autoRepeat\":1}", "{\"type\":\"keyDown\",\"modifiers\":16}", "{\"type\":\"keyDown\",\"modifiers\":-1}",
+        "{\"type\":\"keyDown\",\"modifiers\":\"8\"}", "{\"type\":\"keyDown\",\"commands\":[\"selectAll\"]}", "{\"type\":\"keyDown\",\"commands\":\"copy\"}",
+    ] {
+        assert cdp_key(std.json.Value.parse(text)?) is .Err(_)
     }
 }
 

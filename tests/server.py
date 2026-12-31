@@ -403,7 +403,7 @@ class CdpServerTests(ServerCase):
         for expression in ("1 + 1", "document.title = 'x'", "fetch('/')"):
             self.assertIn("JavaScript", client.call("Runtime.evaluate", {"expression": expression}, session)["error"]["message"])
         self.assertIn("JavaScript", client.call("Page.addScriptToEvaluateOnNewDocument", {"source": "alert(1)"}, session)["error"]["message"])
-        for method in ("Page.printToPDF", "Input.dispatchMouseEvent", "Fetch.enable", "Nope.nope"):
+        for method in ("Page.printToPDF", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Fetch.enable", "Nope.nope"):
             self.assertEqual(client.call(method, session=session)["error"]["code"], -32601, method)
         for method in ("Page.navigate", "Browser.close"):  # The first needs a page session.
             self.assertEqual(client.call(method)["error"]["code"], -32601, method)

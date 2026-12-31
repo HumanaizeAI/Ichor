@@ -21,11 +21,14 @@ priv struct BrowserPolicy {
 
 /// The answer to one step of a script session: its handle, the document's HTML now and a JSON value,
 /// which is empty for `undefined`. `navigate` is the URL that a clicked link or form asks for, or "".
+/// `waiting` means that an awaited promise is still pending, and `timer` is when the page next has work, in ms.
 pub struct LiveUpdate {
     handle: u64
     html: str
     value: str
     navigate: str = ""
+    waiting: bool = false
+    timer: Option<u64> = .None
 }
 
 /// What one command did to a page.
@@ -33,6 +36,8 @@ priv struct BrowserRun {
     value: str
     changed: bool
     navigate: str
+    waiting: bool
+    timer: Option<u64>
 }
 
 /// One loaded document. `tree` is parsed from `html`, so it always has html, head and body.
@@ -240,7 +245,7 @@ priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool) -> O
     let stepped = live_step(doc.live, "", doc.url, command, allow_private)
     match stepped {
         .Ok(update) => match browser_refresh(mut doc, update.html) {
-            .Ok(_) => .Some(.Ok(BrowserRun { value: update.value.clone(), changed: doc.base == 0, navigate: update.navigate.clone() })),
+            .Ok(_) => .Some(.Ok(BrowserRun { value: update.value.clone(), changed: doc.base == 0, navigate: update.navigate.clone(), waiting: update.waiting, timer: update.timer })),
             .Err(reason) => .Some(.Err(reason.clone())),
         },
         .Err(reason) => {
