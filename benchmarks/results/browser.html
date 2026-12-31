@@ -10,262 +10,342 @@ p{margin:6px 0}.soft,small{color:var(--soft);font-size:12px}small{display:block;
 .scroll{overflow-x:auto}.tall{max-height:900px;overflow:auto}
 table{border-collapse:collapse;width:100%;font-size:12px}th,td{text-align:left;vertical-align:top;padding:6px 10px 6px 0;border-bottom:1px solid var(--line)}
 thead th{color:var(--soft);font-weight:500}.num,.v,.over b{font-variant-numeric:tabular-nums}.num{text-align:right;white-space:nowrap}
-.over{margin-top:10px}.over td{min-width:68px}.over b{font-size:14px;font-weight:600}
-.meter{display:block;height:4px;max-width:120px;margin:3px 0;border-radius:2px;background:var(--fill);overflow:hidden}.meter i{display:block;height:100%}
+.over{margin-top:10px}.over b,.goal b{font-weight:600}.over th,.over td{padding-top:4px;padding-bottom:4px}
+.goal td{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.goal td:first-child{min-width:104px}.goal .nowrap{white-space:nowrap}
+.goal th{position:sticky;top:0;z-index:1;padding:0 8px 0 0;background:var(--background,Canvas)}.goal th button{padding:6px 0;font-size:12px;text-align:left}
+.goal [aria-sort=ascending] button,.goal [aria-sort=descending] button{color:var(--ink);font-weight:600}
+.goal [aria-sort=ascending] button::after{content:" ↑"}.goal [aria-sort=descending] button::after{content:" ↓"}
+.bad{color:var(--bad)}.good{color:var(--success,light-dark(#008a17,#0aac23))}.mute{color:var(--soft)}
 button{font:inherit;font-size:13px;color:var(--soft);background:none;border:0;padding:6px 10px;border-radius:6px;cursor:pointer}
 button:hover{color:var(--ink)}button:disabled{opacity:.4;cursor:default}:focus-visible{outline:2px solid var(--ring,var(--c1));outline-offset:1px}
-.tabs{display:flex;gap:4px;margin:14px 0 10px;border-bottom:1px solid var(--line);overflow-x:auto}
-.tabs button{border-radius:0;border-bottom:2px solid transparent;padding:8px 12px;font-size:14px}
-.tabs [aria-selected=true]{color:var(--ink);border-color:var(--ink);font-weight:600}
-.tabs button:focus-visible{outline-offset:-2px}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin:14px 0 10px}
+.tabs [aria-selected=true]{color:var(--ink);background:var(--fill);font-weight:600}
 .bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px}
 .key{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px}.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
 .views{display:flex;background:var(--fill);border-radius:8px;padding:2px}.views button{padding:4px 9px;font-size:12px}
 .views [aria-pressed=true]{color:var(--ink);font-weight:600;background:var(--background,light-dark(#fff,#191919))}
 .page{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:14px 28px;margin:10px 0}
 h3{display:flex;justify-content:space-between;gap:12px;align-items:baseline}h3 small{white-space:nowrap}
-.dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
 .r{display:grid;grid-template-columns:52px minmax(0,1fr) 62px;gap:8px;align-items:center;min-height:21px;font-size:12px;border-radius:4px}
 .r:hover{background:var(--fill)}.n{color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .t{position:relative;height:12px;border-left:1px solid var(--soft)}.b{display:block;height:100%;min-width:1px;border-radius:0 4px 4px 0}
 .w{position:absolute;top:3px;height:6px;border-right:1px solid var(--ink);background:linear-gradient(var(--ink),var(--ink)) center/100% 1px no-repeat}
 .v{text-align:right;white-space:nowrap}
 .miss{grid-column:2/4;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
-.miss b{color:var(--soft)}.miss .bad{color:var(--bad)}
+.miss b{color:var(--soft)}.miss b.bad{color:var(--bad)}
 .pager{display:flex;align-items:center;justify-content:center;gap:8px;font-size:12px}
 summary{cursor:pointer;font-size:12px;color:var(--soft)}details ul{margin:6px 0;padding-left:18px;font-size:12px;max-height:160px;overflow:auto;overflow-wrap:anywhere}
+.sweep{margin-top:14px}svg{display:block;width:100%;height:auto;overflow:visible}svg text{fill:var(--soft);font-size:11px;font-variant-numeric:tabular-nums}svg .end{fill:var(--ink)}
+svg path{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}svg .p95{stroke-width:1.5;opacity:.6}svg circle{stroke:var(--background,Canvas);stroke-width:1.5}
+.grid{stroke:var(--line)}.goalline{stroke:var(--soft);stroke-width:1.5;stroke-dasharray:6 4}.hit{fill:transparent}.hit:hover,.hit:focus{fill:var(--soft);fill-opacity:.1}
 #tip{position:absolute;z-index:1;pointer-events:none;white-space:pre-line;max-width:260px;padding:8px 10px;font-size:12px;border:1px solid var(--line);border-radius:6px;
 color:var(--popover-foreground,var(--ink));background:var(--popover,light-dark(#fff,#242424));box-shadow:0 4px 14px #0003;overflow-wrap:anywhere}
 #tip::first-line{font-weight:600}
-@media (max-width:480px){.over th,.over td{padding-right:6px}.tabs button{padding:8px 10px}}</style></head>
+@media (max-width:480px){.over th,.over td,.goal td{padding-right:6px}.views button{padding:4px 7px}}</style></head>
 <body><main><h1>Ichor and Obscura benchmarks</h1>
-<p class="soft">A result is measured only when every attempt was correct. Failed and unsupported tasks have no time.</p>
-<div class="scroll"><table class="over"><thead><tr><td></td><th scope="col">Browser</th><th scope="col">LOAD</th><th scope="col">Runtime</th><th scope="col">HTTP</th></tr></thead><tbody>
-<tr><th scope="row">Ichor verified</th><td><b>3/6</b><small>tasks</small><span class="meter"><i style="width:50.00%;background:var(--c1)"></i></span></td><td><b>3/3</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c1)"></i></span></td><td><b>5/5</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c1)"></i></span></td><td><b>5/5</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c1)"></i></span></td></tr>
-<tr><th scope="row">Obscura verified</th><td><b>6/6</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c2)"></i></span></td><td><b>3/3</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c2)"></i></span></td><td><b>5/5</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c2)"></i></span></td><td><b>5/5</b><small>tasks</small><span class="meter"><i style="width:100.00%;background:var(--c2)"></i></span></td></tr>
-<tr><th scope="row">Faster</th><td><i class="dot" style="background:var(--c1)"></i>Ichor <b>4.4×</b><small>3 shared</small></td><td><i class="dot" style="background:var(--c1)"></i>Ichor <b>3.27×</b><small>3 shared</small></td><td><i class="dot" style="background:var(--c2)"></i>Obscura <b>3.73×</b><small>5 shared</small></td><td><i class="dot" style="background:var(--c1)"></i>Ichor <b>1.64×</b><small>5 shared</small></td></tr>
-<tr><th scope="row">Less memory</th><td><span class="soft">–</span></td><td><i class="dot" style="background:var(--c1)"></i>Ichor <b>5.18×</b><small>3 shared</small></td><td><span class="soft">–</span></td><td><span class="soft">–</span></td></tr>
-<tr><th scope="row">More pages/s</th><td><span class="soft">–</span></td><td><i class="dot" style="background:var(--c1)"></i>Ichor <b>3.24×</b><small>3 shared</small></td><td><span class="soft">–</span></td><td><span class="soft">–</span></td></tr></tbody></table></div>
-<p class="soft">Ratios are geometric means over shared tasks, meaning those that both engines passed and measured. Within 5% counts as about equal.</p>
-<div class="tabs" role="tablist" aria-label="Benchmarks"><button type="button" role="tab" id="tab-0" aria-controls="panel-0" aria-selected="true" tabindex="0">Browser</button><button type="button" role="tab" id="tab-1" aria-controls="panel-1" aria-selected="false" tabindex="-1">LOAD</button><button type="button" role="tab" id="tab-2" aria-controls="panel-2" aria-selected="false" tabindex="-1">Runtime</button><button type="button" role="tab" id="tab-3" aria-controls="panel-3" aria-selected="false" tabindex="-1">HTTP</button></div>
-<div class="panel" role="tabpanel" id="panel-0" aria-labelledby="tab-0">
-<div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div>
-<div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
-<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Cold start to first page</span><small>Ichor 3.58× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+<p class="soft">A result is measured only when every attempt was correct. Failed and unsupported tasks have no time and no ratio.</p>
+<p><b>Goal: Ichor at least 100× faster than Obscura on every task.</b> Not met: 0 of 31 tasks reach it, 28 are measured below it and 3 are unmeasured.</p>
+<div class="scroll"><table class="over"><thead><tr><th scope="col">Tasks</th><th scope="col">Ichor passed</th><th scope="col">Obscura passed</th><th scope="col">At 100×</th><th scope="col">Speedup range</th></tr></thead><tbody>
+<tr><th scope="row">Live CDP</th><td><b>6/6</b></td><td><b>6/6</b></td><td><b>0/6</b></td><td>1.32× to 1.64×</td></tr>
+<tr><th scope="row">Static CDP</th><td><b>3/6</b></td><td><b>6/6</b></td><td><b>0/6</b></td><td>3.44× to 5.37×</td></tr>
+<tr><th scope="row">Local JS</th><td><b>5/5</b></td><td><b>5/5</b></td><td><b>0/5</b></td><td>0.92× to 2.2×</td></tr>
+<tr><th scope="row">HTTP</th><td><b>5/5</b></td><td><b>5/5</b></td><td><b>0/5</b></td><td>1.02× to 2.37×</td></tr>
+<tr><th scope="row">Queries</th><td><b>6/6</b></td><td><b>6/6</b></td><td><b>0/6</b></td><td>2.87× to 33×</td></tr>
+<tr><th scope="row">Load</th><td><b>3/3</b></td><td><b>3/3</b></td><td><b>0/3</b></td><td>3.01× to 3.91×</td></tr></tbody></table></div>
+<div class="tabs" role="tablist" aria-label="Benchmarks"><button type="button" role="tab" id="tab-0" aria-controls="panel-0" aria-selected="true" tabindex="0">Live CDP</button><button type="button" role="tab" id="tab-1" aria-controls="panel-1" aria-selected="false" tabindex="-1">100× goal</button><button type="button" role="tab" id="tab-2" aria-controls="panel-2" aria-selected="false" tabindex="-1">Static CDP</button><button type="button" role="tab" id="tab-3" aria-controls="panel-3" aria-selected="false" tabindex="-1">Local JS</button><button type="button" role="tab" id="tab-4" aria-controls="panel-4" aria-selected="false" tabindex="-1">HTTP</button><button type="button" role="tab" id="tab-5" aria-controls="panel-5" aria-selected="false" tabindex="-1">Queries</button><button type="button" role="tab" id="tab-6" aria-controls="panel-6" aria-selected="false" tabindex="-1">Load</button></div>
+<div class="panel" role="tabpanel" id="panel-0" aria-labelledby="tab-0"><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Cold start to first page</span><small>Ichor 1.32× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 5.05 ms
-p95 5.53 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:25.67%;background:var(--c1)"></i><i class="w" style="left:25.67%;width:2.47%"></i></span><span class="v">5.05 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 13.3 ms
+p95 14.1 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:71.33%;background:var(--c1)"></i><i class="w" style="left:71.33%;width:3.92%"></i></span><span class="v">13.3 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 18.1 ms
-p95 19.7 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:91.89%;background:var(--c2)"></i><i class="w" style="left:91.89%;width:8.11%"></i></span><span class="v">18.1 ms</span></div></section><section class="task"><h3><span>Warm load + DOM read</span><small>Ichor 5.17× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 17.7 ms
+p95 18.7 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:94.71%;background:var(--c2)"></i><i class="w" style="left:94.71%;width:5.29%"></i></span><span class="v">17.7 ms</span></div></section><section class="task"><h3><span>Warm load + DOM read</span><small>Ichor 1.62× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 0.67 ms
-p95 0.71 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:18.11%;background:var(--c1)"></i><i class="w" style="left:18.11%;width:0.94%"></i></span><span class="v">0.67 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 2.11 ms
+p95 5.36 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:39.24%;background:var(--c1)"></i><i class="w" style="left:39.24%;width:60.76%"></i></span><span class="v">2.11 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 3.49 ms
-p95 3.72 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:93.66%;background:var(--c2)"></i><i class="w" style="left:93.66%;width:6.34%"></i></span><span class="v">3.49 ms</span></div></section><section class="task"><h3><span>Inline script DOM changes</span></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 3.42 ms
+p95 3.57 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:63.80%;background:var(--c2)"></i><i class="w" style="left:63.80%;width:2.70%"></i></span><span class="v">3.42 ms</span></div></section><section class="task"><h3><span>Inline script DOM changes</span><small>Ichor 1.53× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 2.18 ms
+p95 5.99 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:36.43%;background:var(--c1)"></i><i class="w" style="left:36.43%;width:63.57%"></i></span><span class="v">2.18 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 3.34 ms
+p95 3.63 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:55.78%;background:var(--c2)"></i><i class="w" style="left:55.78%;width:4.89%"></i></span><span class="v">3.34 ms</span></div></section><section class="task"><h3><span>Network script + fetch JSON</span><small>Ichor 1.32× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 2.58 ms
+p95 5.65 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:45.67%;background:var(--c1)"></i><i class="w" style="left:45.67%;width:54.33%"></i></span><span class="v">2.58 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 3.43 ms
+p95 3.62 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:60.70%;background:var(--c2)"></i><i class="w" style="left:60.70%;width:3.45%"></i></span><span class="v">3.43 ms</span></div></section><section class="task"><h3><span>Form fill + click</span><small>Ichor 1.62× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 3.48 ms
+p95 7.24 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:48.10%;background:var(--c1)"></i><i class="w" style="left:48.10%;width:51.90%"></i></span><span class="v">3.48 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 5.65 ms
+p95 5.95 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:78.01%;background:var(--c2)"></i><i class="w" style="left:78.01%;width:4.11%"></i></span><span class="v">5.65 ms</span></div></section><section class="task"><h3><span>Load + PNG screenshot</span><small>Ichor 1.64× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 2.21 ms
+p95 5.22 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:42.26%;background:var(--c1)"></i><i class="w" style="left:42.26%;width:57.74%"></i></span><span class="v">2.21 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 3.63 ms
+p95 3.7 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:69.58%;background:var(--c2)"></i><i class="w" style="left:69.58%;width:1.34%"></i></span><span class="v">3.63 ms</span></div></section></div></div>
+<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Live CDP data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Cold start to first page</td><td>Ichor</td><td class="num">7/7</td><td class="num">13.3</td><td class="num">14.1</td></tr><tr><td>Cold start to first page</td><td>Obscura</td><td class="num">7/7</td><td class="num">17.7</td><td class="num">18.7</td></tr><tr><td>Warm load + DOM read</td><td>Ichor</td><td class="num">7/7</td><td class="num">2.11</td><td class="num">5.36</td></tr><tr><td>Warm load + DOM read</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.42</td><td class="num">3.57</td></tr><tr><td>Inline script DOM changes</td><td>Ichor</td><td class="num">7/7</td><td class="num">2.18</td><td class="num">5.99</td></tr><tr><td>Inline script DOM changes</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.34</td><td class="num">3.63</td></tr><tr><td>Network script + fetch JSON</td><td>Ichor</td><td class="num">7/7</td><td class="num">2.58</td><td class="num">5.65</td></tr><tr><td>Network script + fetch JSON</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.43</td><td class="num">3.62</td></tr><tr><td>Form fill + click</td><td>Ichor</td><td class="num">7/7</td><td class="num">3.48</td><td class="num">7.24</td></tr><tr><td>Form fill + click</td><td>Obscura</td><td class="num">7/7</td><td class="num">5.65</td><td class="num">5.95</td></tr><tr><td>Load + PNG screenshot</td><td>Ichor</td><td class="num">7/7</td><td class="num">2.21</td><td class="num">5.22</td></tr><tr><td>Load + PNG screenshot</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.63</td><td class="num">3.7</td></tr></tbody></table></div></div>
+<p class="soft">Uses Ichor’s opt-in V8 server, which is only for trusted loopback pages. 7 attempts per timed result. With fewer than 20, p95 is close to the slowest one. Both browsers get the same Chrome DevTools Protocol commands over a WebSocket, with a 320x200 page.</p>
+<details><summary>Notes and versions</summary><ul><li>One browser runs at a time. Each task starts it with an empty home folder and stops it fully before the other one starts. The browser that goes first alternates between tasks.</li><li>Cold samples start a new process and end when an element of its first page has been read. Startup is polled every 2 ms. Stopping is not timed.</li><li>Warm samples reuse one process and page. A browser that fails is restarted, untimed.</li><li>Each task has one unmeasured warmup. Checking a result is not timed.</li><li>The DOM read needs no page JavaScript. The script and form tasks do, so a browser without it fails them.</li><li>Limits: 3000 ms per command, 5000 ms per warm sample, 8000 ms per cold sample.</li><li>One failure sets median_ms and p95_ms to null. samples_ms holds passing samples only. After 2 failures the remaining runs are skipped and counted in skipped_runs.</li><li>Obscura gets --quiet, so neither browser spends time on logs. Both get --allow-private-network, which loopback pages need.</li><li>Ichor is the opt-in V8 build with --trusted-origin set to the fixture&#39;s exact origin, so it runs page scripts there and nowhere else.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 10452a720a0a)</li><li>node: v22.23.3</li><li>system: darwin 27.2.0 arm64</li><li>cpu: Apple M2 Max x12</li></ul></details></div>
+<div class="panel" role="tabpanel" id="panel-1" aria-labelledby="tab-1" hidden><p class="soft">Speedup is Obscura’s median time divided by Ichor’s for that task alone. Below 1× means Ichor is slower. Select a heading to sort. Rows without a value stay last.</p>
+<div class="scroll tall" tabindex="0" role="region" aria-label="Speedup for every task"><table class="goal"><thead><tr><th scope="col" aria-sort="none"><button type="button" data-sort="0">Task</button></th><th scope="col" aria-sort="none"><button type="button" data-sort="1">Ichor</button></th><th scope="col" aria-sort="none"><button type="button" data-sort="2">Obscura</button></th><th scope="col" aria-sort="ascending"><button type="button" data-sort="3">Speedup</button></th><th scope="col" aria-sort="none"><button type="button" data-sort="4">100× goal</button></th></tr></thead><tbody><tr data-keys="16,54.9,50.56,0.9209471766848817,1"><td>Large-filter<small>Local JS</small></td><td><b>54.9 ms</b><small>p95 55.9 ms</small></td><td><b>50.6 ms</b><small>p95 52 ms</small></td><td><b>0.92×</b><small>Ichor slower</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="19,279.17,285.309,1.0219901851918187,1"><td>Slow-chunked<small>HTTP</small></td><td><b>279 ms</b><small>p95 281 ms</small></td><td><b>285 ms</b><small>p95 286 ms</small></td><td><b>1.02×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="13,10.68,11.01,1.0308988764044944,1"><td>Click-app<small>Local JS</small></td><td><b>10.7 ms</b><small>p95 10.9 ms</small></td><td><b>11 ms</b><small>p95 11.6 ms</small></td><td><b>1.03×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="12,12.31,12.9,1.0479285134037368,1"><td>Dom-mutation<small>Local JS</small></td><td><b>12.3 ms</b><small>p95 13.1 ms</small></td><td><b>12.9 ms</b><small>p95 14.3 ms</small></td><td><b>1.04×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="21,10.501,11.368,1.0825635653747263,1"><td>Binary-download<small>HTTP</small></td><td><b>10.5 ms</b><small>p95 11.8 ms</small></td><td><b>11.4 ms</b><small>p95 12.9 ms</small></td><td><b>1.08×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="15,9.31,10.12,1.087003222341568,1"><td>Local-storage<small>Local JS</small></td><td><b>9.31 ms</b><small>p95 10.2 ms</small></td><td><b>10.1 ms</b><small>p95 10.5 ms</small></td><td><b>1.08×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="0,13.346,17.721,1.3278135771017534,1"><td>Cold start to first page<small>Live CDP</small></td><td><b>13.3 ms</b><small>p95 14.1 ms</small></td><td><b>17.7 ms</b><small>p95 18.7 ms</small></td><td><b>1.32×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="3,2.579,3.428,1.3291973633191159,1"><td>Network script + fetch JSON<small>Live CDP</small></td><td><b>2.58 ms</b><small>p95 5.65 ms</small></td><td><b>3.43 ms</b><small>p95 3.62 ms</small></td><td><b>1.32×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="2,2.182,3.341,1.5311640696608617,1"><td>Inline script DOM changes<small>Live CDP</small></td><td><b>2.18 ms</b><small>p95 5.99 ms</small></td><td><b>3.34 ms</b><small>p95 3.63 ms</small></td><td><b>1.53×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="4,3.484,5.65,1.621699196326062,1"><td>Form fill + click<small>Live CDP</small></td><td><b>3.48 ms</b><small>p95 7.24 ms</small></td><td><b>5.65 ms</b><small>p95 5.95 ms</small></td><td><b>1.62×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="1,2.105,3.422,1.6256532066508314,1"><td>Warm load + DOM read<small>Live CDP</small></td><td><b>2.11 ms</b><small>p95 5.36 ms</small></td><td><b>3.42 ms</b><small>p95 3.57 ms</small></td><td><b>1.62×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="5,2.206,3.632,1.6464188576609249,1"><td>Load + PNG screenshot<small>Live CDP</small></td><td><b>2.21 ms</b><small>p95 5.22 ms</small></td><td><b>3.63 ms</b><small>p95 3.7 ms</small></td><td><b>1.64×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="18,4.774,9.911,2.076036866359447,1"><td>Gzip-html<small>HTTP</small></td><td><b>4.77 ms</b><small>p95 5 ms</small></td><td><b>9.91 ms</b><small>p95 10.4 ms</small></td><td><b>2.07×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="14,9.73,21.5,2.209660842754368,1"><td>Timers-promises<small>Local JS</small></td><td><b>9.73 ms</b><small>p95 10.5 ms</small></td><td><b>21.5 ms</b><small>p95 22.5 ms</small></td><td><b>2.2×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="17,3.793,8.789,2.3171631953598735,1"><td>Redirect-cookie<small>HTTP</small></td><td><b>3.79 ms</b><small>p95 3.97 ms</small></td><td><b>8.79 ms</b><small>p95 9.37 ms</small></td><td><b>2.31×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="20,4.156,9.881,2.3775264677574595,1"><td>Json-api<small>HTTP</small></td><td><b>4.16 ms</b><small>p95 5.09 ms</small></td><td><b>9.88 ms</b><small>p95 10.6 ms</small></td><td><b>2.37×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="22,18.71,53.774,2.8740780331373594,1"><td>Cold first answer<small>Queries</small></td><td><b>18.7 ms</b><small>p95 19.1 ms</small></td><td><b>53.8 ms</b><small>p95 57 ms</small></td><td><b>2.87×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="24,0.028,0.082,2.928571428571429,1"><td>Warm attribute<small>Queries</small></td><td><b>0.03 ms</b><small>p95 0.34 ms</small></td><td><b>0.08 ms</b><small>p95 0.28 ms</small></td><td><b>2.92×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="29,1.404,4.232,3.014245014245015,1"><td>Load-4<small>Load</small></td><td><b>1.4 ms</b><small>p95 1.9 ms</small></td><td><b>4.23 ms</b><small>p95 4.69 ms</small></td><td><b>3.01×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="30,2.089,6.374,3.051220679751077,1"><td>Load-8<small>Load</small></td><td><b>2.09 ms</b><small>p95 2.42 ms</small></td><td><b>6.37 ms</b><small>p95 6.71 ms</small></td><td><b>3.05×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="6,5.306,18.303,3.4494911421032795,1"><td>Cold start to first page<small>Static CDP</small></td><td><b>5.31 ms</b><small>p95 6.41 ms</small></td><td><b>18.3 ms</b><small>p95 19.5 ms</small></td><td><b>3.44×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="27,20.821,79.656,3.8257528456846455,1"><td>Whole session<small>Queries</small></td><td><b>20.8 ms</b><small>p95 21.3 ms</small></td><td><b>79.7 ms</b><small>p95 84.5 ms</small></td><td><b>3.82×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="28,0.909,3.555,3.910891089108911,1"><td>Load-1<small>Load</small></td><td><b>0.91 ms</b><small>p95 1.28 ms</small></td><td><b>3.56 ms</b><small>p95 4.01 ms</small></td><td><b>3.91×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="11,0.809,3.435,4.245982694684796,1"><td>Load + PNG screenshot<small>Static CDP</small></td><td><b>0.81 ms</b><small>p95 0.96 ms</small></td><td><b>3.44 ms</b><small>p95 3.67 ms</small></td><td><b>4.24×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="7,0.654,3.517,5.3776758409785925,1"><td>Warm load + DOM read<small>Static CDP</small></td><td><b>0.65 ms</b><small>p95 0.7 ms</small></td><td><b>3.52 ms</b><small>p95 4.07 ms</small></td><td><b>5.37×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="23,0.091,0.845,9.285714285714286,1"><td>Warm count<small>Queries</small></td><td><b>0.09 ms</b><small>p95 0.4 ms</small></td><td><b>0.85 ms</b><small>p95 1.33 ms</small></td><td><b>9.28×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="26,0.06,1.703,28.383333333333336,1"><td>Warm complex<small>Queries</small></td><td><b>0.06 ms</b><small>p95 0.26 ms</small></td><td><b>1.7 ms</b><small>p95 8.24 ms</small></td><td><b>28.3×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="25,0.028,0.925,33.035714285714285,1"><td>Warm title<small>Queries</small></td><td><b>0.03 ms</b><small>p95 0.04 ms</small></td><td><b>0.93 ms</b><small>p95 1.8 ms</small></td><td><b>33×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="8,,3.434,,0"><td>Inline script DOM changes<small>Static CDP</small><small>Ichor: Runtime.evaluate: page JavaScript is not supported</small></td><td>Unsupported</td><td><b>3.43 ms</b><small>p95 3.59 ms</small></td><td>–</td><td class="nowrap"><span class="mute">–</span> Unmeasured</td></tr><tr data-keys="9,,3.596,,0"><td>Network script + fetch JSON<small>Static CDP</small><small>Ichor: Runtime.evaluate: page JavaScript is not supported</small></td><td>Unsupported</td><td><b>3.6 ms</b><small>p95 3.73 ms</small></td><td>–</td><td class="nowrap"><span class="mute">–</span> Unmeasured</td></tr><tr data-keys="10,,5.681,,0"><td>Form fill + click<small>Static CDP</small><small>Ichor: Runtime.evaluate: page JavaScript is not supported</small></td><td>Unsupported</td><td><b>5.68 ms</b><small>p95 5.82 ms</small></td><td>–</td><td class="nowrap"><span class="mute">–</span> Unmeasured</td></tr></tbody></table></div>
+<p class="soft">Unmeasured means at least one engine has no verified time, so there is no ratio. “Overlap” means the faster engine’s p95 reaches the slower engine’s median, so the difference may be noise. Delays and process startup count when a task includes them, which can cap its speedup.</p></div>
+<div class="panel" role="tabpanel" id="panel-2" aria-labelledby="tab-2" hidden><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Cold start to first page</span><small>Ichor 3.44× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 5.31 ms
+p95 6.41 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:27.17%;background:var(--c1)"></i><i class="w" style="left:27.17%;width:5.63%"></i></span><span class="v">5.31 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 18.3 ms
+p95 19.5 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:93.73%;background:var(--c2)"></i><i class="w" style="left:93.73%;width:6.27%"></i></span><span class="v">18.3 ms</span></div></section><section class="task"><h3><span>Warm load + DOM read</span><small>Ichor 5.37× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 0.65 ms
+p95 0.7 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:16.06%;background:var(--c1)"></i><i class="w" style="left:16.06%;width:1.06%"></i></span><span class="v">0.65 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 3.52 ms
+p95 4.07 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:86.37%;background:var(--c2)"></i><i class="w" style="left:86.37%;width:13.63%"></i></span><span class="v">3.52 ms</span></div></section><section class="task"><h3><span>Inline script DOM changes</span></h3><div class="r" tabindex="0" data-tip="Ichor
 0 of 2 attempts verified
 Runtime.evaluate: page JavaScript is not supported"><span class="n">Ichor</span><span class="miss"><b class="">–</b> Runtime.evaluate: page JavaScript is not supported</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 3.5 ms
-p95 3.65 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:95.84%;background:var(--c2)"></i><i class="w" style="left:95.84%;width:4.16%"></i></span><span class="v">3.5 ms</span></div></section><section class="task"><h3><span>Network script + fetch JSON</span></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 3.43 ms
+p95 3.59 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:95.60%;background:var(--c2)"></i><i class="w" style="left:95.60%;width:4.40%"></i></span><span class="v">3.43 ms</span></div></section><section class="task"><h3><span>Network script + fetch JSON</span></h3><div class="r" tabindex="0" data-tip="Ichor
 0 of 2 attempts verified
 Runtime.evaluate: page JavaScript is not supported"><span class="n">Ichor</span><span class="miss"><b class="">–</b> Runtime.evaluate: page JavaScript is not supported</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 3.65 ms
-p95 3.92 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:93.24%;background:var(--c2)"></i><i class="w" style="left:93.24%;width:6.76%"></i></span><span class="v">3.65 ms</span></div></section><section class="task"><h3><span>Form fill + click</span></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 3.6 ms
+p95 3.73 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:96.30%;background:var(--c2)"></i><i class="w" style="left:96.30%;width:3.70%"></i></span><span class="v">3.6 ms</span></div></section><section class="task"><h3><span>Form fill + click</span></h3><div class="r" tabindex="0" data-tip="Ichor
 0 of 2 attempts verified
 Runtime.evaluate: page JavaScript is not supported"><span class="n">Ichor</span><span class="miss"><b class="">–</b> Runtime.evaluate: page JavaScript is not supported</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
 Median 5.68 ms
-p95 6.13 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:92.78%;background:var(--c2)"></i><i class="w" style="left:92.78%;width:7.22%"></i></span><span class="v">5.68 ms</span></div></section><section class="task"><h3><span>Load + PNG screenshot</span><small>Ichor 4.61× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+p95 5.82 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:97.70%;background:var(--c2)"></i><i class="w" style="left:97.70%;width:2.30%"></i></span><span class="v">5.68 ms</span></div></section><section class="task"><h3><span>Load + PNG screenshot</span><small>Ichor 4.24× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 0.79 ms
-p95 0.85 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:18.93%;background:var(--c1)"></i><i class="w" style="left:18.93%;width:1.32%"></i></span><span class="v">0.79 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 0.81 ms
+p95 0.96 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:22.05%;background:var(--c1)"></i><i class="w" style="left:22.05%;width:4.01%"></i></span><span class="v">0.81 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 3.64 ms
-p95 4.18 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:87.19%;background:var(--c2)"></i><i class="w" style="left:87.19%;width:12.81%"></i></span><span class="v">3.64 ms</span></div></section></div></div>
-<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Browser data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Cold start to first page</td><td>Ichor</td><td class="num">7/7</td><td class="num">5.05</td><td class="num">5.53</td></tr><tr><td>Cold start to first page</td><td>Obscura</td><td class="num">7/7</td><td class="num">18.1</td><td class="num">19.7</td></tr><tr><td>Warm load + DOM read</td><td>Ichor</td><td class="num">7/7</td><td class="num">0.67</td><td class="num">0.71</td></tr><tr><td>Warm load + DOM read</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.49</td><td class="num">3.72</td></tr><tr><td>Inline script DOM changes</td><td>Ichor<small>Runtime.evaluate: page JavaScript is not supported</small></td><td class="num">0/2</td><td class="num">–</td><td class="num">–</td></tr><tr><td>Inline script DOM changes</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.5</td><td class="num">3.65</td></tr><tr><td>Network script + fetch JSON</td><td>Ichor<small>Runtime.evaluate: page JavaScript is not supported</small></td><td class="num">0/2</td><td class="num">–</td><td class="num">–</td></tr><tr><td>Network script + fetch JSON</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.65</td><td class="num">3.92</td></tr><tr><td>Form fill + click</td><td>Ichor<small>Runtime.evaluate: page JavaScript is not supported</small></td><td class="num">0/2</td><td class="num">–</td><td class="num">–</td></tr><tr><td>Form fill + click</td><td>Obscura</td><td class="num">7/7</td><td class="num">5.68</td><td class="num">6.13</td></tr><tr><td>Load + PNG screenshot</td><td>Ichor</td><td class="num">7/7</td><td class="num">0.79</td><td class="num">0.85</td></tr><tr><td>Load + PNG screenshot</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.64</td><td class="num">4.18</td></tr></tbody></table></div></div>
-<p class="soft">7 attempts per timed result. With fewer than 20, p95 is close to the slowest one. Both browsers get the same Chrome DevTools Protocol commands over a WebSocket, with a 320x200 page.</p>
-<details><summary>Notes and versions</summary><ul><li>One browser runs at a time. Each task starts it with an empty home folder and stops it fully before the other one starts. The browser that goes first alternates between tasks.</li><li>Cold samples start a new process and end when an element of its first page has been read. Startup is polled every 2 ms. Stopping is not timed.</li><li>Warm samples reuse one process and page. A browser that fails is restarted, untimed.</li><li>Each task has one unmeasured warmup. Checking a result is not timed.</li><li>The DOM read needs no page JavaScript. The script and form tasks do, so a browser without it fails them.</li><li>Limits: 3000 ms per command, 5000 ms per warm sample, 8000 ms per cold sample.</li><li>One failure sets median_ms and p95_ms to null. samples_ms holds passing samples only. After 2 failures the remaining runs are skipped and counted in skipped_runs.</li><li>Obscura gets --quiet, so neither browser spends time on logs. Both get --allow-private-network, which loopback pages need.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 a23e24ac21ca)</li><li>node: v22.23.3</li><li>system: darwin 27.2.0 arm64</li><li>cpu: Apple M2 Max x12</li></ul></details>
-</div>
-<div class="panel" role="tabpanel" id="panel-1" aria-labelledby="tab-1" hidden>
-<div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div>
-<div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="memory" aria-pressed="false">Memory</button><button type="button" data-view="rate" aria-pressed="false">Throughput</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
-<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Load-1</span><small>Ichor 4.08× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 0.98 ms
-p95 1.32 ms
-Peak memory 7.66 MiB
-954 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:21.16%;background:var(--c1)"></i><i class="w" style="left:21.16%;width:7.43%"></i></span><span class="v">0.98 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 4 ms
-p95 4.63 ms
-Peak memory 32.4 MiB
-246 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:86.43%;background:var(--c2)"></i><i class="w" style="left:86.43%;width:13.57%"></i></span><span class="v">4 ms</span></div></section><section class="task"><h3><span>Load-4</span><small>Ichor 2.8× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 1.6 ms
-p95 3.1 ms
-Peak memory 9.2 MiB
-2,226 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:32.23%;background:var(--c1)"></i><i class="w" style="left:32.23%;width:30.35%"></i></span><span class="v">1.6 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 4.46 ms
-p95 4.95 ms
-Peak memory 49.6 MiB
-892 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:90.10%;background:var(--c2)"></i><i class="w" style="left:90.10%;width:9.90%"></i></span><span class="v">4.46 ms</span></div></section><section class="task"><h3><span>Load-8</span><small>Ichor 3.07× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 2.28 ms
-p95 2.96 ms
-Peak memory 11.5 MiB
-3,459 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:17.90%;background:var(--c1)"></i><i class="w" style="left:17.90%;width:5.34%"></i></span><span class="v">2.28 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 7.01 ms
-p95 12.7 ms
-Peak memory 69.8 MiB
-988 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:55.03%;background:var(--c2)"></i><i class="w" style="left:55.03%;width:44.97%"></i></span><span class="v">7.01 ms</span></div></section></div></div>
-<div data-for="memory" hidden><p class="soft">Peak resident memory. Lower is better. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Load-1</span><small>Ichor 4.24× less</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 0.98 ms
-p95 1.32 ms
-Peak memory 7.66 MiB
-954 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:23.60%;background:var(--c1)"></i></span><span class="v">7.66 MiB</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 4 ms
-p95 4.63 ms
-Peak memory 32.4 MiB
-246 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:100.00%;background:var(--c2)"></i></span><span class="v">32.4 MiB</span></div></section><section class="task"><h3><span>Load-4</span><small>Ichor 5.39× less</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 1.6 ms
-p95 3.1 ms
-Peak memory 9.2 MiB
-2,226 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:18.54%;background:var(--c1)"></i></span><span class="v">9.2 MiB</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 4.46 ms
-p95 4.95 ms
-Peak memory 49.6 MiB
-892 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:100.00%;background:var(--c2)"></i></span><span class="v">49.6 MiB</span></div></section><section class="task"><h3><span>Load-8</span><small>Ichor 6.08× less</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 2.28 ms
-p95 2.96 ms
-Peak memory 11.5 MiB
-3,459 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:16.45%;background:var(--c1)"></i></span><span class="v">11.5 MiB</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 7.01 ms
-p95 12.7 ms
-Peak memory 69.8 MiB
-988 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:100.00%;background:var(--c2)"></i></span><span class="v">69.8 MiB</span></div></section></div></div>
-<div data-for="rate" hidden><p class="soft">Pages per second. Higher is better. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Load-1</span><small>Ichor 3.88× more</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 0.98 ms
-p95 1.32 ms
-Peak memory 7.66 MiB
-954 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:100.00%;background:var(--c1)"></i></span><span class="v">954/s</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 4 ms
-p95 4.63 ms
-Peak memory 32.4 MiB
-246 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:25.77%;background:var(--c2)"></i></span><span class="v">246/s</span></div></section><section class="task"><h3><span>Load-4</span><small>Ichor 2.5× more</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 1.6 ms
-p95 3.1 ms
-Peak memory 9.2 MiB
-2,226 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:100.00%;background:var(--c1)"></i></span><span class="v">2,226/s</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 4.46 ms
-p95 4.95 ms
-Peak memory 49.6 MiB
-892 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:40.07%;background:var(--c2)"></i></span><span class="v">892/s</span></div></section><section class="task"><h3><span>Load-8</span><small>Ichor 3.5× more</small></h3><div class="r" tabindex="0" data-tip="Ichor
-70 of 70 attempts verified
-Median 2.28 ms
-p95 2.96 ms
-Peak memory 11.5 MiB
-3,459 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:100.00%;background:var(--c1)"></i></span><span class="v">3,459/s</span></div><div class="r" tabindex="0" data-tip="Obscura
-70 of 70 attempts verified
-Median 7.01 ms
-p95 12.7 ms
-Peak memory 69.8 MiB
-988 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:28.56%;background:var(--c2)"></i></span><span class="v">988/s</span></div></section></div></div>
-<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="LOAD data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th><th class="num">Memory, MiB</th><th class="num">Pages/s</th></tr></thead><tbody><tr><td>Load-1</td><td>Ichor</td><td class="num">70/70</td><td class="num">0.98</td><td class="num">1.32</td><td class="num">7.66</td><td class="num">954</td></tr><tr><td>Load-1</td><td>Obscura</td><td class="num">70/70</td><td class="num">4</td><td class="num">4.63</td><td class="num">32.4</td><td class="num">246</td></tr><tr><td>Load-4</td><td>Ichor</td><td class="num">70/70</td><td class="num">1.6</td><td class="num">3.1</td><td class="num">9.2</td><td class="num">2,226</td></tr><tr><td>Load-4</td><td>Obscura</td><td class="num">70/70</td><td class="num">4.46</td><td class="num">4.95</td><td class="num">49.6</td><td class="num">892</td></tr><tr><td>Load-8</td><td>Ichor</td><td class="num">70/70</td><td class="num">2.28</td><td class="num">2.96</td><td class="num">11.5</td><td class="num">3,459</td></tr><tr><td>Load-8</td><td>Obscura</td><td class="num">70/70</td><td class="num">7.01</td><td class="num">12.7</td><td class="num">69.8</td><td class="num">988</td></tr></tbody></table></div></div>
-<p class="soft">70 attempts per timed result. A batch navigates every open page once, at the same time, each to a URL never used before. Its latency runs from the first command until the last page passed its checks.</p>
-<details><summary>Notes and versions</summary><ul><li>Each page has its own CDP WebSocket. A client that puts all pages on one connection may see less concurrency.</li><li>Checks per page: HTTP 200, final URL, and exact outer HTML of an early and the last element. After the clock stops, every page is read again to catch content that changed or leaked between pages.</li><li>Odd pages go through a 302 redirect. Bodies are static HTML of about 3 to 14 KB with no scripts, styles or subresources, so this does not measure JavaScript or layout.</li><li>Any failure makes the speed and memory of that row null. samples_ms lists only batches that passed.</li><li>Each block has 2 checked warmup, 10 timed and 3 untimed memory batches. pages_per_second is correct pages over the summed time of timed batches.</li><li>RSS is sampled with ps every 50 ms over the engine&#39;s process tree, so short peaks can be missed and memory shared between processes is counted once per process. Memory batches hold each response for 20 ms.</li><li>idle_rss_mib is the median over trials with the task&#39;s blank pages open. peak_rss_mib is the highest sample of any trial.</li><li>peak_server_inflight is the most requests the fixture held at once during memory batches. A value below the page count means the engine did not load all pages in parallel.</li><li>The fixture server and the CDP client share one Node process, which adds the same kind of overhead to both engines.</li><li>Host: darwin arm64, 12 CPUs, load average 10.5 at start.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 a23e24ac21ca)</li><li>Node: 22.23.3</li></ul></details>
-</div>
-<div class="panel" role="tabpanel" id="panel-2" aria-labelledby="tab-2" hidden>
-<div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div>
-<div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
-<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Dom-mutation</span><small>Obscura 4.26× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 3.44 ms
+p95 3.67 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:93.62%;background:var(--c2)"></i><i class="w" style="left:93.62%;width:6.38%"></i></span><span class="v">3.44 ms</span></div></section></div></div>
+<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Static CDP data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Cold start to first page</td><td>Ichor</td><td class="num">7/7</td><td class="num">5.31</td><td class="num">6.41</td></tr><tr><td>Cold start to first page</td><td>Obscura</td><td class="num">7/7</td><td class="num">18.3</td><td class="num">19.5</td></tr><tr><td>Warm load + DOM read</td><td>Ichor</td><td class="num">7/7</td><td class="num">0.65</td><td class="num">0.7</td></tr><tr><td>Warm load + DOM read</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.52</td><td class="num">4.07</td></tr><tr><td>Inline script DOM changes</td><td>Ichor<small>Runtime.evaluate: page JavaScript is not supported</small></td><td class="num">0/2</td><td class="num">–</td><td class="num">–</td></tr><tr><td>Inline script DOM changes</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.43</td><td class="num">3.59</td></tr><tr><td>Network script + fetch JSON</td><td>Ichor<small>Runtime.evaluate: page JavaScript is not supported</small></td><td class="num">0/2</td><td class="num">–</td><td class="num">–</td></tr><tr><td>Network script + fetch JSON</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.6</td><td class="num">3.73</td></tr><tr><td>Form fill + click</td><td>Ichor<small>Runtime.evaluate: page JavaScript is not supported</small></td><td class="num">0/2</td><td class="num">–</td><td class="num">–</td></tr><tr><td>Form fill + click</td><td>Obscura</td><td class="num">7/7</td><td class="num">5.68</td><td class="num">5.82</td></tr><tr><td>Load + PNG screenshot</td><td>Ichor</td><td class="num">7/7</td><td class="num">0.81</td><td class="num">0.96</td></tr><tr><td>Load + PNG screenshot</td><td>Obscura</td><td class="num">7/7</td><td class="num">3.44</td><td class="num">3.67</td></tr></tbody></table></div></div>
+<p class="soft">Uses Ichor’s default CDP server, which does not run page scripts. 7 attempts per timed result. With fewer than 20, p95 is close to the slowest one. Both browsers get the same Chrome DevTools Protocol commands over a WebSocket, with a 320x200 page.</p>
+<details><summary>Notes and versions</summary><ul><li>One browser runs at a time. Each task starts it with an empty home folder and stops it fully before the other one starts. The browser that goes first alternates between tasks.</li><li>Cold samples start a new process and end when an element of its first page has been read. Startup is polled every 2 ms. Stopping is not timed.</li><li>Warm samples reuse one process and page. A browser that fails is restarted, untimed.</li><li>Each task has one unmeasured warmup. Checking a result is not timed.</li><li>The DOM read needs no page JavaScript. The script and form tasks do, so a browser without it fails them.</li><li>Limits: 3000 ms per command, 5000 ms per warm sample, 8000 ms per cold sample.</li><li>One failure sets median_ms and p95_ms to null. samples_ms holds passing samples only. After 2 failures the remaining runs are skipped and counted in skipped_runs.</li><li>Obscura gets --quiet, so neither browser spends time on logs. Both get --allow-private-network, which loopback pages need.</li><li>Ichor is the static build, which runs no page scripts.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 d667ef54f3ef)</li><li>node: v22.23.3</li><li>system: darwin 27.2.0 arm64</li><li>cpu: Apple M2 Max x12</li></ul></details></div>
+<div class="panel" role="tabpanel" id="panel-3" aria-labelledby="tab-3" hidden><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Dom-mutation</span><small>About equal</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 55.5 ms
-p95 56.5 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:98.20%;background:var(--c1)"></i><i class="w" style="left:98.20%;width:1.80%"></i></span><span class="v">55.5 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 12.3 ms
+p95 13.1 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:86.14%;background:var(--c1)"></i><i class="w" style="left:86.14%;width:5.18%"></i></span><span class="v">12.3 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 13 ms
-p95 13.5 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:23.08%;background:var(--c2)"></i><i class="w" style="left:23.08%;width:0.80%"></i></span><span class="v">13 ms</span></div></section><section class="task"><h3><span>Click-app</span><small>Obscura 4.46× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-7 of 7 attempts verified
-Median 52.2 ms
-p95 54.6 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:95.60%;background:var(--c1)"></i><i class="w" style="left:95.60%;width:4.40%"></i></span><span class="v">52.2 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-7 of 7 attempts verified
-Median 11.7 ms
-p95 12.4 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:21.41%;background:var(--c2)"></i><i class="w" style="left:21.41%;width:1.37%"></i></span><span class="v">11.7 ms</span></div></section><section class="task"><h3><span>Timers-promises</span><small>Obscura 2.37× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-7 of 7 attempts verified
-Median 51.8 ms
-p95 52.3 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:99.04%;background:var(--c1)"></i><i class="w" style="left:99.04%;width:0.96%"></i></span><span class="v">51.8 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-7 of 7 attempts verified
-Median 21.8 ms
-p95 22.4 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:41.72%;background:var(--c2)"></i><i class="w" style="left:41.72%;width:1.05%"></i></span><span class="v">21.8 ms</span></div></section><section class="task"><h3><span>Local-storage</span><small>Obscura 5.06× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-7 of 7 attempts verified
-Median 51.1 ms
-p95 52.2 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:97.82%;background:var(--c1)"></i><i class="w" style="left:97.82%;width:2.18%"></i></span><span class="v">51.1 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-7 of 7 attempts verified
-Median 10.1 ms
-p95 11.2 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:19.35%;background:var(--c2)"></i><i class="w" style="left:19.35%;width:2.07%"></i></span><span class="v">10.1 ms</span></div></section><section class="task"><h3><span>Large-filter</span><small>Obscura 3.17× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-7 of 7 attempts verified
-Median 160 ms
-p95 170 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:94.24%;background:var(--c1)"></i><i class="w" style="left:94.24%;width:5.76%"></i></span><span class="v">160 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-7 of 7 attempts verified
-Median 50.5 ms
-p95 72.5 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:29.72%;background:var(--c2)"></i><i class="w" style="left:29.72%;width:12.95%"></i></span><span class="v">50.5 ms</span></div></section></div></div>
-<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Runtime data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Dom-mutation</td><td>Ichor</td><td class="num">7/7</td><td class="num">55.5</td><td class="num">56.5</td></tr><tr><td>Dom-mutation</td><td>Obscura</td><td class="num">7/7</td><td class="num">13</td><td class="num">13.5</td></tr><tr><td>Click-app</td><td>Ichor</td><td class="num">7/7</td><td class="num">52.2</td><td class="num">54.6</td></tr><tr><td>Click-app</td><td>Obscura</td><td class="num">7/7</td><td class="num">11.7</td><td class="num">12.4</td></tr><tr><td>Timers-promises</td><td>Ichor</td><td class="num">7/7</td><td class="num">51.8</td><td class="num">52.3</td></tr><tr><td>Timers-promises</td><td>Obscura</td><td class="num">7/7</td><td class="num">21.8</td><td class="num">22.4</td></tr><tr><td>Local-storage</td><td>Ichor</td><td class="num">7/7</td><td class="num">51.1</td><td class="num">52.2</td></tr><tr><td>Local-storage</td><td>Obscura</td><td class="num">7/7</td><td class="num">10.1</td><td class="num">11.2</td></tr><tr><td>Large-filter</td><td>Ichor</td><td class="num">7/7</td><td class="num">160</td><td class="num">170</td></tr><tr><td>Large-filter</td><td>Obscura</td><td class="num">7/7</td><td class="num">50.5</td><td class="num">72.5</td></tr></tbody></table></div></div>
-<p class="soft">7 attempts per timed result. With fewer than 20, p95 is close to the slowest one. Each sample is a cold process, timed from spawn to its last byte of output. exit_median_ms also covers shutdown.</p>
-<details><summary>Notes and versions</summary><ul><li>Both engines get the same page bytes and expression with nothing on the network. Obscura opens a file URL, Ichor reads stdin.</li><li>Every sample gets an empty home folder, different page values and a 10 s limit. Processes never overlap. Engine order alternates. One warm-up per row is discarded.</li><li>Timer clocks differ. Ichor skips timer delays on a virtual clock, so it never waits out the 10 ms timer in timers-promises. Obscura may.</li><li>Clicks are DOM events sent by script, not real mouse input.</li><li>Ichor is the opt-in V8 build for trusted pages. The default Ichor build does not run JavaScript.</li><li>If any attempt fails, median_ms and p95_ms are null. samples_ms holds passing samples only.</li><li>obscura: obscura 0.3.0</li><li>obscura_sha256: ac4e36617fdf</li><li>ichor: 0.1.0</li><li>ichor_sha256: 7fbcd38d7bbb</li><li>node: v22.23.3</li><li>os: Darwin 27.2.0 arm64</li><li>cpu: Apple M2 Max</li></ul></details>
-</div>
-<div class="panel" role="tabpanel" id="panel-3" aria-labelledby="tab-3" hidden>
-<div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div>
-<div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
-<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Redirect-cookie</span><small>Ichor 2.08× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-7 of 7 attempts verified
-Median 4.54 ms
-p95 5.74 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:39.16%;background:var(--c1)"></i><i class="w" style="left:39.16%;width:10.41%"></i></span><span class="v">4.54 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
-7 of 7 attempts verified
-Median 9.41 ms
-p95 11.6 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:81.28%;background:var(--c2)"></i><i class="w" style="left:81.28%;width:18.72%"></i></span><span class="v">9.41 ms</span></div></section><section class="task"><h3><span>Gzip-html</span><small>Ichor 2.21× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
-7 of 7 attempts verified
-Median 4.82 ms
-p95 9.3 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:37.47%;background:var(--c1)"></i><i class="w" style="left:37.47%;width:34.87%"></i></span><span class="v">4.82 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 12.9 ms
+p95 14.3 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:90.27%;background:var(--c2)"></i><i class="w" style="left:90.27%;width:9.73%"></i></span><span class="v">12.9 ms</span></div></section><section class="task"><h3><span>Click-app</span><small>About equal</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
 Median 10.7 ms
-p95 12.9 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:82.88%;background:var(--c2)"></i><i class="w" style="left:82.88%;width:17.12%"></i></span><span class="v">10.7 ms</span></div></section><section class="task"><h3><span>Slow-chunked</span><small>About equal</small></h3><div class="r" tabindex="0" data-tip="Ichor
+p95 10.9 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:92.07%;background:var(--c1)"></i><i class="w" style="left:92.07%;width:1.72%"></i></span><span class="v">10.7 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 277 ms
-p95 278 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:97.82%;background:var(--c1)"></i><i class="w" style="left:97.82%;width:0.46%"></i></span><span class="v">277 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 11 ms
+p95 11.6 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:94.91%;background:var(--c2)"></i><i class="w" style="left:94.91%;width:5.09%"></i></span><span class="v">11 ms</span></div></section><section class="task"><h3><span>Timers-promises</span><small>Ichor 2.2× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 281 ms
-p95 283 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:99.54%;background:var(--c2)"></i><i class="w" style="left:99.54%;width:0.46%"></i></span><span class="v">281 ms</span></div></section><section class="task"><h3><span>Json-api</span><small>Ichor 2.29× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 9.73 ms
+p95 10.5 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:43.19%;background:var(--c1)"></i><i class="w" style="left:43.19%;width:3.55%"></i></span><span class="v">9.73 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 4.29 ms
-p95 7.53 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:21.31%;background:var(--c1)"></i><i class="w" style="left:21.31%;width:16.06%"></i></span><span class="v">4.29 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 21.5 ms
+p95 22.5 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:95.43%;background:var(--c2)"></i><i class="w" style="left:95.43%;width:4.57%"></i></span><span class="v">21.5 ms</span></div></section><section class="task"><h3><span>Local-storage</span><small>Ichor 1.08× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 9.85 ms
-p95 20.1 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:48.89%;background:var(--c2)"></i><i class="w" style="left:48.89%;width:51.11%"></i></span><span class="v">9.85 ms</span></div></section><section class="task"><h3><span>Binary-download</span><small>Ichor 1.12× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+Median 9.31 ms
+p95 10.2 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:88.41%;background:var(--c1)"></i><i class="w" style="left:88.41%;width:8.26%"></i></span><span class="v">9.31 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
 7 of 7 attempts verified
-Median 11.3 ms
-p95 13.5 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:56.91%;background:var(--c1)"></i><i class="w" style="left:56.91%;width:11.50%"></i></span><span class="v">11.3 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+Median 10.1 ms
+p95 10.5 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:96.11%;background:var(--c2)"></i><i class="w" style="left:96.11%;width:3.89%"></i></span><span class="v">10.1 ms</span></div></section><section class="task"><h3><span>Large-filter</span><small>Obscura 1.08× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
 7 of 7 attempts verified
-Median 12.6 ms
-p95 19.8 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:63.81%;background:var(--c2)"></i><i class="w" style="left:63.81%;width:36.19%"></i></span><span class="v">12.6 ms</span></div></section></div></div>
-<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="HTTP data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Redirect-cookie</td><td>Ichor</td><td class="num">7/7</td><td class="num">4.54</td><td class="num">5.74</td></tr><tr><td>Redirect-cookie</td><td>Obscura</td><td class="num">7/7</td><td class="num">9.41</td><td class="num">11.6</td></tr><tr><td>Gzip-html</td><td>Ichor</td><td class="num">7/7</td><td class="num">4.82</td><td class="num">9.3</td></tr><tr><td>Gzip-html</td><td>Obscura</td><td class="num">7/7</td><td class="num">10.7</td><td class="num">12.9</td></tr><tr><td>Slow-chunked</td><td>Ichor</td><td class="num">7/7</td><td class="num">277</td><td class="num">278</td></tr><tr><td>Slow-chunked</td><td>Obscura</td><td class="num">7/7</td><td class="num">281</td><td class="num">283</td></tr><tr><td>Json-api</td><td>Ichor</td><td class="num">7/7</td><td class="num">4.29</td><td class="num">7.53</td></tr><tr><td>Json-api</td><td>Obscura</td><td class="num">7/7</td><td class="num">9.85</td><td class="num">20.1</td></tr><tr><td>Binary-download</td><td>Ichor</td><td class="num">7/7</td><td class="num">11.3</td><td class="num">13.5</td></tr><tr><td>Binary-download</td><td>Obscura</td><td class="num">7/7</td><td class="num">12.6</td><td class="num">19.8</td></tr></tbody></table></div></div>
+Median 54.9 ms
+p95 55.9 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:98.16%;background:var(--c1)"></i><i class="w" style="left:98.16%;width:1.84%"></i></span><span class="v">54.9 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 50.6 ms
+p95 52 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:90.40%;background:var(--c2)"></i><i class="w" style="left:90.40%;width:2.54%"></i></span><span class="v">50.6 ms</span></div></section></div></div>
+<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Local JS data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Dom-mutation</td><td>Ichor</td><td class="num">7/7</td><td class="num">12.3</td><td class="num">13.1</td></tr><tr><td>Dom-mutation</td><td>Obscura</td><td class="num">7/7</td><td class="num">12.9</td><td class="num">14.3</td></tr><tr><td>Click-app</td><td>Ichor</td><td class="num">7/7</td><td class="num">10.7</td><td class="num">10.9</td></tr><tr><td>Click-app</td><td>Obscura</td><td class="num">7/7</td><td class="num">11</td><td class="num">11.6</td></tr><tr><td>Timers-promises</td><td>Ichor</td><td class="num">7/7</td><td class="num">9.73</td><td class="num">10.5</td></tr><tr><td>Timers-promises</td><td>Obscura</td><td class="num">7/7</td><td class="num">21.5</td><td class="num">22.5</td></tr><tr><td>Local-storage</td><td>Ichor</td><td class="num">7/7</td><td class="num">9.31</td><td class="num">10.2</td></tr><tr><td>Local-storage</td><td>Obscura</td><td class="num">7/7</td><td class="num">10.1</td><td class="num">10.5</td></tr><tr><td>Large-filter</td><td>Ichor</td><td class="num">7/7</td><td class="num">54.9</td><td class="num">55.9</td></tr><tr><td>Large-filter</td><td>Obscura</td><td class="num">7/7</td><td class="num">50.6</td><td class="num">52</td></tr></tbody></table></div></div>
+<p class="soft">Uses Ichor’s opt-in V8 build on trusted local pages. 7 attempts per timed result. With fewer than 20, p95 is close to the slowest one. Each sample is a cold process, timed from spawn to its last byte of output. exit_median_ms also covers shutdown.</p>
+<details><summary>Notes and versions</summary><ul><li>Both engines get the same page bytes and expression with nothing on the network. Obscura opens a file URL, Ichor reads stdin.</li><li>Every sample gets an empty home folder, different page values and a 10 s limit. Processes never overlap. Engine order alternates. One warm-up per row is discarded.</li><li>Timer clocks differ. Ichor skips timer delays on a virtual clock, so it never waits out the 10 ms timer in timers-promises. Obscura may.</li><li>Clicks are DOM events sent by script, not real mouse input.</li><li>Ichor is the opt-in V8 build for trusted pages. The default Ichor build does not run JavaScript.</li><li>If any attempt fails, median_ms and p95_ms are null. samples_ms holds passing samples only.</li><li>obscura: obscura 0.3.0</li><li>obscura_sha256: ac4e36617fdf</li><li>ichor: 0.1.0</li><li>ichor_sha256: 10452a720a0a</li><li>node: v22.23.3</li><li>os: Darwin 27.2.0 arm64</li><li>cpu: Apple M2 Max</li></ul></details></div>
+<div class="panel" role="tabpanel" id="panel-4" aria-labelledby="tab-4" hidden><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Redirect-cookie</span><small>Ichor 2.31× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 3.79 ms
+p95 3.97 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:40.47%;background:var(--c1)"></i><i class="w" style="left:40.47%;width:1.91%"></i></span><span class="v">3.79 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 8.79 ms
+p95 9.37 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:93.78%;background:var(--c2)"></i><i class="w" style="left:93.78%;width:6.22%"></i></span><span class="v">8.79 ms</span></div></section><section class="task"><h3><span>Gzip-html</span><small>Ichor 2.07× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 4.77 ms
+p95 5 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:46.08%;background:var(--c1)"></i><i class="w" style="left:46.08%;width:2.22%"></i></span><span class="v">4.77 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 9.91 ms
+p95 10.4 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:95.66%;background:var(--c2)"></i><i class="w" style="left:95.66%;width:4.34%"></i></span><span class="v">9.91 ms</span></div></section><section class="task"><h3><span>Slow-chunked</span><small>About equal</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 279 ms
+p95 281 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:97.64%;background:var(--c1)"></i><i class="w" style="left:97.64%;width:0.50%"></i></span><span class="v">279 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 285 ms
+p95 286 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:99.79%;background:var(--c2)"></i><i class="w" style="left:99.79%;width:0.21%"></i></span><span class="v">285 ms</span></div></section><section class="task"><h3><span>Json-api</span><small>Ichor 2.37× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 4.16 ms
+p95 5.09 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:39.03%;background:var(--c1)"></i><i class="w" style="left:39.03%;width:8.74%"></i></span><span class="v">4.16 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 9.88 ms
+p95 10.6 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:92.80%;background:var(--c2)"></i><i class="w" style="left:92.80%;width:7.20%"></i></span><span class="v">9.88 ms</span></div></section><section class="task"><h3><span>Binary-download</span><small>Ichor 1.08× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 10.5 ms
+p95 11.8 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:81.26%;background:var(--c1)"></i><i class="w" style="left:81.26%;width:10.18%"></i></span><span class="v">10.5 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 11.4 ms
+p95 12.9 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:87.97%;background:var(--c2)"></i><i class="w" style="left:87.97%;width:12.03%"></i></span><span class="v">11.4 ms</span></div></section></div></div>
+<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="HTTP data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Redirect-cookie</td><td>Ichor</td><td class="num">7/7</td><td class="num">3.79</td><td class="num">3.97</td></tr><tr><td>Redirect-cookie</td><td>Obscura</td><td class="num">7/7</td><td class="num">8.79</td><td class="num">9.37</td></tr><tr><td>Gzip-html</td><td>Ichor</td><td class="num">7/7</td><td class="num">4.77</td><td class="num">5</td></tr><tr><td>Gzip-html</td><td>Obscura</td><td class="num">7/7</td><td class="num">9.91</td><td class="num">10.4</td></tr><tr><td>Slow-chunked</td><td>Ichor</td><td class="num">7/7</td><td class="num">279</td><td class="num">281</td></tr><tr><td>Slow-chunked</td><td>Obscura</td><td class="num">7/7</td><td class="num">285</td><td class="num">286</td></tr><tr><td>Json-api</td><td>Ichor</td><td class="num">7/7</td><td class="num">4.16</td><td class="num">5.09</td></tr><tr><td>Json-api</td><td>Obscura</td><td class="num">7/7</td><td class="num">9.88</td><td class="num">10.6</td></tr><tr><td>Binary-download</td><td>Ichor</td><td class="num">7/7</td><td class="num">10.5</td><td class="num">11.8</td></tr><tr><td>Binary-download</td><td>Obscura</td><td class="num">7/7</td><td class="num">11.4</td><td class="num">12.9</td></tr></tbody></table></div></div>
 <p class="soft">7 attempts per timed result. With fewer than 20, p95 is close to the slowest one. Each sample is a fresh process, timed from launch to exit with the body verified. Only one engine process runs at a time.</p>
-<details><summary>Notes and versions</summary><ul><li>Both engines act as plain HTTP clients here. This does not measure page rendering or JavaScript.</li><li>Loopback HTTP/1.1 only: no DNS, TLS or real network delay. Each sample has its own empty HOME and TMPDIR.</li><li>Both engines get a 10 s limit, and the harness stops it after 12 s. Engines may apply their limit per request or in total.</li><li>A row stops early after a hang. One untimed warmup per row, then the task and engine order rotates each trial. Any failure, warmup included, withholds median and p95.</li><li>samples_ms lists passing attempts only. p95 is the nearest rank, so with under 20 runs it is the slowest sample.</li><li>redirect-cookie: 3 requests: two 302s set, replace and path-scope cookies, and the last page needs exactly the right ones.</li><li>gzip-html: about 1 MB of HTML sent as gzip.</li><li>slow-chunked: 10 chunks sent 30 ms apart, so no result can be faster than 270 ms.</li><li>json-api: 5,000 JSON records.</li><li>binary-download: 5 MiB of random bytes.</li><li>Ichor: 0.1.0 (sha256 a23e24ac21ca)</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Node: 22.23.3</li><li>system: darwin 27.2.0 arm64, Apple M2 Max</li></ul></details>
-</div>
+<details><summary>Notes and versions</summary><ul><li>Both engines act as plain HTTP clients here. This does not measure page rendering or JavaScript.</li><li>Loopback HTTP/1.1 only: no DNS, TLS or real network delay. Each sample has its own empty HOME and TMPDIR.</li><li>Both engines get a 10 s limit, and the harness stops it after 12 s. Engines may apply their limit per request or in total.</li><li>A row stops early after a hang. One untimed warmup per row, then the task and engine order rotates each trial. Any failure, warmup included, withholds median and p95.</li><li>samples_ms lists passing attempts only. p95 is the nearest rank, so with under 20 runs it is the slowest sample.</li><li>redirect-cookie: 3 requests: two 302s set, replace and path-scope cookies, and the last page needs exactly the right ones.</li><li>gzip-html: about 1 MB of HTML sent as gzip.</li><li>slow-chunked: 10 chunks sent 30 ms apart, so no result can be faster than 270 ms.</li><li>json-api: 5,000 JSON records.</li><li>binary-download: 5 MiB of random bytes.</li><li>Ichor: 0.1.0 (sha256 d667ef54f3ef)</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Node: 22.23.3</li><li>system: darwin 27.2.0 arm64, Apple M2 Max</li></ul></details></div>
+<div class="panel" role="tabpanel" id="panel-5" aria-labelledby="tab-5" hidden><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Cold first answer</span><small>Ichor 2.87× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 18.7 ms
+p95 19.1 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:32.82%;background:var(--c1)"></i><i class="w" style="left:32.82%;width:0.65%"></i></span><span class="v">18.7 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 53.8 ms
+p95 57 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:94.33%;background:var(--c2)"></i><i class="w" style="left:94.33%;width:5.67%"></i></span><span class="v">53.8 ms</span></div></section><section class="task"><h3><span>Warm count</span><small>Ichor 9.28× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+42 of 42 attempts verified
+Median 0.09 ms
+p95 0.4 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:6.84%;background:var(--c1)"></i><i class="w" style="left:6.84%;width:23.29%"></i></span><span class="v">0.09 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+42 of 42 attempts verified
+Median 0.85 ms
+p95 1.33 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:63.49%;background:var(--c2)"></i><i class="w" style="left:63.49%;width:36.51%"></i></span><span class="v">0.85 ms</span></div></section><section class="task"><h3><span>Warm attribute</span><small>Ichor 2.92× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.34 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:8.28%;background:var(--c1)"></i><i class="w" style="left:8.28%;width:91.72%"></i></span><span class="v">0.03 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+42 of 42 attempts verified
+Median 0.08 ms
+p95 0.28 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:24.26%;background:var(--c2)"></i><i class="w" style="left:24.26%;width:57.40%"></i></span><span class="v">0.08 ms</span></div></section><section class="task"><h3><span>Warm title</span><small>Ichor 33× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.04 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:1.56%;background:var(--c1)"></i><i class="w" style="left:1.56%;width:0.89%"></i></span><span class="v">0.03 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+42 of 42 attempts verified
+Median 0.93 ms
+p95 1.8 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:51.53%;background:var(--c2)"></i><i class="w" style="left:51.53%;width:48.47%"></i></span><span class="v">0.93 ms</span></div></section><section class="task"><h3><span>Warm complex</span><small>Ichor 28.3× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.26 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:0.73%;background:var(--c1)"></i><i class="w" style="left:0.73%;width:2.44%"></i></span><span class="v">0.06 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+42 of 42 attempts verified
+Median 1.7 ms
+p95 8.24 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:20.66%;background:var(--c2)"></i><i class="w" style="left:20.66%;width:79.34%"></i></span><span class="v">1.7 ms</span></div></section><section class="task"><h3><span>Whole session</span><small>Ichor 3.82× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+7 of 7 attempts verified
+Median 20.8 ms
+p95 21.3 ms"><span class="n">Ichor</span><span class="t"><i class="b" style="width:24.65%;background:var(--c1)"></i><i class="w" style="left:24.65%;width:0.61%"></i></span><span class="v">20.8 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+7 of 7 attempts verified
+Median 79.7 ms
+p95 84.5 ms"><span class="n">Obscura</span><span class="t"><i class="b" style="width:94.31%;background:var(--c2)"></i><i class="w" style="left:94.31%;width:5.69%"></i></span><span class="v">79.7 ms</span></div></section></div></div>
+<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Queries data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th></tr></thead><tbody><tr><td>Cold first answer</td><td>Ichor</td><td class="num">7/7</td><td class="num">18.7</td><td class="num">19.1</td></tr><tr><td>Cold first answer</td><td>Obscura</td><td class="num">7/7</td><td class="num">53.8</td><td class="num">57</td></tr><tr><td>Warm count</td><td>Ichor</td><td class="num">42/42</td><td class="num">0.09</td><td class="num">0.4</td></tr><tr><td>Warm count</td><td>Obscura</td><td class="num">42/42</td><td class="num">0.85</td><td class="num">1.33</td></tr><tr><td>Warm attribute</td><td>Ichor</td><td class="num">42/42</td><td class="num">0.03</td><td class="num">0.34</td></tr><tr><td>Warm attribute</td><td>Obscura</td><td class="num">42/42</td><td class="num">0.08</td><td class="num">0.28</td></tr><tr><td>Warm title</td><td>Ichor</td><td class="num">42/42</td><td class="num">0.03</td><td class="num">0.04</td></tr><tr><td>Warm title</td><td>Obscura</td><td class="num">42/42</td><td class="num">0.93</td><td class="num">1.8</td></tr><tr><td>Warm complex</td><td>Ichor</td><td class="num">42/42</td><td class="num">0.06</td><td class="num">0.26</td></tr><tr><td>Warm complex</td><td>Obscura</td><td class="num">42/42</td><td class="num">1.7</td><td class="num">8.24</td></tr><tr><td>Whole session</td><td>Ichor</td><td class="num">7/7</td><td class="num">20.8</td><td class="num">21.3</td></tr><tr><td>Whole session</td><td>Obscura</td><td class="num">7/7</td><td class="num">79.7</td><td class="num">84.5</td></tr></tbody></table></div></div>
+<p class="soft">7 to 42 attempts per timed result. With fewer than 20, p95 is close to the slowest one. 6000 records per page, at most 1.28 MB of HTML.</p>
+<details><summary>Notes and versions</summary><ul><li>The page is a static catalog of records with random ids, titles and values. Every round has a new catalog and new questions. Both engines get the same ones in the same order.</li><li>cold_first_answer runs from just before the process is spawned to the first checked answer: startup, MCP handshake, navigation, page load and one count. It has one sample per round.</li><li>warm_ rows time one tools/call each on the page that is already loaded, from writing the request to parsing the reply. Startup and navigation are not in them.</li><li>whole_session runs from spawn to the last answer, so it includes cold_first_answer and every warm question. Use it when startup matters.</li><li>warm_count uses browser_count, warm_attribute browser_get_attribute, warm_title browser_extract. warm_complex mixes both tools over :not, child, sibling and :nth-child selectors and lists.</li><li>No selector repeats within a session and every session is a new process, so a cache of replies cannot help. Engines may keep the parsed page, which is part of what is measured.</li><li>Every reply is compared with an answer computed from the generated records. A wrong, malformed or missing reply makes the times of its row null. Questions left over when a session dies count as failed.</li><li>The page has no scripts or styles, so this does not measure JavaScript or layout.</li><li>Host: darwin arm64, 12 CPUs, load average 4.2 at start.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 d667ef54f3ef)</li><li>Node: 22.23.3</li></ul></details></div>
+<div class="panel" role="tabpanel" id="panel-6" aria-labelledby="tab-6" hidden><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="memory" aria-pressed="false">Memory</button><button type="button" data-view="rate" aria-pressed="false">Throughput</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time. Lower is better. The thin line reaches p95. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Load-1</span><small>Ichor 3.91× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 0.91 ms
+p95 1.28 ms
+Peak memory 7.42 MiB
+1,096 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:22.67%;background:var(--c1)"></i><i class="w" style="left:22.67%;width:9.15%"></i></span><span class="v">0.91 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 3.56 ms
+p95 4.01 ms
+Peak memory 31.2 MiB
+277 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:88.68%;background:var(--c2)"></i><i class="w" style="left:88.68%;width:11.32%"></i></span><span class="v">3.56 ms</span></div></section><section class="task"><h3><span>Load-4</span><small>Ichor 3.01× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 1.4 ms
+p95 1.9 ms
+Peak memory 9.25 MiB
+2,723 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:29.97%;background:var(--c1)"></i><i class="w" style="left:29.97%;width:10.57%"></i></span><span class="v">1.4 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 4.23 ms
+p95 4.69 ms
+Peak memory 47.7 MiB
+938 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:90.33%;background:var(--c2)"></i><i class="w" style="left:90.33%;width:9.67%"></i></span><span class="v">4.23 ms</span></div></section><section class="task"><h3><span>Load-8</span><small>Ichor 3.05× faster</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 2.09 ms
+p95 2.42 ms
+Peak memory 11.4 MiB
+3,778 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:31.16%;background:var(--c1)"></i><i class="w" style="left:31.16%;width:4.94%"></i></span><span class="v">2.09 ms</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 6.37 ms
+p95 6.71 ms
+Peak memory 67.6 MiB
+1,249 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:95.06%;background:var(--c2)"></i><i class="w" style="left:95.06%;width:4.94%"></i></span><span class="v">6.37 ms</span></div></section></div></div>
+<div data-for="memory" hidden><p class="soft">Peak resident memory. Lower is better. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Load-1</span><small>Ichor 4.19× less</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 0.91 ms
+p95 1.28 ms
+Peak memory 7.42 MiB
+1,096 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:23.81%;background:var(--c1)"></i></span><span class="v">7.42 MiB</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 3.56 ms
+p95 4.01 ms
+Peak memory 31.2 MiB
+277 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:100.00%;background:var(--c2)"></i></span><span class="v">31.2 MiB</span></div></section><section class="task"><h3><span>Load-4</span><small>Ichor 5.15× less</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 1.4 ms
+p95 1.9 ms
+Peak memory 9.25 MiB
+2,723 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:19.40%;background:var(--c1)"></i></span><span class="v">9.25 MiB</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 4.23 ms
+p95 4.69 ms
+Peak memory 47.7 MiB
+938 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:100.00%;background:var(--c2)"></i></span><span class="v">47.7 MiB</span></div></section><section class="task"><h3><span>Load-8</span><small>Ichor 5.94× less</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 2.09 ms
+p95 2.42 ms
+Peak memory 11.4 MiB
+3,778 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:16.83%;background:var(--c1)"></i></span><span class="v">11.4 MiB</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 6.37 ms
+p95 6.71 ms
+Peak memory 67.6 MiB
+1,249 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:100.00%;background:var(--c2)"></i></span><span class="v">67.6 MiB</span></div></section></div></div>
+<div data-for="rate" hidden><p class="soft">Pages per second. Higher is better. Bars are scaled within each task.</p><div class="page"><section class="task"><h3><span>Load-1</span><small>Ichor 3.96× more</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 0.91 ms
+p95 1.28 ms
+Peak memory 7.42 MiB
+1,096 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:100.00%;background:var(--c1)"></i></span><span class="v">1,096/s</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 3.56 ms
+p95 4.01 ms
+Peak memory 31.2 MiB
+277 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:25.23%;background:var(--c2)"></i></span><span class="v">277/s</span></div></section><section class="task"><h3><span>Load-4</span><small>Ichor 2.9× more</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 1.4 ms
+p95 1.9 ms
+Peak memory 9.25 MiB
+2,723 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:100.00%;background:var(--c1)"></i></span><span class="v">2,723/s</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 4.23 ms
+p95 4.69 ms
+Peak memory 47.7 MiB
+938 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:34.45%;background:var(--c2)"></i></span><span class="v">938/s</span></div></section><section class="task"><h3><span>Load-8</span><small>Ichor 3.02× more</small></h3><div class="r" tabindex="0" data-tip="Ichor
+70 of 70 attempts verified
+Median 2.09 ms
+p95 2.42 ms
+Peak memory 11.4 MiB
+3,778 pages per second"><span class="n">Ichor</span><span class="t"><i class="b" style="width:100.00%;background:var(--c1)"></i></span><span class="v">3,778/s</span></div><div class="r" tabindex="0" data-tip="Obscura
+70 of 70 attempts verified
+Median 6.37 ms
+p95 6.71 ms
+Peak memory 67.6 MiB
+1,249 pages per second"><span class="n">Obscura</span><span class="t"><i class="b" style="width:33.05%;background:var(--c2)"></i></span><span class="v">1,249/s</span></div></section></div></div>
+<div data-for="table" hidden><div class="scroll tall" tabindex="0" role="region" aria-label="Load data"><table><thead><tr><th>Task</th><th>Engine</th><th class="num">Verified</th><th class="num">Median, ms</th><th class="num">p95, ms</th><th class="num">Memory, MiB</th><th class="num">Pages/s</th></tr></thead><tbody><tr><td>Load-1</td><td>Ichor</td><td class="num">70/70</td><td class="num">0.91</td><td class="num">1.28</td><td class="num">7.42</td><td class="num">1,096</td></tr><tr><td>Load-1</td><td>Obscura</td><td class="num">70/70</td><td class="num">3.56</td><td class="num">4.01</td><td class="num">31.2</td><td class="num">277</td></tr><tr><td>Load-4</td><td>Ichor</td><td class="num">70/70</td><td class="num">1.4</td><td class="num">1.9</td><td class="num">9.25</td><td class="num">2,723</td></tr><tr><td>Load-4</td><td>Obscura</td><td class="num">70/70</td><td class="num">4.23</td><td class="num">4.69</td><td class="num">47.7</td><td class="num">938</td></tr><tr><td>Load-8</td><td>Ichor</td><td class="num">70/70</td><td class="num">2.09</td><td class="num">2.42</td><td class="num">11.4</td><td class="num">3,778</td></tr><tr><td>Load-8</td><td>Obscura</td><td class="num">70/70</td><td class="num">6.37</td><td class="num">6.71</td><td class="num">67.6</td><td class="num">1,249</td></tr></tbody></table></div></div>
+<p class="soft">70 attempts per timed result. A batch navigates every open page once, at the same time, each to a URL never used before. Its latency runs from the first command until the last page passed its checks.</p>
+<details><summary>Notes and versions</summary><ul><li>Each page has its own CDP WebSocket. A client that puts all pages on one connection may see less concurrency.</li><li>Checks per page: HTTP 200, final URL, and exact outer HTML of an early and the last element. After the clock stops, every page is read again to catch content that changed or leaked between pages.</li><li>Odd pages go through a 302 redirect. Bodies are static HTML of about 3 to 14 KB with no scripts, styles or subresources, so this does not measure JavaScript or layout.</li><li>Any failure makes the speed and memory of that row null. samples_ms lists only batches that passed.</li><li>Each block has 2 checked warmup, 10 timed and 3 untimed memory batches. pages_per_second is correct pages over the summed time of timed batches.</li><li>RSS is sampled with ps every 50 ms over the engine&#39;s process tree, so short peaks can be missed and memory shared between processes is counted once per process. Memory batches hold each response for 20 ms.</li><li>idle_rss_mib is the median over trials with the task&#39;s blank pages open. peak_rss_mib is the highest sample of any trial.</li><li>peak_server_inflight is the most requests the fixture held at once during memory batches. A value below the page count means the engine did not load all pages in parallel.</li><li>The fixture server and the CDP client share one Node process, which adds the same kind of overhead to both engines.</li><li>Host: darwin arm64, 12 CPUs, load average 4.2 at start.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 d667ef54f3ef)</li><li>Node: 22.23.3</li></ul></details></div>
 </main><div id="tip" aria-hidden="true" hidden></div><script>
+function order(a,b,down){if(a===''||b==='')return (a==='')-(b==='');return down?b-a:a-b}
+if(typeof document!=='undefined'){
 const $$=(q,e=document)=>[...e.querySelectorAll(q)],tip=document.getElementById('tip'),tabs=$$('[role=tab]');
 const hide=()=>{tip.hidden=true};
 function select(tab){hide();for(const t of tabs){const on=t===tab;t.setAttribute('aria-selected',on);t.tabIndex=on?0:-1;document.getElementById(t.getAttribute('aria-controls')).hidden=!on}}
@@ -277,7 +357,10 @@ for(const pager of $$('.pager')){const pages=$$('.page',pager.parentNode),steps=
 const show=()=>{hide();pages.forEach((p,i)=>{p.hidden=i!==at});pager.querySelector('span').textContent=at+1+' of '+pages.length;steps[0].disabled=!at;steps[1].disabled=at===pages.length-1};
 for(const b of steps)b.onclick=()=>{at+=+b.dataset.step;show()};show()}
 for(const r of $$('[data-tip]')){const show=()=>{tip.textContent=r.dataset.tip;tip.hidden=false;const a=r.getBoundingClientRect(),o=document.body.getBoundingClientRect();
-tip.style.left=Math.max(0,Math.min(a.left-o.left+60,o.width-tip.offsetWidth))+'px';
+tip.style.left=Math.max(0,Math.min(a.left-o.left+(r.closest('svg')?0:60),o.width-tip.offsetWidth))+'px';
 const below=a.bottom-o.top+4,above=a.top-o.top-tip.offsetHeight-4;tip.style.top=(below+tip.offsetHeight>o.height&&above>0?above:below)+'px'};
 r.onmouseenter=r.onfocus=r.onclick=show;r.onmouseleave=r.onblur=hide}
-document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()});</script></body></html>
+for(const b of $$('[data-sort]'))b.onclick=()=>{const th=b.parentNode,down=th.getAttribute('aria-sort')==='ascending',at=+b.dataset.sort,body=b.closest('table').tBodies[0];
+for(const x of $$('th',th.parentNode))x.setAttribute('aria-sort',x!==th?'none':down?'descending':'ascending');
+const key=r=>r.dataset.keys.split(',')[at];body.append(...[...body.rows].sort((a,b)=>order(key(a),key(b),down)))};
+document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()})}</script></body></html>

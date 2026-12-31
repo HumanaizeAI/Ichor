@@ -18,8 +18,8 @@ Status is as of 2026-12-31. The first set of parallel lanes was integrated in `9
 | Screenshots | PNG from CSS and `data:` images inside the page. CDP and WebDriver can capture them too. |
 | CDP and WebDriver | Loopback subsets, without scripts or input in the default build. Playwright's `connectOverCDP`, `newPage` and `goto` work for `http:` and `data:` URLs. `page.title()` fails because it needs scripts. |
 | V8 | A separate build for trusted scripts only, with no OS sandbox. It runs inline scripts in HTML from stdin, and live pages over CDP. TurboFan is off so that deadlines work, which can slow long scripts. It links Homebrew's `libnode`, or a pinned static V8 on Apple Silicon. Untested on Linux. |
-| Live pages | `serve --allow-private-network --trusted-origin http://127.0.0.1:PORT` in the V8 build. Script state and the DOM last between CDP commands. `Runtime.evaluate`, mouse moves and clicks, `Input.insertText`, classic external scripts and `fetch` work. Loading is limited to GET on the same origin, without redirects or cookies. Tests are in [tests/session.py](tests/session.py). |
-| Benchmarks | [Static pages](benchmarks/results/integrated.html) and [screenshots](benchmarks/results/render.json) on one busy macOS arm64 machine, and static pages on [hosted Linux x86-64](benchmarks/results/ubuntu-96d5e1d.json) |
+| Live pages | `serve --allow-private-network --trusted-origin http://127.0.0.1:PORT` in the V8 build. Script state and the DOM last between CDP commands. `Runtime.evaluate` with `awaitPromise` (10-second limit), mouse, wheel and key events, `Input.insertText`, classic external scripts and `fetch` work. Loading is limited to GET on the same origin, without redirects or cookies. Wheel events do not scroll. Tests are in [tests/session.py](tests/session.py). |
+| Benchmarks | [Static pages](benchmarks/results/integrated.html) and [screenshots](benchmarks/results/render.json) on one busy macOS arm64 machine, and static pages on [hosted Linux x86-64](benchmarks/results/ubuntu-96d5e1d.json). Charts for [queries](benchmarks/results/queries.html) at three page sizes and the [browser suites](benchmarks/results/browser.html). |
 
 On the three screenshot test pages, 0% (boxes), 0.5% (layout) and 2.8% (text) of pixels differ from
 Obscura's. Three small pages do not show general rendering parity. `tests/coverage.py` prints the current
@@ -29,9 +29,9 @@ count of advertised and matching features.
 
 1. Pages from the public web cannot run JavaScript, because there is no isolated process to run it in.
    Only one trusted loopback origin can.
-2. Live pages are partial. They have no key or wheel events, module scripts, XHR, POST, promise results or
-   functions called on remote objects. Timers run only during a command. WebDriver, MCP and the worker have
-   no live pages.
+2. Live pages are partial. They have no scrolling, editing commands, module scripts, XHR, POST, remote objects
+   or scripts in isolated worlds. Timers run only during a command or while a promise is awaited. WebDriver,
+   MCP and the worker have no live pages.
 3. HTML5 conformance is unmeasured beyond the recorded cases.
 4. Screenshots do not load linked stylesheets, images or fonts.
 5. There are no proxies, saved cookies or saved storage.
@@ -78,7 +78,7 @@ different files.
 | JavaScript core | Module scripts, timers that run between commands, observers |
 | Web APIs | Fetch beyond same-origin GET, XHR, Web Crypto, storage and IndexedDB, workers |
 | Live CLI | `--eval` on web pages, waits that follow scripts and network activity, adaptive settling |
-| CDP | One package per missing group of domains, remote objects and promise results, key and wheel input, child frames, file inputs, tokens, worker recycling, ready file |
+| CDP | One package per missing group of domains, remote objects and isolated worlds, scrolling and editing commands, child frames, file inputs, tokens, worker recycling, ready file |
 | Profiles | Saved cookies and localStorage, isolation between connections |
 | MCP | Live and input tools, access tokens, PDF |
 | Layout | Linked stylesheets, remaining CSS, scrolling, animation, DOM geometry |
@@ -217,11 +217,16 @@ make setup setup-oracle
 node benchmarks/queries.cjs --runs 7 --records 1000 --json benchmarks/results/queries-1000.json
 node benchmarks/queries.cjs --runs 7 --records 6000 --json benchmarks/results/queries-6000.json
 node benchmarks/queries.cjs --runs 7 --records 24000 --json benchmarks/results/queries-24000.json
+node benchmarks/report.cjs benchmarks/results/queries-{1000,6000,24000}.json > benchmarks/results/queries.html
 ```
 
 In the output, `cold_first_answer` is cold and the `warm_` rows are warm. `whole_session` includes both, so
-it is not a substitute for either. There are no current published numbers for these sizes yet. The
-[automation guide](benchmarks/automation.md) covers the other workloads.
+it is not a substitute for either. The [query chart](benchmarks/results/queries.html)
+shows the latest saved results and marks each one against the goal.
+
+`make bench-browser` runs six suites: static CDP, live CDP, local JavaScript, HTTP, queries and load. The
+[browser chart](benchmarks/results/browser.html) shows the suites saved in its last run. The
+[automation guide](benchmarks/automation.md) explains them.
 
 ## Evidence for full replacement
 

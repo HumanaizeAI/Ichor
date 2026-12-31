@@ -3,7 +3,7 @@
     "obscura": "obscura 0.3.0",
     "obscura_sha256": "ac4e36617fdf",
     "ichor": "0.1.0",
-    "ichor_sha256": "7fbcd38d7bbb",
+    "ichor_sha256": "10452a720a0a",
     "node": "v22.23.3",
     "os": "Darwin 27.2.0 arm64",
     "cpu": "Apple M2 Max"
@@ -23,130 +23,130 @@
       "engine": "Obscura",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 13.04,
-      "p95_ms": 13.49,
+      "median_ms": 12.9,
+      "p95_ms": 14.29,
       "samples_ms": [
-        12.85,
+        12.9,
         13.04,
-        13.49,
-        12.44,
-        13.23,
-        11.99,
-        13.36
+        12.57,
+        12.72,
+        13.4,
+        12.31,
+        14.29
       ],
       "errors": [],
-      "exit_median_ms": 14.04
+      "exit_median_ms": 14.05
     },
     {
       "task": "dom-mutation",
       "engine": "Ichor",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 55.49,
-      "p95_ms": 56.51,
+      "median_ms": 12.31,
+      "p95_ms": 13.05,
       "samples_ms": [
-        56.02,
-        56.51,
-        55.06,
-        55.67,
-        55.39,
-        55.49,
-        54.85
+        11.96,
+        12.86,
+        11.53,
+        12.48,
+        12.31,
+        12.09,
+        13.05
       ],
       "errors": [],
-      "exit_median_ms": 56.43
+      "exit_median_ms": 12.95
     },
     {
       "task": "click-app",
       "engine": "Obscura",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 11.68,
-      "p95_ms": 12.43,
+      "median_ms": 11.01,
+      "p95_ms": 11.6,
       "samples_ms": [
-        10.85,
-        11.72,
-        11.08,
-        12.43,
-        11.68,
-        12.29,
-        11.16
+        10.71,
+        11.54,
+        10.95,
+        11.18,
+        11.6,
+        11.01,
+        10.78
       ],
       "errors": [],
-      "exit_median_ms": 12.55
+      "exit_median_ms": 11.8
     },
     {
       "task": "click-app",
       "engine": "Ichor",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 52.15,
-      "p95_ms": 54.55,
+      "median_ms": 10.68,
+      "p95_ms": 10.88,
       "samples_ms": [
-        52.11,
-        51.68,
-        52.15,
-        51.99,
-        54.48,
-        54.27,
-        54.55
+        10.68,
+        10.88,
+        10.2,
+        10.14,
+        10.7,
+        9.91,
+        10.68
       ],
       "errors": [],
-      "exit_median_ms": 53.01
+      "exit_median_ms": 11.27
     },
     {
       "task": "timers-promises",
       "engine": "Obscura",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 21.81,
-      "p95_ms": 22.36,
+      "median_ms": 21.5,
+      "p95_ms": 22.53,
       "samples_ms": [
-        22.08,
-        21.78,
-        21.93,
-        21.41,
-        21.81,
-        21.28,
-        22.36
+        21.52,
+        19.98,
+        21.3,
+        21.36,
+        21.85,
+        21.5,
+        22.53
       ],
       "errors": [],
-      "exit_median_ms": 22.64
+      "exit_median_ms": 22.35
     },
     {
       "task": "timers-promises",
       "engine": "Ichor",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 51.78,
-      "p95_ms": 52.28,
+      "median_ms": 9.73,
+      "p95_ms": 10.53,
       "samples_ms": [
-        52.28,
-        52.27,
-        51.1,
-        51.78,
-        50.38,
-        51.89,
-        50.79
+        9.01,
+        10.43,
+        9.1,
+        10.04,
+        9.17,
+        10.53,
+        9.73
       ],
       "errors": [],
-      "exit_median_ms": 52.64
+      "exit_median_ms": 10.34
     },
     {
       "task": "local-storage",
       "engine": "Obscura",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 10.1,
-      "p95_ms": 11.18,
+      "median_ms": 10.12,
+      "p95_ms": 10.53,
       "samples_ms": [
-        10.1,
-        10.37,
-        9.86,
-        10.79,
-        9.68,
-        11.18,
-        9.89
+        10.33,
+        10.12,
+        10.11,
+        10.53,
+        10.44,
+        9.95,
+        10.06
       ],
       "errors": [],
       "exit_median_ms": 10.9
@@ -156,57 +156,57 @@
       "engine": "Ichor",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 51.06,
-      "p95_ms": 52.2,
+      "median_ms": 9.31,
+      "p95_ms": 10.18,
       "samples_ms": [
-        51.06,
-        50.67,
-        52.2,
-        51.54,
-        51.93,
-        50.74,
-        50.8
+        10.18,
+        9.14,
+        9.31,
+        9.1,
+        9.77,
+        9.05,
+        9.93
       ],
       "errors": [],
-      "exit_median_ms": 51.96
+      "exit_median_ms": 9.81
     },
     {
       "task": "large-filter",
       "engine": "Obscura",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 50.48,
-      "p95_ms": 72.47,
+      "median_ms": 50.56,
+      "p95_ms": 51.98,
       "samples_ms": [
-        50.48,
-        49.29,
-        72.47,
-        54.79,
-        51.94,
-        49.29,
-        50.45
+        50.51,
+        50.25,
+        50.61,
+        51.38,
+        50.56,
+        49.49,
+        51.98
       ],
       "errors": [],
-      "exit_median_ms": 52.83
+      "exit_median_ms": 52.7
     },
     {
       "task": "large-filter",
       "engine": "Ichor",
       "attempts": 7,
       "passed": 7,
-      "median_ms": 160.05,
-      "p95_ms": 169.84,
+      "median_ms": 54.9,
+      "p95_ms": 55.93,
       "samples_ms": [
-        161.31,
-        158.35,
-        161.75,
-        169.84,
-        160.05,
-        158.4,
-        158.38
+        54.9,
+        54.95,
+        53.37,
+        55.93,
+        54.79,
+        54.49,
+        55.83
       ],
       "errors": [],
-      "exit_median_ms": 161.88
+      "exit_median_ms": 55.95
     }
   ]
 }

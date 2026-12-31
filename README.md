@@ -177,8 +177,12 @@ Connect a CDP client to port 9222 and open `http://127.0.0.1:8000/`. The page ke
 DOM between commands until it navigates, reloads or closes. You can:
 
 - run code with `Runtime.evaluate`, and see its changes in later DOM reads and screenshots
-- send mouse moves and clicks with `Input.dispatchMouseEvent`
-- type into the focused field with `Input.insertText`
+- wait for a promise by setting `awaitPromise` in `Runtime.evaluate`
+- send mouse moves, clicks and wheel events with `Input.dispatchMouseEvent`
+- send keys with `Input.dispatchKeyEvent`, or insert text into the focused field with `Input.insertText`
+
+Wheel events reach the page's listeners but do not scroll. Keys fire their events, and text, Enter, Tab,
+Backspace and Delete also act on the focused element. Arrow keys do not move the caret.
 
 **What is trusted.** `--trusted-origin` accepts only `http://127.0.0.1:PORT`, and it needs
 `--allow-private-network`. `localhost`, HTTPS and other addresses are rejected. Pages from any other origin,
@@ -191,11 +195,13 @@ Redirects, other methods and cookies are not supported. Each file must be UTF-8 
 **What does not work yet:**
 
 - Module scripts, `XMLHttpRequest`, and form submission with POST
-- Key events, the mouse wheel, `awaitPromise`, and running functions with `Runtime.callFunctionOn`
+- Scrolling, and editing `commands` such as `selectAll` in key events
+- Running functions with `Runtime.callFunctionOn`, and running scripts in isolated worlds
 - Objects and arrays from `Runtime.evaluate`, unless you set `returnByValue`
-- Timers between commands. Those that are due run with the next command, so poll for delayed changes.
+- Timers between commands. Those that are due run with the next command, or while a promise is awaited.
 
-Each command, including its downloads, has 10 seconds. A page's heap limit is 128 MiB, and up to 64 pages can
+Each command, including its downloads, has 10 seconds. An awaited promise that has not settled after
+10 seconds returns an error. Other clients can use the page while it waits. A page's heap limit is 128 MiB, and up to 64 pages can
 be open. When a script changes the page, DOM node IDs change, so look elements up again.
 
 Both modes turn off V8's TurboFan compiler so that time limits can stop endless loops. This can make long
@@ -250,7 +256,8 @@ results checked to be equivalent. Cold and warm times are reported separately, e
 **Ichor does not meet this goal yet.** The [plan](PLAN.md#speed-goal) has the rules.
 
 To time repeated questions about pages of 1,000, 6,000 and 24,000 records, run these one at a time on an
-idle machine. They need Node 22 or later. There are no current published numbers for them yet.
+idle machine. They need Node 22 or later. The [query chart](benchmarks/results/queries.html) shows the latest
+saved results for all three sizes.
 
 ```sh
 make setup setup-oracle
@@ -258,12 +265,16 @@ make setup setup-oracle
 node benchmarks/queries.cjs --runs 7 --records 1000 --json benchmarks/results/queries-1000.json
 node benchmarks/queries.cjs --runs 7 --records 6000 --json benchmarks/results/queries-6000.json
 node benchmarks/queries.cjs --runs 7 --records 24000 --json benchmarks/results/queries-24000.json
+node benchmarks/report.cjs benchmarks/results/queries-{1000,6000,24000}.json > benchmarks/results/queries.html
 ```
 
-**Existing benchmarks:** see the [static page chart](benchmarks/results/integrated.html) and the
+`make bench-browser` runs six suites: static CDP, live CDP, local JavaScript, HTTP, queries and load. The
+[browser chart](benchmarks/results/browser.html) shows the suites saved in its last run.
+
+**Other benchmarks:** see the [static page chart](benchmarks/results/integrated.html) and the
 [screenshot data](benchmarks/results/render.json). Both were run on one busy Mac.
 The static cases also ran on [hosted Linux](benchmarks/results/ubuntu-96d5e1d.json). The guides for
 [static pages](benchmarks/README.md) and [screenshots](benchmarks/render.md) explain the limits. The
-[automation guide](benchmarks/automation.md) covers browser, load, runtime and HTTP benchmarks.
+[automation guide](benchmarks/automation.md) covers the six suites.
 
 Read [AGENTS.md](AGENTS.md) before changing code, and [PLAN.md](PLAN.md) for what comes next.

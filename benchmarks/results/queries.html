@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Query speed by page size</title><style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#191919,#efefef));--soft:var(--muted-foreground,light-dark(#666,#9c9c9c));
+--line:var(--border,light-dark(#e3e3e3,#383838));--fill:var(--muted,light-dark(#f1f1f1,#2a2a2a));--bad:var(--destructive,light-dark(#c62f30,#eb6263));
+--c1:var(--chart-1,light-dark(#257de0,#338ced));--c2:var(--chart-2,light-dark(#f47230,#e76624))}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;color:var(--ink);font:14px/1.4 var(--font-sans,system-ui,sans-serif);position:relative}
+main{max-width:960px;margin:auto}h1{font-size:18px;line-height:1.3;margin:0}h3{font-size:13px;margin:0 0 4px;overflow-wrap:anywhere}
+p{margin:6px 0}.soft,small{color:var(--soft);font-size:12px}small{display:block;font-weight:400}
+.scroll{overflow-x:auto}.tall{max-height:900px;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{text-align:left;vertical-align:top;padding:6px 10px 6px 0;border-bottom:1px solid var(--line)}
+thead th{color:var(--soft);font-weight:500}.num,.v,.over b{font-variant-numeric:tabular-nums}.num{text-align:right;white-space:nowrap}
+.over{margin-top:10px}.over b,.goal b{font-weight:600}.over th,.over td{padding-top:4px;padding-bottom:4px}
+.goal td{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.goal td:first-child{min-width:104px}.goal .nowrap{white-space:nowrap}
+.goal th{position:sticky;top:0;z-index:1;padding:0 8px 0 0;background:var(--background,Canvas)}.goal th button{padding:6px 0;font-size:12px;text-align:left}
+.goal [aria-sort=ascending] button,.goal [aria-sort=descending] button{color:var(--ink);font-weight:600}
+.goal [aria-sort=ascending] button::after{content:" ↑"}.goal [aria-sort=descending] button::after{content:" ↓"}
+.bad{color:var(--bad)}.good{color:var(--success,light-dark(#008a17,#0aac23))}.mute{color:var(--soft)}
+button{font:inherit;font-size:13px;color:var(--soft);background:none;border:0;padding:6px 10px;border-radius:6px;cursor:pointer}
+button:hover{color:var(--ink)}button:disabled{opacity:.4;cursor:default}:focus-visible{outline:2px solid var(--ring,var(--c1));outline-offset:1px}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin:14px 0 10px}
+.tabs [aria-selected=true]{color:var(--ink);background:var(--fill);font-weight:600}
+.bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px}
+.key{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px}.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+.views{display:flex;background:var(--fill);border-radius:8px;padding:2px}.views button{padding:4px 9px;font-size:12px}
+.views [aria-pressed=true]{color:var(--ink);font-weight:600;background:var(--background,light-dark(#fff,#191919))}
+.page{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:14px 28px;margin:10px 0}
+h3{display:flex;justify-content:space-between;gap:12px;align-items:baseline}h3 small{white-space:nowrap}
+.r{display:grid;grid-template-columns:52px minmax(0,1fr) 62px;gap:8px;align-items:center;min-height:21px;font-size:12px;border-radius:4px}
+.r:hover{background:var(--fill)}.n{color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.t{position:relative;height:12px;border-left:1px solid var(--soft)}.b{display:block;height:100%;min-width:1px;border-radius:0 4px 4px 0}
+.w{position:absolute;top:3px;height:6px;border-right:1px solid var(--ink);background:linear-gradient(var(--ink),var(--ink)) center/100% 1px no-repeat}
+.v{text-align:right;white-space:nowrap}
+.miss{grid-column:2/4;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+.miss b{color:var(--soft)}.miss b.bad{color:var(--bad)}
+.pager{display:flex;align-items:center;justify-content:center;gap:8px;font-size:12px}
+summary{cursor:pointer;font-size:12px;color:var(--soft)}details ul{margin:6px 0;padding-left:18px;font-size:12px;max-height:160px;overflow:auto;overflow-wrap:anywhere}
+.sweep{margin-top:14px}svg{display:block;width:100%;height:auto;overflow:visible}svg text{fill:var(--soft);font-size:11px;font-variant-numeric:tabular-nums}svg .end{fill:var(--ink)}
+svg path{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}svg .p95{stroke-width:1.5;opacity:.6}svg circle{stroke:var(--background,Canvas);stroke-width:1.5}
+.grid{stroke:var(--line)}.goalline{stroke:var(--soft);stroke-width:1.5;stroke-dasharray:6 4}.hit{fill:transparent}.hit:hover,.hit:focus{fill:var(--soft);fill-opacity:.1}
+#tip{position:absolute;z-index:1;pointer-events:none;white-space:pre-line;max-width:260px;padding:8px 10px;font-size:12px;border:1px solid var(--line);border-radius:6px;
+color:var(--popover-foreground,var(--ink));background:var(--popover,light-dark(#fff,#242424));box-shadow:0 4px 14px #0003;overflow-wrap:anywhere}
+#tip::first-line{font-weight:600}
+@media (max-width:480px){.over th,.over td,.goal td{padding-right:6px}.views button{padding:4px 7px}}</style></head>
+<body><main><h1>Query speed by page size</h1>
+<p class="soft">A result is measured only when every attempt was correct. Failed and unsupported tasks have no time and no ratio.</p>
+<p><b>Goal: Ichor at least 100× faster than Obscura.</b> 0 of 15 results reach it. The whole session is not counted, because it contains the other results.</p>
+<div class="scroll"><table class="over"><thead><tr><th scope="col">Speedup</th><th scope="col">1,000 records</th><th scope="col">6,000 records</th><th scope="col">24,000 records</th></tr></thead><tbody><tr><th scope="row">Cold first answer</th><td><b>3.88×</b></td><td><b>2.87×</b></td><td><b>2.54×</b></td></tr><tr><th scope="row">Warm count</th><td><b>4.56×</b></td><td><b>9.28×</b></td><td><b>9.34×</b><small>Overlap</small></td></tr><tr><th scope="row">Warm attribute</th><td><b>2.34×</b><small>Overlap</small></td><td><b>2.92×</b><small>Overlap</small></td><td><b>3.39×</b><small>Overlap</small></td></tr><tr><th scope="row">Warm title</th><td><b>8.68×</b></td><td><b>33×</b></td><td><b>77.8×</b></td></tr><tr><th scope="row">Warm complex</th><td><b>9.93×</b></td><td><b>28.3×</b></td><td><b>32.3×</b></td></tr><tr><th scope="row">Whole session</th><td><b>4.23×</b></td><td><b>3.82×</b></td><td><b>4.1×</b></td></tr></tbody></table></div>
+<p class="soft">“Overlap” means the faster engine’s p95 reaches the slower engine’s median, so the difference may be noise.</p>
+<div class="panel sweep"><div class="bar"><div class="key"><span><i style="background:var(--c1)"></i>Ichor</span><span><i style="background:var(--c2)"></i>Obscura</span></div><div class="views" role="group" aria-label="Measure"><button type="button" data-view="time" aria-pressed="true">Time</button><button type="button" data-view="speedup" aria-pressed="false">Speedup</button><button type="button" data-view="table" aria-pressed="false">Table</button></div></div>
+<div data-for="time"><p class="soft">Median time by page size. Lower is better, and the thin line reaches p95. Each chart has its own logarithmic scale.</p><div class="page"><section class="task"><h3><span>Cold first answer</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Cold first answer by page size"><line class="grid" x1="46" x2="282" y1="103.4" y2="103.4"/><text x="40" y="107.4" text-anchor="end">10 ms</text><line class="grid" x1="46" x2="282" y1="35.4" y2="35.4"/><text x="40" y="39.4" text-anchor="end">100 ms</text><path d="M57.0 120.3L182.2 84.9L279.0 46.0" style="stroke:var(--c1)"/><path class="p95" d="M57.0 120.3V119.2m-3 0h6" style="stroke:var(--c1)"/><circle cx="57.0" cy="120.3" r="4" style="fill:var(--c1)"/><path class="p95" d="M182.2 84.9V84.3m-3 0h6" style="stroke:var(--c1)"/><circle cx="182.2" cy="84.9" r="4" style="fill:var(--c1)"/><path class="p95" d="M279.0 46.0V43.9m-3 0h6" style="stroke:var(--c1)"/><circle cx="279.0" cy="46.0" r="4" style="fill:var(--c1)"/><path d="M63.0 80.2L188.2 53.7L285.0 18.4" style="stroke:var(--c2)"/><path class="p95" d="M63.0 80.2V74.7m-3 0h6" style="stroke:var(--c2)"/><circle cx="63.0" cy="80.2" r="4" style="fill:var(--c2)"/><path class="p95" d="M188.2 53.7V52.0m-3 0h6" style="stroke:var(--c2)"/><circle cx="188.2" cy="53.7" r="4" style="fill:var(--c2)"/><path class="p95" d="M285.0 18.4V17.7m-3 0h6" style="stroke:var(--c2)"/><circle cx="285.0" cy="18.4" r="4" style="fill:var(--c2)"/><text class="end" x="290" y="22.4">178 ms</text><text class="end" x="290" y="50.0">70 ms</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Cold first answer, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 5.66 ms
+p95 5.86 ms
+Obscura
+7 of 7 attempts verified
+Median 22 ms
+p95 26.5 ms
+Speedup 3.88×" data-tip="Cold first answer, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 5.66 ms
+p95 5.86 ms
+Obscura
+7 of 7 attempts verified
+Median 22 ms
+p95 26.5 ms
+Speedup 3.88×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Cold first answer, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 18.7 ms
+p95 19.1 ms
+Obscura
+7 of 7 attempts verified
+Median 53.8 ms
+p95 57 ms
+Speedup 2.87×" data-tip="Cold first answer, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 18.7 ms
+p95 19.1 ms
+Obscura
+7 of 7 attempts verified
+Median 53.8 ms
+p95 57 ms
+Speedup 2.87×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Cold first answer, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 70 ms
+p95 74.9 ms
+Obscura
+7 of 7 attempts verified
+Median 178 ms
+p95 182 ms
+Speedup 2.54×" data-tip="Cold first answer, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 70 ms
+p95 74.9 ms
+Obscura
+7 of 7 attempts verified
+Median 178 ms
+p95 182 ms
+Speedup 2.54×"/></svg></section><section class="task"><h3><span>Warm count</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm count by page size"><line class="grid" x1="46" x2="282" y1="102.5" y2="102.5"/><text x="40" y="106.5" text-anchor="end">0.1 ms</text><line class="grid" x1="46" x2="282" y1="51.6" y2="51.6"/><text x="40" y="55.6" text-anchor="end">1 ms</text><path d="M57.0 122.2L182.2 104.6L279.0 75.1" style="stroke:var(--c1)"/><path class="p95" d="M57.0 122.2V102.7m-3 0h6" style="stroke:var(--c1)"/><circle cx="57.0" cy="122.2" r="4" style="fill:var(--c1)"/><path class="p95" d="M182.2 104.6V71.8m-3 0h6" style="stroke:var(--c1)"/><circle cx="182.2" cy="104.6" r="4" style="fill:var(--c1)"/><path class="p95" d="M279.0 75.1V25.1m-3 0h6" style="stroke:var(--c1)"/><circle cx="279.0" cy="75.1" r="4" style="fill:var(--c1)"/><path d="M63.0 88.6L188.2 55.3L285.0 25.7" style="stroke:var(--c2)"/><path class="p95" d="M63.0 88.6V71.8m-3 0h6" style="stroke:var(--c2)"/><circle cx="63.0" cy="88.6" r="4" style="fill:var(--c2)"/><path class="p95" d="M188.2 55.3V45.3m-3 0h6" style="stroke:var(--c2)"/><circle cx="188.2" cy="55.3" r="4" style="fill:var(--c2)"/><path class="p95" d="M285.0 25.7V15.8m-3 0h6" style="stroke:var(--c2)"/><circle cx="285.0" cy="25.7" r="4" style="fill:var(--c2)"/><text class="end" x="290" y="29.7">3.22 ms</text><text class="end" x="290" y="79.1">0.35 ms</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm count, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 0.1 ms
+Obscura
+42 of 42 attempts verified
+Median 0.19 ms
+p95 0.4 ms
+Speedup 4.56×" data-tip="Warm count, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 0.1 ms
+Obscura
+42 of 42 attempts verified
+Median 0.19 ms
+p95 0.4 ms
+Speedup 4.56×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm count, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.09 ms
+p95 0.4 ms
+Obscura
+42 of 42 attempts verified
+Median 0.85 ms
+p95 1.33 ms
+Speedup 9.28×" data-tip="Warm count, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.09 ms
+p95 0.4 ms
+Obscura
+42 of 42 attempts verified
+Median 0.85 ms
+p95 1.33 ms
+Speedup 9.28×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm count, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.35 ms
+p95 3.31 ms
+Obscura
+42 of 42 attempts verified
+Median 3.22 ms
+p95 5.04 ms
+Speedup 9.34×" data-tip="Warm count, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.35 ms
+p95 3.31 ms
+Obscura
+42 of 42 attempts verified
+Median 3.22 ms
+p95 5.04 ms
+Speedup 9.34×"/></svg></section><section class="task"><h3><span>Warm attribute</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm attribute by page size"><line class="grid" x1="46" x2="282" y1="89.6" y2="89.6"/><text x="40" y="93.6" text-anchor="end">0.1 ms</text><line class="grid" x1="46" x2="282" y1="34.7" y2="34.7"/><text x="40" y="38.7" text-anchor="end">1 ms</text><path d="M57.0 121.7L182.2 120.0L279.0 116.1" style="stroke:var(--c1)"/><path class="p95" d="M57.0 121.7V96.2m-3 0h6" style="stroke:var(--c1)"/><circle cx="57.0" cy="121.7" r="4" style="fill:var(--c1)"/><path class="p95" d="M182.2 120.0V60.6m-3 0h6" style="stroke:var(--c1)"/><circle cx="182.2" cy="120.0" r="4" style="fill:var(--c1)"/><path class="p95" d="M279.0 116.1V16.3m-3 0h6" style="stroke:var(--c1)"/><circle cx="279.0" cy="116.1" r="4" style="fill:var(--c1)"/><path d="M63.0 101.4L188.2 94.3L285.0 86.9" style="stroke:var(--c2)"/><path class="p95" d="M63.0 101.4V83.0m-3 0h6" style="stroke:var(--c2)"/><circle cx="63.0" cy="101.4" r="4" style="fill:var(--c2)"/><path class="p95" d="M188.2 94.3V65.4m-3 0h6" style="stroke:var(--c2)"/><circle cx="188.2" cy="94.3" r="4" style="fill:var(--c2)"/><path class="p95" d="M285.0 86.9V65.6m-3 0h6" style="stroke:var(--c2)"/><circle cx="285.0" cy="86.9" r="4" style="fill:var(--c2)"/><text class="end" x="290" y="90.9">0.11 ms</text><text class="end" x="290" y="120.1">0.03 ms</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm attribute, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.08 ms
+Obscura
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.13 ms
+Speedup 2.34×" data-tip="Warm attribute, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.08 ms
+Obscura
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.13 ms
+Speedup 2.34×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm attribute, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.34 ms
+Obscura
+42 of 42 attempts verified
+Median 0.08 ms
+p95 0.28 ms
+Speedup 2.92×" data-tip="Warm attribute, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.34 ms
+Obscura
+42 of 42 attempts verified
+Median 0.08 ms
+p95 0.28 ms
+Speedup 2.92×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm attribute, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 2.16 ms
+Obscura
+42 of 42 attempts verified
+Median 0.11 ms
+p95 0.27 ms
+Speedup 3.39×" data-tip="Warm attribute, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 2.16 ms
+Obscura
+42 of 42 attempts verified
+Median 0.11 ms
+p95 0.27 ms
+Speedup 3.39×"/></svg></section><section class="task"><h3><span>Warm title</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm title by page size"><line class="grid" x1="46" x2="282" y1="96.5" y2="96.5"/><text x="40" y="100.5" text-anchor="end">0.1 ms</text><line class="grid" x1="46" x2="282" y1="49.4" y2="49.4"/><text x="40" y="53.4" text-anchor="end">1 ms</text><path d="M57.0 121.9L182.2 122.6L279.0 116.9" style="stroke:var(--c1)"/><path class="p95" d="M57.0 121.9V99.9m-3 0h6" style="stroke:var(--c1)"/><circle cx="57.0" cy="121.9" r="4" style="fill:var(--c1)"/><path class="p95" d="M182.2 122.6V113.4m-3 0h6" style="stroke:var(--c1)"/><circle cx="182.2" cy="122.6" r="4" style="fill:var(--c1)"/><path class="p95" d="M279.0 116.9V37.6m-3 0h6" style="stroke:var(--c1)"/><circle cx="279.0" cy="116.9" r="4" style="fill:var(--c1)"/><path d="M63.0 77.6L188.2 51.0L285.0 27.7" style="stroke:var(--c2)"/><path class="p95" d="M63.0 77.6V46.7m-3 0h6" style="stroke:var(--c2)"/><circle cx="63.0" cy="77.6" r="4" style="fill:var(--c2)"/><path class="p95" d="M188.2 51.0V37.4m-3 0h6" style="stroke:var(--c2)"/><circle cx="188.2" cy="51.0" r="4" style="fill:var(--c2)"/><path class="p95" d="M285.0 27.7V15.4m-3 0h6" style="stroke:var(--c2)"/><circle cx="285.0" cy="27.7" r="4" style="fill:var(--c2)"/><text class="end" x="290" y="31.7">2.88 ms</text><text class="end" x="290" y="120.9">0.04 ms</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm title, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.09 ms
+Obscura
+42 of 42 attempts verified
+Median 0.25 ms
+p95 1.14 ms
+Speedup 8.68×" data-tip="Warm title, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.09 ms
+Obscura
+42 of 42 attempts verified
+Median 0.25 ms
+p95 1.14 ms
+Speedup 8.68×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm title, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.04 ms
+Obscura
+42 of 42 attempts verified
+Median 0.93 ms
+p95 1.8 ms
+Speedup 33×" data-tip="Warm title, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.04 ms
+Obscura
+42 of 42 attempts verified
+Median 0.93 ms
+p95 1.8 ms
+Speedup 33×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm title, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 1.78 ms
+Obscura
+42 of 42 attempts verified
+Median 2.88 ms
+p95 5.25 ms
+Speedup 77.8×" data-tip="Warm title, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 1.78 ms
+Obscura
+42 of 42 attempts verified
+Median 2.88 ms
+p95 5.25 ms
+Speedup 77.8×"/></svg></section><section class="task"><h3><span>Warm complex</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm complex by page size"><line class="grid" x1="46" x2="282" y1="109.3" y2="109.3"/><text x="40" y="113.3" text-anchor="end">0.1 ms</text><line class="grid" x1="46" x2="282" y1="77.8" y2="77.8"/><text x="40" y="81.8" text-anchor="end">1 ms</text><line class="grid" x1="46" x2="282" y1="46.3" y2="46.3"/><text x="40" y="50.3" text-anchor="end">10 ms</text><line class="grid" x1="46" x2="282" y1="14.9" y2="14.9"/><text x="40" y="18.9" text-anchor="end">100 ms</text><path d="M57.0 124.4L182.2 116.2L279.0 101.9" style="stroke:var(--c1)"/><path class="p95" d="M57.0 124.4V116.5m-3 0h6" style="stroke:var(--c1)"/><circle cx="57.0" cy="124.4" r="4" style="fill:var(--c1)"/><path class="p95" d="M182.2 116.2V96.2m-3 0h6" style="stroke:var(--c1)"/><circle cx="182.2" cy="116.2" r="4" style="fill:var(--c1)"/><path class="p95" d="M279.0 101.9V70.6m-3 0h6" style="stroke:var(--c1)"/><circle cx="279.0" cy="101.9" r="4" style="fill:var(--c1)"/><path d="M63.0 93.0L188.2 70.5L285.0 54.3" style="stroke:var(--c2)"/><path class="p95" d="M63.0 93.0V72.6m-3 0h6" style="stroke:var(--c2)"/><circle cx="63.0" cy="93.0" r="4" style="fill:var(--c2)"/><path class="p95" d="M188.2 70.5V49.0m-3 0h6" style="stroke:var(--c2)"/><circle cx="188.2" cy="70.5" r="4" style="fill:var(--c2)"/><path class="p95" d="M285.0 54.3V13.6m-3 0h6" style="stroke:var(--c2)"/><circle cx="285.0" cy="54.3" r="4" style="fill:var(--c2)"/><text class="end" x="290" y="58.3">5.57 ms</text><text class="end" x="290" y="105.9">0.17 ms</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm complex, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.06 ms
+Obscura
+42 of 42 attempts verified
+Median 0.33 ms
+p95 1.46 ms
+Speedup 9.93×" data-tip="Warm complex, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.06 ms
+Obscura
+42 of 42 attempts verified
+Median 0.33 ms
+p95 1.46 ms
+Speedup 9.93×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm complex, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.26 ms
+Obscura
+42 of 42 attempts verified
+Median 1.7 ms
+p95 8.24 ms
+Speedup 28.3×" data-tip="Warm complex, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.26 ms
+Obscura
+42 of 42 attempts verified
+Median 1.7 ms
+p95 8.24 ms
+Speedup 28.3×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm complex, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.17 ms
+p95 1.7 ms
+Obscura
+42 of 42 attempts verified
+Median 5.57 ms
+p95 110 ms
+Speedup 32.3×" data-tip="Warm complex, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.17 ms
+p95 1.7 ms
+Obscura
+42 of 42 attempts verified
+Median 5.57 ms
+p95 110 ms
+Speedup 32.3×"/></svg></section><section class="task"><h3><span>Whole session</span></h3><small>Contains the first answer and all warm questions</small><svg viewBox="0 0 340 150" role="group" aria-label="Whole session by page size"><line class="grid" x1="46" x2="282" y1="111.0" y2="111.0"/><text x="40" y="115.0" text-anchor="end">10 ms</text><line class="grid" x1="46" x2="282" y1="51.8" y2="51.8"/><text x="40" y="55.8" text-anchor="end">100 ms</text><path d="M57.0 121.3L182.2 92.1L279.0 56.7" style="stroke:var(--c1)"/><path class="p95" d="M57.0 121.3V120.2m-3 0h6" style="stroke:var(--c1)"/><circle cx="57.0" cy="121.3" r="4" style="fill:var(--c1)"/><path class="p95" d="M182.2 92.1V91.5m-3 0h6" style="stroke:var(--c1)"/><circle cx="182.2" cy="92.1" r="4" style="fill:var(--c1)"/><path class="p95" d="M279.0 56.7V54.8m-3 0h6" style="stroke:var(--c1)"/><circle cx="279.0" cy="56.7" r="4" style="fill:var(--c1)"/><path d="M63.0 84.1L188.2 57.6L285.0 20.4" style="stroke:var(--c2)"/><path class="p95" d="M63.0 84.1V79.8m-3 0h6" style="stroke:var(--c2)"/><circle cx="63.0" cy="84.1" r="4" style="fill:var(--c2)"/><path class="p95" d="M188.2 57.6V56.1m-3 0h6" style="stroke:var(--c2)"/><circle cx="188.2" cy="57.6" r="4" style="fill:var(--c2)"/><path class="p95" d="M285.0 20.4V16.7m-3 0h6" style="stroke:var(--c2)"/><circle cx="285.0" cy="20.4" r="4" style="fill:var(--c2)"/><text class="end" x="290" y="24.4">339 ms</text><text class="end" x="290" y="60.7">82.6 ms</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Whole session, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 6.71 ms
+p95 7 ms
+Obscura
+7 of 7 attempts verified
+Median 28.4 ms
+p95 33.7 ms
+Speedup 4.23×" data-tip="Whole session, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 6.71 ms
+p95 7 ms
+Obscura
+7 of 7 attempts verified
+Median 28.4 ms
+p95 33.7 ms
+Speedup 4.23×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Whole session, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 20.8 ms
+p95 21.3 ms
+Obscura
+7 of 7 attempts verified
+Median 79.7 ms
+p95 84.5 ms
+Speedup 3.82×" data-tip="Whole session, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 20.8 ms
+p95 21.3 ms
+Obscura
+7 of 7 attempts verified
+Median 79.7 ms
+p95 84.5 ms
+Speedup 3.82×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Whole session, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 82.6 ms
+p95 89 ms
+Obscura
+7 of 7 attempts verified
+Median 339 ms
+p95 391 ms
+Speedup 4.1×" data-tip="Whole session, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 82.6 ms
+p95 89 ms
+Obscura
+7 of 7 attempts verified
+Median 339 ms
+p95 391 ms
+Speedup 4.1×"/></svg></section></div></div>
+<div data-for="speedup" hidden><p class="soft">Obscura’s median divided by Ichor’s. Below 1× means Ichor is slower. All charts share one logarithmic scale, and the dashed line is the 100× goal.</p><div class="page"><section class="task"><h3><span>Cold first answer</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Cold first answer by page size"><line class="grid" x1="46" x2="282" y1="122.0" y2="122.0"/><text x="40" y="126.0" text-anchor="end">1×</text><line class="grid" x1="46" x2="282" y1="69.0" y2="69.0"/><text x="40" y="73.0" text-anchor="end">10×</text><line class="grid" x1="46" x2="282" y1="16.0" y2="16.0"/><text x="40" y="20.0" text-anchor="end">100×</text><line class="goalline" x1="46" x2="282" y1="16.0" y2="16.0"/><path d="M60.0 90.8L185.2 97.7L282.0 100.5" style="stroke:var(--c1)"/><circle cx="60.0" cy="90.8" r="4" style="fill:var(--c1)"/><circle cx="185.2" cy="97.7" r="4" style="fill:var(--c1)"/><circle cx="282.0" cy="100.5" r="4" style="fill:var(--c1)"/><text class="end" x="290" y="104.5">2.54×</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Cold first answer, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 5.66 ms
+p95 5.86 ms
+Obscura
+7 of 7 attempts verified
+Median 22 ms
+p95 26.5 ms
+Speedup 3.88×" data-tip="Cold first answer, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 5.66 ms
+p95 5.86 ms
+Obscura
+7 of 7 attempts verified
+Median 22 ms
+p95 26.5 ms
+Speedup 3.88×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Cold first answer, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 18.7 ms
+p95 19.1 ms
+Obscura
+7 of 7 attempts verified
+Median 53.8 ms
+p95 57 ms
+Speedup 2.87×" data-tip="Cold first answer, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 18.7 ms
+p95 19.1 ms
+Obscura
+7 of 7 attempts verified
+Median 53.8 ms
+p95 57 ms
+Speedup 2.87×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Cold first answer, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 70 ms
+p95 74.9 ms
+Obscura
+7 of 7 attempts verified
+Median 178 ms
+p95 182 ms
+Speedup 2.54×" data-tip="Cold first answer, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 70 ms
+p95 74.9 ms
+Obscura
+7 of 7 attempts verified
+Median 178 ms
+p95 182 ms
+Speedup 2.54×"/></svg></section><section class="task"><h3><span>Warm count</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm count by page size"><line class="grid" x1="46" x2="282" y1="122.0" y2="122.0"/><text x="40" y="126.0" text-anchor="end">1×</text><line class="grid" x1="46" x2="282" y1="69.0" y2="69.0"/><text x="40" y="73.0" text-anchor="end">10×</text><line class="grid" x1="46" x2="282" y1="16.0" y2="16.0"/><text x="40" y="20.0" text-anchor="end">100×</text><line class="goalline" x1="46" x2="282" y1="16.0" y2="16.0"/><path d="M60.0 87.1L185.2 70.7L282.0 70.6" style="stroke:var(--c1)"/><circle cx="60.0" cy="87.1" r="4" style="fill:var(--c1)"/><circle cx="185.2" cy="70.7" r="4" style="fill:var(--c1)"/><circle cx="282.0" cy="70.6" r="4" style="fill:var(--c1)"/><text class="end" x="290" y="74.6">9.34×</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm count, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 0.1 ms
+Obscura
+42 of 42 attempts verified
+Median 0.19 ms
+p95 0.4 ms
+Speedup 4.56×" data-tip="Warm count, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 0.1 ms
+Obscura
+42 of 42 attempts verified
+Median 0.19 ms
+p95 0.4 ms
+Speedup 4.56×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm count, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.09 ms
+p95 0.4 ms
+Obscura
+42 of 42 attempts verified
+Median 0.85 ms
+p95 1.33 ms
+Speedup 9.28×" data-tip="Warm count, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.09 ms
+p95 0.4 ms
+Obscura
+42 of 42 attempts verified
+Median 0.85 ms
+p95 1.33 ms
+Speedup 9.28×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm count, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.35 ms
+p95 3.31 ms
+Obscura
+42 of 42 attempts verified
+Median 3.22 ms
+p95 5.04 ms
+Speedup 9.34×" data-tip="Warm count, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.35 ms
+p95 3.31 ms
+Obscura
+42 of 42 attempts verified
+Median 3.22 ms
+p95 5.04 ms
+Speedup 9.34×"/></svg></section><section class="task"><h3><span>Warm attribute</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm attribute by page size"><line class="grid" x1="46" x2="282" y1="122.0" y2="122.0"/><text x="40" y="126.0" text-anchor="end">1×</text><line class="grid" x1="46" x2="282" y1="69.0" y2="69.0"/><text x="40" y="73.0" text-anchor="end">10×</text><line class="grid" x1="46" x2="282" y1="16.0" y2="16.0"/><text x="40" y="20.0" text-anchor="end">100×</text><line class="goalline" x1="46" x2="282" y1="16.0" y2="16.0"/><path d="M60.0 102.3L185.2 97.2L282.0 93.9" style="stroke:var(--c1)"/><circle cx="60.0" cy="102.3" r="4" style="fill:var(--c1)"/><circle cx="185.2" cy="97.2" r="4" style="fill:var(--c1)"/><circle cx="282.0" cy="93.9" r="4" style="fill:var(--c1)"/><text class="end" x="290" y="97.9">3.39×</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm attribute, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.08 ms
+Obscura
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.13 ms
+Speedup 2.34×" data-tip="Warm attribute, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.08 ms
+Obscura
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.13 ms
+Speedup 2.34×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm attribute, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.34 ms
+Obscura
+42 of 42 attempts verified
+Median 0.08 ms
+p95 0.28 ms
+Speedup 2.92×" data-tip="Warm attribute, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.34 ms
+Obscura
+42 of 42 attempts verified
+Median 0.08 ms
+p95 0.28 ms
+Speedup 2.92×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm attribute, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 2.16 ms
+Obscura
+42 of 42 attempts verified
+Median 0.11 ms
+p95 0.27 ms
+Speedup 3.39×" data-tip="Warm attribute, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 2.16 ms
+Obscura
+42 of 42 attempts verified
+Median 0.11 ms
+p95 0.27 ms
+Speedup 3.39×"/></svg></section><section class="task"><h3><span>Warm title</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm title by page size"><line class="grid" x1="46" x2="282" y1="122.0" y2="122.0"/><text x="40" y="126.0" text-anchor="end">1×</text><line class="grid" x1="46" x2="282" y1="69.0" y2="69.0"/><text x="40" y="73.0" text-anchor="end">10×</text><line class="grid" x1="46" x2="282" y1="16.0" y2="16.0"/><text x="40" y="20.0" text-anchor="end">100×</text><line class="goalline" x1="46" x2="282" y1="16.0" y2="16.0"/><path d="M60.0 72.2L185.2 41.5L282.0 21.8" style="stroke:var(--c1)"/><circle cx="60.0" cy="72.2" r="4" style="fill:var(--c1)"/><circle cx="185.2" cy="41.5" r="4" style="fill:var(--c1)"/><circle cx="282.0" cy="21.8" r="4" style="fill:var(--c1)"/><text class="end" x="290" y="25.8">77.8×</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm title, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.09 ms
+Obscura
+42 of 42 attempts verified
+Median 0.25 ms
+p95 1.14 ms
+Speedup 8.68×" data-tip="Warm title, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.09 ms
+Obscura
+42 of 42 attempts verified
+Median 0.25 ms
+p95 1.14 ms
+Speedup 8.68×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm title, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.04 ms
+Obscura
+42 of 42 attempts verified
+Median 0.93 ms
+p95 1.8 ms
+Speedup 33×" data-tip="Warm title, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.04 ms
+Obscura
+42 of 42 attempts verified
+Median 0.93 ms
+p95 1.8 ms
+Speedup 33×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm title, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 1.78 ms
+Obscura
+42 of 42 attempts verified
+Median 2.88 ms
+p95 5.25 ms
+Speedup 77.8×" data-tip="Warm title, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.04 ms
+p95 1.78 ms
+Obscura
+42 of 42 attempts verified
+Median 2.88 ms
+p95 5.25 ms
+Speedup 77.8×"/></svg></section><section class="task"><h3><span>Warm complex</span></h3><svg viewBox="0 0 340 150" role="group" aria-label="Warm complex by page size"><line class="grid" x1="46" x2="282" y1="122.0" y2="122.0"/><text x="40" y="126.0" text-anchor="end">1×</text><line class="grid" x1="46" x2="282" y1="69.0" y2="69.0"/><text x="40" y="73.0" text-anchor="end">10×</text><line class="grid" x1="46" x2="282" y1="16.0" y2="16.0"/><text x="40" y="20.0" text-anchor="end">100×</text><line class="goalline" x1="46" x2="282" y1="16.0" y2="16.0"/><path d="M60.0 69.1L185.2 45.0L282.0 42.0" style="stroke:var(--c1)"/><circle cx="60.0" cy="69.1" r="4" style="fill:var(--c1)"/><circle cx="185.2" cy="45.0" r="4" style="fill:var(--c1)"/><circle cx="282.0" cy="42.0" r="4" style="fill:var(--c1)"/><text class="end" x="290" y="46.0">32.3×</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Warm complex, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.06 ms
+Obscura
+42 of 42 attempts verified
+Median 0.33 ms
+p95 1.46 ms
+Speedup 9.93×" data-tip="Warm complex, 1,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.03 ms
+p95 0.06 ms
+Obscura
+42 of 42 attempts verified
+Median 0.33 ms
+p95 1.46 ms
+Speedup 9.93×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Warm complex, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.26 ms
+Obscura
+42 of 42 attempts verified
+Median 1.7 ms
+p95 8.24 ms
+Speedup 28.3×" data-tip="Warm complex, 6,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.06 ms
+p95 0.26 ms
+Obscura
+42 of 42 attempts verified
+Median 1.7 ms
+p95 8.24 ms
+Speedup 28.3×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Warm complex, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.17 ms
+p95 1.7 ms
+Obscura
+42 of 42 attempts verified
+Median 5.57 ms
+p95 110 ms
+Speedup 32.3×" data-tip="Warm complex, 24,000 records
+Ichor
+42 of 42 attempts verified
+Median 0.17 ms
+p95 1.7 ms
+Obscura
+42 of 42 attempts verified
+Median 5.57 ms
+p95 110 ms
+Speedup 32.3×"/></svg></section><section class="task"><h3><span>Whole session</span></h3><small>Contains the first answer and all warm questions</small><svg viewBox="0 0 340 150" role="group" aria-label="Whole session by page size"><line class="grid" x1="46" x2="282" y1="122.0" y2="122.0"/><text x="40" y="126.0" text-anchor="end">1×</text><line class="grid" x1="46" x2="282" y1="69.0" y2="69.0"/><text x="40" y="73.0" text-anchor="end">10×</text><line class="grid" x1="46" x2="282" y1="16.0" y2="16.0"/><text x="40" y="20.0" text-anchor="end">100×</text><line class="goalline" x1="46" x2="282" y1="16.0" y2="16.0"/><path d="M60.0 88.8L185.2 91.1L282.0 89.5" style="stroke:var(--c1)"/><circle cx="60.0" cy="88.8" r="4" style="fill:var(--c1)"/><circle cx="185.2" cy="91.1" r="4" style="fill:var(--c1)"/><circle cx="282.0" cy="89.5" r="4" style="fill:var(--c1)"/><text class="end" x="290" y="93.5">4.1×</text><text x="60.0" y="145" text-anchor="middle">1k</text><rect class="hit" x="46.0" y="0" width="76.6" height="150" tabindex="0" role="img" aria-label="Whole session, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 6.71 ms
+p95 7 ms
+Obscura
+7 of 7 attempts verified
+Median 28.4 ms
+p95 33.7 ms
+Speedup 4.23×" data-tip="Whole session, 1,000 records
+Ichor
+7 of 7 attempts verified
+Median 6.71 ms
+p95 7 ms
+Obscura
+7 of 7 attempts verified
+Median 28.4 ms
+p95 33.7 ms
+Speedup 4.23×"/><text x="185.2" y="145" text-anchor="middle">6k</text><rect class="hit" x="122.6" y="0" width="111.0" height="150" tabindex="0" role="img" aria-label="Whole session, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 20.8 ms
+p95 21.3 ms
+Obscura
+7 of 7 attempts verified
+Median 79.7 ms
+p95 84.5 ms
+Speedup 3.82×" data-tip="Whole session, 6,000 records
+Ichor
+7 of 7 attempts verified
+Median 20.8 ms
+p95 21.3 ms
+Obscura
+7 of 7 attempts verified
+Median 79.7 ms
+p95 84.5 ms
+Speedup 3.82×"/><text x="282.0" y="145" text-anchor="middle">24k</text><rect class="hit" x="233.6" y="0" width="54.4" height="150" tabindex="0" role="img" aria-label="Whole session, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 82.6 ms
+p95 89 ms
+Obscura
+7 of 7 attempts verified
+Median 339 ms
+p95 391 ms
+Speedup 4.1×" data-tip="Whole session, 24,000 records
+Ichor
+7 of 7 attempts verified
+Median 82.6 ms
+p95 89 ms
+Obscura
+7 of 7 attempts verified
+Median 339 ms
+p95 391 ms
+Speedup 4.1×"/></svg></section></div></div>
+<div data-for="table" hidden><p class="soft">Speedup is Obscura’s median time divided by Ichor’s for that task alone. Below 1× means Ichor is slower. Select a heading to sort. Rows without a value stay last.</p>
+<div class="scroll tall" tabindex="0" role="region" aria-label="Speedup for every task"><table class="goal"><thead><tr><th scope="col" aria-sort="none"><button type="button" data-sort="0">Task</button></th><th scope="col" aria-sort="none"><button type="button" data-sort="1">Ichor</button></th><th scope="col" aria-sort="none"><button type="button" data-sort="2">Obscura</button></th><th scope="col" aria-sort="ascending"><button type="button" data-sort="3">Speedup</button></th><th scope="col" aria-sort="none"><button type="button" data-sort="4">100× goal</button></th></tr></thead><tbody><tr data-keys="2,0.026,0.061,2.3461538461538463,1"><td>Warm attribute<small>1,000 records</small></td><td><b>0.03 ms</b><small>p95 0.08 ms</small></td><td><b>0.06 ms</b><small>p95 0.13 ms</small></td><td><b>2.34×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="12,69.98,178.115,2.5452272077736495,1"><td>Cold first answer<small>24,000 records</small></td><td><b>70 ms</b><small>p95 74.9 ms</small></td><td><b>178 ms</b><small>p95 182 ms</small></td><td><b>2.54×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="6,18.71,53.774,2.8740780331373594,1"><td>Cold first answer<small>6,000 records</small></td><td><b>18.7 ms</b><small>p95 19.1 ms</small></td><td><b>53.8 ms</b><small>p95 57 ms</small></td><td><b>2.87×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="8,0.028,0.082,2.928571428571429,1"><td>Warm attribute<small>6,000 records</small></td><td><b>0.03 ms</b><small>p95 0.34 ms</small></td><td><b>0.08 ms</b><small>p95 0.28 ms</small></td><td><b>2.92×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="14,0.033,0.112,3.393939393939394,1"><td>Warm attribute<small>24,000 records</small></td><td><b>0.03 ms</b><small>p95 2.16 ms</small></td><td><b>0.11 ms</b><small>p95 0.27 ms</small></td><td><b>3.39×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="11,20.821,79.656,3.8257528456846455,1"><td>Whole session<small>6,000 records</small></td><td><b>20.8 ms</b><small>p95 21.3 ms</small></td><td><b>79.7 ms</b><small>p95 84.5 ms</small></td><td><b>3.82×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="0,5.658,21.966,3.8822905620360553,1"><td>Cold first answer<small>1,000 records</small></td><td><b>5.66 ms</b><small>p95 5.86 ms</small></td><td><b>22 ms</b><small>p95 26.5 ms</small></td><td><b>3.88×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="17,82.637,339.202,4.104723065938986,1"><td>Whole session<small>24,000 records</small></td><td><b>82.6 ms</b><small>p95 89 ms</small></td><td><b>339 ms</b><small>p95 391 ms</small></td><td><b>4.1×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="5,6.708,28.422,4.237030411449016,1"><td>Whole session<small>1,000 records</small></td><td><b>6.71 ms</b><small>p95 7 ms</small></td><td><b>28.4 ms</b><small>p95 33.7 ms</small></td><td><b>4.23×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="1,0.041,0.187,4.560975609756097,1"><td>Warm count<small>1,000 records</small></td><td><b>0.04 ms</b><small>p95 0.1 ms</small></td><td><b>0.19 ms</b><small>p95 0.4 ms</small></td><td><b>4.56×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="3,0.029,0.252,8.689655172413794,1"><td>Warm title<small>1,000 records</small></td><td><b>0.03 ms</b><small>p95 0.09 ms</small></td><td><b>0.25 ms</b><small>p95 1.14 ms</small></td><td><b>8.68×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="7,0.091,0.845,9.285714285714286,1"><td>Warm count<small>6,000 records</small></td><td><b>0.09 ms</b><small>p95 0.4 ms</small></td><td><b>0.85 ms</b><small>p95 1.33 ms</small></td><td><b>9.28×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="13,0.345,3.223,9.342028985507246,1"><td>Warm count<small>24,000 records</small></td><td><b>0.35 ms</b><small>p95 3.31 ms</small></td><td><b>3.22 ms</b><small>p95 5.04 ms</small></td><td><b>9.34×</b><small>Overlap</small></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="4,0.033,0.328,9.93939393939394,1"><td>Warm complex<small>1,000 records</small></td><td><b>0.03 ms</b><small>p95 0.06 ms</small></td><td><b>0.33 ms</b><small>p95 1.46 ms</small></td><td><b>9.93×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="10,0.06,1.703,28.383333333333336,1"><td>Warm complex<small>6,000 records</small></td><td><b>0.06 ms</b><small>p95 0.26 ms</small></td><td><b>1.7 ms</b><small>p95 8.24 ms</small></td><td><b>28.3×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="16,0.172,5.568,32.372093023255815,1"><td>Warm complex<small>24,000 records</small></td><td><b>0.17 ms</b><small>p95 1.7 ms</small></td><td><b>5.57 ms</b><small>p95 110 ms</small></td><td><b>32.3×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="9,0.028,0.925,33.035714285714285,1"><td>Warm title<small>6,000 records</small></td><td><b>0.03 ms</b><small>p95 0.04 ms</small></td><td><b>0.93 ms</b><small>p95 1.8 ms</small></td><td><b>33×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr><tr data-keys="15,0.037,2.882,77.8918918918919,1"><td>Warm title<small>24,000 records</small></td><td><b>0.04 ms</b><small>p95 1.78 ms</small></td><td><b>2.88 ms</b><small>p95 5.25 ms</small></td><td><b>77.8×</b></td><td class="nowrap"><span class="mute">○</span> Unmet</td></tr></tbody></table></div>
+<p class="soft">Unmeasured means at least one engine has no verified time, so there is no ratio. “Overlap” means the faster engine’s p95 reaches the slower engine’s median, so the difference may be noise. Delays and process startup count when a task includes them, which can cap its speedup.</p></div>
+<p class="soft">7 to 42 attempts per timed result. With fewer than 20, p95 is close to the slowest one.</p>
+<details><summary>Notes and versions</summary><ul><li>1000 records per page, at most 0.21 MB of HTML.</li><li>The page is a static catalog of records with random ids, titles and values. Every round has a new catalog and new questions. Both engines get the same ones in the same order.</li><li>cold_first_answer runs from just before the process is spawned to the first checked answer: startup, MCP handshake, navigation, page load and one count. It has one sample per round.</li><li>warm_ rows time one tools/call each on the page that is already loaded, from writing the request to parsing the reply. Startup and navigation are not in them.</li><li>whole_session runs from spawn to the last answer, so it includes cold_first_answer and every warm question. Use it when startup matters.</li><li>warm_count uses browser_count, warm_attribute browser_get_attribute, warm_title browser_extract. warm_complex mixes both tools over :not, child, sibling and :nth-child selectors and lists.</li><li>No selector repeats within a session and every session is a new process, so a cache of replies cannot help. Engines may keep the parsed page, which is part of what is measured.</li><li>Every reply is compared with an answer computed from the generated records. A wrong, malformed or missing reply makes the times of its row null. Questions left over when a session dies count as failed.</li><li>The page has no scripts or styles, so this does not measure JavaScript or layout.</li><li>Host: darwin arm64, 12 CPUs, load average 3.9 at start.</li><li>6000 records per page, at most 1.28 MB of HTML.</li><li>Host: darwin arm64, 12 CPUs, load average 4.2 at start.</li><li>24000 records per page, at most 5.16 MB of HTML.</li><li>Obscura: 0.3.0 (sha256 ac4e36617fdf)</li><li>Ichor: 0.1.0 (sha256 d667ef54f3ef)</li><li>Node: 22.23.3</li></ul></details></div>
+</main><div id="tip" aria-hidden="true" hidden></div><script>
+function order(a,b,down){if(a===''||b==='')return (a==='')-(b==='');return down?b-a:a-b}
+if(typeof document!=='undefined'){
+const $$=(q,e=document)=>[...e.querySelectorAll(q)],tip=document.getElementById('tip'),tabs=$$('[role=tab]');
+const hide=()=>{tip.hidden=true};
+function select(tab){hide();for(const t of tabs){const on=t===tab;t.setAttribute('aria-selected',on);t.tabIndex=on?0:-1;document.getElementById(t.getAttribute('aria-controls')).hidden=!on}}
+tabs.forEach((t,i)=>{t.onclick=()=>select(t);t.onkeydown=e=>{const to={ArrowRight:i+1,ArrowLeft:i-1,Home:0,End:tabs.length-1}[e.key];
+if(to==null)return;e.preventDefault();const next=tabs[(to+tabs.length)%tabs.length];select(next);next.focus()}});
+for(const b of $$('[data-view]'))b.onclick=()=>{hide();const p=b.closest('.panel');for(const x of $$('[data-view]',p))x.setAttribute('aria-pressed',x===b);
+for(const v of $$('[data-for]',p))v.hidden=v.dataset.for!==b.dataset.view};
+for(const pager of $$('.pager')){const pages=$$('.page',pager.parentNode),steps=$$('button',pager);let at=0;
+const show=()=>{hide();pages.forEach((p,i)=>{p.hidden=i!==at});pager.querySelector('span').textContent=at+1+' of '+pages.length;steps[0].disabled=!at;steps[1].disabled=at===pages.length-1};
+for(const b of steps)b.onclick=()=>{at+=+b.dataset.step;show()};show()}
+for(const r of $$('[data-tip]')){const show=()=>{tip.textContent=r.dataset.tip;tip.hidden=false;const a=r.getBoundingClientRect(),o=document.body.getBoundingClientRect();
+tip.style.left=Math.max(0,Math.min(a.left-o.left+(r.closest('svg')?0:60),o.width-tip.offsetWidth))+'px';
+const below=a.bottom-o.top+4,above=a.top-o.top-tip.offsetHeight-4;tip.style.top=(below+tip.offsetHeight>o.height&&above>0?above:below)+'px'};
+r.onmouseenter=r.onfocus=r.onclick=show;r.onmouseleave=r.onblur=hide}
+for(const b of $$('[data-sort]'))b.onclick=()=>{const th=b.parentNode,down=th.getAttribute('aria-sort')==='ascending',at=+b.dataset.sort,body=b.closest('table').tBodies[0];
+for(const x of $$('th',th.parentNode))x.setAttribute('aria-sort',x!==th?'none':down?'descending':'ascending');
+const key=r=>r.dataset.keys.split(',')[at];body.append(...[...body.rows].sort((a,b)=>order(key(a),key(b),down)))};
+document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()})}</script></body></html>

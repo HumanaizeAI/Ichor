@@ -1,0 +1,252 @@
+{
+  "versions": {
+    "Obscura": "0.3.0 (sha256 ac4e36617fdf)",
+    "Ichor": "0.1.0 (sha256 10452a720a0a)",
+    "node": "v22.23.3",
+    "system": "darwin 27.2.0 arm64",
+    "cpu": "Apple M2 Max x12"
+  },
+  "notes": [
+    "Both browsers get the same Chrome DevTools Protocol commands over a WebSocket, with a 320x200 page.",
+    "One browser runs at a time. Each task starts it with an empty home folder and stops it fully before the other one starts. The browser that goes first alternates between tasks.",
+    "Cold samples start a new process and end when an element of its first page has been read. Startup is polled every 2 ms. Stopping is not timed.",
+    "Warm samples reuse one process and page. A browser that fails is restarted, untimed.",
+    "Each task has one unmeasured warmup. Checking a result is not timed.",
+    "The DOM read needs no page JavaScript. The script and form tasks do, so a browser without it fails them.",
+    "Limits: 3000 ms per command, 5000 ms per warm sample, 8000 ms per cold sample.",
+    "One failure sets median_ms and p95_ms to null. samples_ms holds passing samples only. After 2 failures the remaining runs are skipped and counted in skipped_runs.",
+    "Obscura gets --quiet, so neither browser spends time on logs. Both get --allow-private-network, which loopback pages need.",
+    "Ichor is the opt-in V8 build with --trusted-origin set to the fixture's exact origin, so it runs page scripts there and nowhere else."
+  ],
+  "runs": 7,
+  "rows": [
+    {
+      "task": "cold start to first page",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 17.721,
+      "p95_ms": 18.711,
+      "samples_ms": [
+        18.711,
+        17.684,
+        17.995,
+        18.038,
+        17.144,
+        16.744,
+        17.721
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "cold start to first page",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 13.346,
+      "p95_ms": 14.08,
+      "samples_ms": [
+        13.325,
+        13.023,
+        13.366,
+        13.346,
+        12.717,
+        14.08,
+        13.394
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "warm load + DOM read",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.422,
+      "p95_ms": 3.567,
+      "samples_ms": [
+        3.567,
+        3.422,
+        3.306,
+        3.287,
+        3.299,
+        3.423,
+        3.549
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "warm load + DOM read",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 2.105,
+      "p95_ms": 5.364,
+      "samples_ms": [
+        5.364,
+        2.38,
+        2.055,
+        2.036,
+        2.152,
+        2.105,
+        2.023
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "inline script DOM changes",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.341,
+      "p95_ms": 3.634,
+      "samples_ms": [
+        3.634,
+        3.36,
+        3.317,
+        3.512,
+        3.293,
+        3.291,
+        3.341
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "inline script DOM changes",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 2.182,
+      "p95_ms": 5.99,
+      "samples_ms": [
+        5.99,
+        2.382,
+        2.201,
+        2.177,
+        2.182,
+        2.14,
+        2.145
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "network script + fetch JSON",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.428,
+      "p95_ms": 3.623,
+      "samples_ms": [
+        3.623,
+        3.61,
+        3.428,
+        3.375,
+        3.419,
+        3.466,
+        3.202
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "network script + fetch JSON",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 2.579,
+      "p95_ms": 5.647,
+      "samples_ms": [
+        5.647,
+        2.625,
+        2.498,
+        2.989,
+        2.579,
+        2.522,
+        2.334
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "form fill + click",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 5.65,
+      "p95_ms": 5.948,
+      "samples_ms": [
+        5.948,
+        5.65,
+        5.557,
+        5.907,
+        5.662,
+        5.354,
+        5.416
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "form fill + click",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.484,
+      "p95_ms": 7.243,
+      "samples_ms": [
+        7.243,
+        3.611,
+        3.463,
+        3.53,
+        3.434,
+        3.484,
+        3.444
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "load + PNG screenshot",
+      "engine": "Obscura",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 3.632,
+      "p95_ms": 3.702,
+      "samples_ms": [
+        3.583,
+        3.632,
+        3.665,
+        3.46,
+        3.486,
+        3.702,
+        3.654
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    },
+    {
+      "task": "load + PNG screenshot",
+      "engine": "Ichor",
+      "attempts": 7,
+      "passed": 7,
+      "median_ms": 2.206,
+      "p95_ms": 5.22,
+      "samples_ms": [
+        5.22,
+        2.348,
+        2.155,
+        2.1,
+        2.268,
+        2.206,
+        2.143
+      ],
+      "errors": [],
+      "skipped_runs": 0
+    }
+  ]
+}
