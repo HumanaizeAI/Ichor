@@ -93,7 +93,8 @@ make parity OBSCURA=/absolute/path/to/obscura
 output with an Obscura 0.3.0 binary that you supply. Obscura is used only for comparison and
 is never part of Ichor.
 
-Both pass on macOS arm64. Linux has not been tested yet. Known differences from Obscura on
+`make check` passes on Ubuntu 24.04 and macOS 15 in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53040678951). `make parity` has passed
+locally on macOS arm64. Known differences from Obscura on
 badly formed HTML are recorded in [tests/html_mismatches.py](tests/html_mismatches.py), and
 required regression tests are listed in [tests/regressions.json](tests/regressions.json).
 

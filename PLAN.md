@@ -41,9 +41,9 @@ other libraries.
 | Part | State |
 | --- | --- |
 | Static CLI | `fetch` and `scrape` work, with six output formats, redirects, three text encodings and private-network blocking |
-| Tests | `make check` and `make parity` pass on macOS arm64. Linux is untested. |
-| Benchmarks | Static pages have a [recorded baseline](benchmarks/results/baseline.html) and a [guide](benchmarks/README.md) |
-| V8 | A [separate prototype](experiments/v8/README.md) has passing tests and first timings. The CLI does not use it. |
+| Tests | `make check` passes on Ubuntu 24.04 and macOS 15 in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53040678951). `make parity` has passed locally on macOS arm64 only. |
+| Benchmarks | Static pages have a [recorded baseline](benchmarks/results/baseline.html) and a [guide](benchmarks/README.md), run locally on macOS arm64 only |
+| V8 | A [separate prototype](experiments/v8/README.md) has passing tests and first timings, run locally on macOS arm64 only. The CLI does not use it. |
 
 ## Rules
 
@@ -305,7 +305,7 @@ static run does not make it a faster browser. Use the results to see what each f
 
 ## Next work
 
-1. Track F runs the G0 suites and benchmark on Linux and starts the manifest.
+1. Track F runs `make parity` and the benchmark on Linux and starts the manifest.
 2. Track C gives the prototype a pinned V8, runs it on Linux, then tests many isolates.
 3. Track A builds the HTML5 parser and settles the DOM contract.
 4. Track B adds cookies, proxies and more encodings.
