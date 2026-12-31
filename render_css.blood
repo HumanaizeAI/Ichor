@@ -819,7 +819,14 @@ fn Sheet.apply(mut sheet: Sheet, mut s: Style, parent: Style, name: str, raw: st
     let view = sheet.view
     let em = s.size
     if name.starts_with("margin") { css_sides(mut s.margin, name[6..name.len()], value, em, view); return }
-    if name.starts_with("padding") { css_sides(mut s.padding, name[7..name.len()], value, em, view); return }
+    if name.starts_with("padding") {
+        let sides = s.padding
+        css_sides(mut sides, name[7..name.len()], value, em, view)
+        // Negative padding makes the declaration invalid. A calc() that mixes units may still come out positive.
+        for side in sides { if std.f64.min(side.px, side.pct) < 0.0 && std.f64.max(side.px, side.pct) <= 0.0 { return } }
+        s.padding = sides
+        return
+    }
     if name.starts_with("inset") { css_sides(mut s.inset, name[5..name.len()], value, em, view); return }
     let length = css_len_or_auto(value, em, view)
     match name {

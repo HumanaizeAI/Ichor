@@ -1,6 +1,7 @@
 namespace ichor
 
-// The page store that the CDP and WebDriver servers share. Every page is static: no script runs.
+// The page store that the CDP and WebDriver servers share. Pages are static, except that the V8 build
+// runs the scripts of pages from the one origin named by --trusted-origin.
 
 priv const BROWSER_MAX_TABS: u64 = 64
 priv const BROWSER_MAX_HISTORY: u64 = 50
@@ -11,6 +12,28 @@ priv const BROWSER_MAX_PIXELS: u64 = 16_777_216
 /// Each one can hold a full canvas, so only a few are drawn at once and the rest wait.
 priv const BROWSER_MAX_DRAWING: u64 = 4
 priv const BROWSER_NO_PAGE: str = "page was closed"
+
+/// What pages may do. `trusted` is the origin whose scripts run, or "".
+priv struct BrowserPolicy {
+    allow_private: bool
+    trusted: str
+}
+
+/// The answer to one step of a script session: its handle, the document's HTML now and a JSON value,
+/// which is empty for `undefined`. `navigate` is the URL that a clicked link or form asks for, or "".
+pub struct LiveUpdate {
+    handle: u64
+    html: str
+    value: str
+    navigate: str = ""
+}
+
+/// What one command did to a page.
+priv struct BrowserRun {
+    value: str
+    changed: bool
+    navigate: str
+}
 
 /// One loaded document. `tree` is parsed from `html`, so it always has html, head and body.
 /// Node ids are `base` plus an index, and no two documents share a base, so an old id never resolves.
@@ -25,7 +48,12 @@ priv struct BrowserDoc {
     html: str
     tree: html.Tree
     loader: str
+    /// 0 until the store assigns one.
     base: u64 = 0
+    /// The script session of a trusted page, or 0. `browser_forget` ends it.
+    live: u64 = 0
+    /// The HTML that the session last reported.
+    reported: str = ""
 }
 
 priv struct BrowserEntry {
@@ -35,9 +63,9 @@ priv struct BrowserEntry {
 }
 
 priv struct BrowserTab {
-    id: str
-    context: str
-    doc: BrowserDoc
+    view: CdpView
+    /// `.None` while `browser_read` has it.
+    doc: Option<BrowserDoc>
     history: Vec<BrowserEntry>
     at: u64 = 0
 }
@@ -69,7 +97,7 @@ priv fn browser_take(mut s: BrowserState, count: u64) -> u64 {
 }
 
 priv fn browser_find(s: BrowserState, id: str) -> Option<u64> {
-    s.tabs.find_index(|t| t.id == id)
+    s.tabs.find_index(|t| t.view.id == id)
 }
 
 priv fn browser_id() -> str needs { std.sys.Random, std.sys.Clock } {
@@ -78,6 +106,14 @@ priv fn browser_id() -> str needs { std.sys.Random, std.sys.Clock } {
         // A weak id could name someone else's page, so wait for the random source instead.
         std.sys.Clock.sleep(std.time.millis(10))
     }
+}
+
+/// The normalized HTML, its tree and its title.
+priv fn browser_parse(source: str, url: str) -> Result<(str, html.Tree, str), str> {
+    let output = render(source, url, "html") catch { e => return .Err("HTML parse failed: $e") }
+    let tree = html.parse(output) catch { e => return .Err("HTML parse failed: $e") }
+    let title = std.text.join(std.text.split_whitespace((tree.title() ?? "").to_owned()), " ")
+    .Ok((output, tree, title))
 }
 
 /// Turns a response into a document. Other text is wrapped the way browsers show it.
@@ -91,9 +127,7 @@ priv fn browser_doc(page: Page, loader: str) -> Result<BrowserDoc, str> {
         .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
         .Err(reason) => return .Err(reason.clone()),
     }
-    let output = render(source, page.url, "html") catch { e => return .Err("HTML parse failed: $e") }
-    let tree = html.parse(output) catch { e => return .Err("HTML parse failed: $e") }
-    let title = std.text.join(std.text.split_whitespace((tree.title() ?? "").to_owned()), " ")
+    let (output, tree, title) = browser_parse(source, page.url)?
     .Ok(BrowserDoc {
         url: page.url.clone(), kind: if kind.is_empty() { "text/html" } else { kind }, title, status: page.status, bytes: page.body.len(), html: output, tree, loader: loader.clone(),
     })
@@ -150,7 +184,90 @@ test "data URLs decode percent and base64 bodies and never reach the network" {
     }
 }
 
-priv fn browser_fetch(url: str, allow_private: bool, timeout: u64) -> Result<BrowserDoc, str>
+priv fn browser_trusts(policy: BrowserPolicy, url: str) -> bool {
+    if policy.trusted.is_empty() { return false }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    parsed.userinfo.is_empty() && parsed.origin() == policy.trusted
+}
+
+test "scripts are trusted only on the exact origin" {
+    let policy = BrowserPolicy { allow_private: true, trusted: "http://127.0.0.1:8080" }
+    for url in ["http://127.0.0.1:8080", "http://127.0.0.1:8080/a?b#c"] { assert browser_trusts(policy, url) }
+    for url in ["http://127.0.0.1", "http://127.0.0.1:80800/", "http://127.0.0.1:8081/", "https://127.0.0.1:8080/", "http://localhost:8080/", "http://127.0.0.1:8080@evil.test/", "http://u@127.0.0.1:8080/", "about:blank", "data:text/html,http://127.0.0.1:8080/", ""] {
+        assert !browser_trusts(policy, url)
+    }
+    assert !browser_trusts(BrowserPolicy { allow_private: true, trusted: "" }, "about:blank")
+}
+
+/// Takes over the HTML that a script session reports. Changed documents get new node ids.
+priv fn browser_refresh(mut doc: BrowserDoc, reported: str) -> Result<(), str> {
+    if reported == doc.reported { return .Ok(()) }
+    let (output, tree, title) = browser_parse(reported, doc.url)?
+    doc.html = output
+    doc.tree = move tree
+    doc.title = title
+    doc.reported = reported.clone()
+    doc.base = 0
+    .Ok(())
+}
+
+/// Starts the scripts of a trusted page. The final URL decides, so a redirect cannot carry trust along.
+priv fn browser_start(move doc: BrowserDoc, page: Page, policy: BrowserPolicy) -> Result<BrowserDoc, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if !browser_trusts(policy, page.url) || !doc.kind.contains("html") { return .Ok(move doc) }
+    let source = match decode(page.body, page.content_type) {
+        .Ok(text) => text.clone(),
+        .Err(reason) => return .Err(reason.clone()),
+    }
+    let update = live_step(0, source, page.url, "{\"op\":\"open\"}", policy.allow_private)?
+    doc.live = update.handle
+    if browser_refresh(mut doc, update.html) is .Err(reason) {
+        browser_forget(move doc)
+        return .Err(reason.clone())
+    }
+    .Ok(move doc)
+}
+
+/// Every document that leaves the store ends here. Call it without holding the store.
+priv fn browser_forget(move doc: BrowserDoc) {
+    if doc.live != 0 { live_close(doc.live) }
+}
+
+/// Runs one command in a page's script session. Returns `.None` for a page without a session.
+priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool) -> Option<Result<BrowserRun, str>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if doc.live == 0 { return .None }
+    let stepped = live_step(doc.live, "", doc.url, command, allow_private)
+    match stepped {
+        .Ok(update) => match browser_refresh(mut doc, update.html) {
+            .Ok(_) => .Some(.Ok(BrowserRun { value: update.value.clone(), changed: doc.base == 0, navigate: update.navigate.clone() })),
+            .Err(reason) => .Some(.Err(reason.clone())),
+        },
+        .Err(reason) => {
+            // A script can change the page before it throws, so ask for the document again.
+            let again = live_step(doc.live, "", doc.url, "{\"op\":\"eval\",\"expression\":\"0\"}", allow_private)
+            if again is .Ok(update) { let _ = browser_refresh(mut doc, update.html) }
+            .Some(.Err(reason.clone()))
+        },
+    }
+}
+
+/// Removes the tabs that `gone` picks and ends their script sessions. Returns whether there were any.
+priv fn browser_remove(store: view std.sync.Mutex<BrowserState>, gone: BrowserTab -> bool) -> bool {
+    let removed: Vec<BrowserTab> = []
+    store.with(|mut s: BrowserState| -> () {
+        let i: u64 = 0
+        while i < s.tabs.len() {
+            if gone(s.tabs[i]) { removed.push(s.tabs.remove(i) ?? return) } else { i += 1 }
+        }
+    })
+    let any = !removed.is_empty()
+    // A document that is being read is not in its tab. `browser_read` ends that one.
+    for tab in mut removed { if tab.doc.take() is .Some(doc) { browser_forget(move doc) } }
+    any
+}
+
+priv fn browser_fetch(url: str, policy: BrowserPolicy, timeout: u64) -> Result<BrowserDoc, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let loader = browser_id()
     if url == "about:blank" {
@@ -163,49 +280,60 @@ priv fn browser_fetch(url: str, allow_private: bool, timeout: u64) -> Result<Bro
         }
     }
     let parsed = std.url.parse(url) catch { std.Malformed { .. } => return .Err("invalid HTTP or HTTPS URL") }
-    match fetch_url(parsed.href(), allow_private, "ichor/0.1.0", timeout) {
-        .Ok(page) => browser_doc(page, loader),
+    match fetch_url(parsed.href(), policy.allow_private, "ichor/0.1.0", timeout) {
+        .Ok(page) => match move browser_doc(page, loader) {
+            .Ok(doc) => browser_start(move doc, page, policy),
+            .Err(reason) => .Err(reason),
+        },
         .Err(reason) => .Err(reason.clone()),
     }
 }
 
 /// Opens a tab once its first page has loaded, so a failed load leaves nothing behind.
-priv fn browser_open(store: view std.sync.Mutex<BrowserState>, url: str, context: str, allow_private: bool, timeout: u64) -> Result<str, str>
+priv fn browser_open(store: view std.sync.Mutex<BrowserState>, url: str, context: str, policy: BrowserPolicy, timeout: u64) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let id = browser_id()
-    match move browser_fetch(url, allow_private, timeout) {
+    match move browser_fetch(url, policy, timeout) {
         .Err(reason) => .Err(reason),
         .Ok(doc) => {
             let slot = Option.Some(move doc)
-            store.with(|mut s: BrowserState| -> Result<str, str> {
+            let done = store.with(|mut s: BrowserState| -> Result<str, str> {
                 if s.tabs.len() >= BROWSER_MAX_TABS { return .Err("too many open pages (limit 64)") }
                 let .Some(fresh) = slot.take() else { return .Err(BROWSER_NO_PAGE) }
                 fresh.base = browser_take(mut s, fresh.tree.nodes().len() * 2 + 1)
                 let entry = BrowserEntry { id: browser_take(mut s, 1), url: fresh.url.clone(), title: fresh.title.clone() }
                 let owner = if context.is_empty() { s.default_context.clone() } else { context.clone() }
-                s.tabs.push(BrowserTab { id: id.clone(), context: owner, doc: fresh, history: [entry] })
+                let view = cdp_view(id, owner, fresh)
+                s.tabs.push(BrowserTab { view, doc: .Some(fresh), history: [entry] })
                 .Ok(id.clone())
             })
+            if slot.take() is .Some(left) { browser_forget(move left) }
+            done
         },
     }
 }
 
 /// Loads `url` without holding the store, then commits it. A failed load keeps the current page.
-priv fn browser_go(store: view std.sync.Mutex<BrowserState>, tab: str, url: str, how: BrowserMove, allow_private: bool, timeout: u64) -> Result<str, str>
+priv fn browser_go(store: view std.sync.Mutex<BrowserState>, tab: str, url: str, how: BrowserMove, policy: BrowserPolicy, timeout: u64) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    match move browser_fetch(url, allow_private, timeout) {
+    match move browser_fetch(url, policy, timeout) {
         .Err(reason) => .Err(reason),
         .Ok(doc) => {
             let slot = Option.Some(move doc)
-            store.with(|mut s: BrowserState| -> Result<str, str> {
+            let done = store.with(|mut s: BrowserState| -> Result<str, str> {
                 let .Some(i) = browser_find(s, tab) else { return .Err(BROWSER_NO_PAGE) }
                 let .Some(fresh) = slot.take() else { return .Err(BROWSER_NO_PAGE) }
                 fresh.base = browser_take(mut s, fresh.tree.nodes().len() * 2 + 1)
                 let loader = fresh.loader.clone()
                 let id = browser_take(mut s, 1)
+                let old = s.tabs[i].doc.take()
                 browser_commit(mut s.tabs[i], move fresh, how, id)
+                // A large document takes a while to free, so that happens after the store is released.
+                slot = move old
                 .Ok(loader)
             })
+            if slot.take() is .Some(left) { browser_forget(move left) }
+            done
         },
     }
 }
@@ -223,7 +351,44 @@ priv fn browser_commit(mut tab: BrowserTab, move doc: BrowserDoc, how: BrowserMo
             if tab.history.find_index(|e| e.id == wanted) is .Some(at) { tab.at = at }
         },
     }
-    tab.doc = move doc
+    tab.view = cdp_view(tab.view.id, tab.view.context, doc)
+    tab.doc = .Some(move doc)
+}
+
+/// Runs `read` on a page's document without holding the store, so slow reads of one page do not delay
+/// the others. `read` may refresh the document. A page that navigates meanwhile keeps its new document. Returns `.None` when there is no such page.
+priv fn browser_read<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read: (mut BrowserDoc) -> T) -> Option<T> needs { std.sys.Clock } {
+    loop {
+        let slot: Option<BrowserDoc> = .None
+        let known = store.with(|mut s: BrowserState| -> bool {
+            let .Some(i) = browser_find(s, tab) else { return false }
+            slot = s.tabs[i].doc.take()
+            true
+        })
+        if !known { return .None }
+        if slot.take() is .Some(doc) {
+            let answer = read(mut doc)
+            let loader = doc.loader.clone()
+            slot = .Some(move doc)
+            store.with(|mut s: BrowserState| -> () {
+                if browser_find(s, tab) is .Some(i) {
+                    if s.tabs[i].view.loader != loader { return }
+                    let .Some(back) = slot.take() else { return }
+                    if back.base == 0 {
+                        back.base = browser_take(mut s, back.tree.nodes().len() * 2 + 1)
+                        s.tabs[i].view = cdp_view(tab, s.tabs[i].view.context, back)
+                        let at = s.tabs[i].at
+                        s.tabs[i].history[at].title = back.title.clone()
+                    }
+                    s.tabs[i].doc = .Some(move back)
+                }
+            })
+            if slot.take() is .Some(left) { browser_forget(move left) }
+            return .Some(answer)
+        }
+        // Another client is reading this page.
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
 }
 
 /// The entry `step` places from the current one, as its URL and move.
@@ -250,9 +415,7 @@ priv fn browser_shot(store: view std.sync.Mutex<BrowserState>, tab: str, width: 
         if std.sys.Clock.now() >= deadline { return .Err("too many screenshots are being drawn") }
         std.sys.Clock.sleep(std.time.millis(5))
     }
-    let source = store.with(|mut s: BrowserState| -> Option<str> {
-        if browser_find(s, tab) is .Some(i) { .Some(s.tabs[i].doc.html.clone()) } else { .None }
-    })
+    let source: Option<str> = browser_read(store, tab, |mut doc| doc.html.clone())
     let drawn: Result<Vec<u8>, str> = match source { .Some(text) => screenshot(text, width, height), .None => .Err(BROWSER_NO_PAGE) }
     store.with(|mut s: BrowserState| -> () { s.drawing -= 1 })
     let png = drawn?

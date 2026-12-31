@@ -232,3 +232,25 @@ test "hostile pages end in an error or an image, not a hang" {
     assert screenshot("<table><tr>${"<td colspan=1000 rowspan=1000>x".repeat(500)}</table>", 50, 50).is_ok()
     assert screenshot("<p style='font-size:1e9px;margin:-1e9px;width:1e9px'>x</p><svg width=99999 height=99999></svg>", 50, 50).is_ok()
 }
+
+test "negative margins never make a box shorter than nothing" {
+    let p = shot("$BARE<div style='overflow:hidden'><p style='margin:0 0 -50px;height:10px'></p></div><div style='height:10px;background:#0000ff'></div>", 20, 20)
+    assert rgb(p, 5, 5) == (0, 0, 255) && rgb(p, 5, 12) == (255, 255, 255)
+}
+
+test "layout records whole border boxes, painted or not" {
+    let .Ok(page) = page_layout("$BARE<div style='position:relative;top:5px;width:30px;height:20px;overflow:hidden'><p style='margin:0 0 0 20px;width:40px;height:50px;background:red'></p></div><ul style='display:flex;height:9px;margin:0;padding:0'><li></li></ul>", 100, 100) else { assert false; return }
+    let found: Vec<str> = []
+    for item in page.l.items {
+        if item.kind is .Edge { found.push("${page.l.d.tree.nodes()[item.node].tag} ${item.x.to_i64()} ${item.y.to_i64()} ${item.w.to_i64()} ${item.h.to_i64()}") }
+    }
+    assert found.contains("div 0 5 30 20") && found.contains("p 20 5 40 50")
+    assert found.contains("ul 0 20 100 9") && found.contains("li 0 20 0 9")
+}
+
+test "negative padding is ignored" {
+    for bad in ["padding:-50%", "padding:3px -5px", "padding-left:-9px", "min-width:0;padding:calc(1% - 90px) 5px 5px;margin-top:5px"] {
+        let p = shot("$BARE<div style='padding:5px;$bad;width:10px;height:10px;background:#0000ff'></div>", 40, 40)
+        assert rgb(p, 19, 19) == (0, 0, 255) && rgb(p, 20, 19) == (255, 255, 255) && rgb(p, 19, 20) == (255, 255, 255)
+    }
+}

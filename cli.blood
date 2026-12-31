@@ -48,6 +48,8 @@ pub struct Options {
     port: Option<u64>,
     @cli.Command(help: "Serve MCP over HTTP on 127.0.0.1 instead of stdio")
     http: bool,
+    @cli.Command(help: "serve only: run the scripts of pages from this origin, given as http://127.0.0.1:PORT. Needs --allow-private-network and the V8 build")
+    trusted_origin: Option<str>,
     @cli.Command(help: "List only the basic MCP tools. The others can still be called by name")
     slim: bool,
 }
@@ -62,7 +64,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
         "ichor identity show NAME | list | remove NAME",
         "ichor worker [--allow-private-network]",
         "ichor mcp [--slim] [--http [--port PORT]] [--allow-private-network]",
-        "ichor serve [--port PORT] [--allow-private-network]",
+        "ichor serve [--port PORT] [--allow-private-network [--trusted-origin ORIGIN]]",
         "ichor webdriver [--port PORT] [--allow-private-network]",
     ])
     cli.parse_spec<Options>(move spec, args)?
@@ -150,7 +152,30 @@ priv fn page_usage_error(o: Options) -> Option<str> {
     .None
 }
 
+/// Scripts get only one literal loopback origin. A host name would leave the choice of server to DNS.
+priv fn trusted_usage_error(o: Options) -> Option<str> {
+    let .Some(origin) = o.trusted_origin else { return .None }
+    if o.command != "serve" { return .Some("--trusted-origin requires serve") }
+    if !o.allow_private_network { return .Some("--trusted-origin requires --allow-private-network") }
+    let invalid = "--trusted-origin must be http://127.0.0.1:PORT"
+    let raw = origin.strip_prefix("http://127.0.0.1:") catch { NotFound => return .Some(invalid) }
+    let port = std.num.parse_u64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return .Some(invalid) }
+    if port == 0 || port > 65535 || "$port" != raw { return .Some(invalid) }
+    .None
+}
+
+test "scripts can be trusted only for one literal loopback origin" {
+    assert line_error("serve --allow-private-network --trusted-origin http://127.0.0.1:8080")? is .None
+    for line in ["serve --trusted-origin http://127.0.0.1:8080", "webdriver --allow-private-network --trusted-origin http://127.0.0.1:8080", "fetch --allow-private-network --trusted-origin http://127.0.0.1:8080 url"] {
+        assert line_error(line)? is .Some(_)
+    }
+    for origin in ["http://127.0.0.1", "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:080", "http://127.0.0.1:80/", "https://127.0.0.1:80", "http://localhost:80", "http://[::1]:80", "http://127.0.0.1:80@evil.test", "http://127.0.0.1.evil.test:80", "*"] {
+        assert line_error("serve --allow-private-network --trusted-origin $origin")? is .Some(_)
+    }
+}
+
 pub fn usage_error(o: Options) -> Option<str> {
+    if trusted_usage_error(o) is .Some(reason) { return .Some(reason) }
     let services: Vec<str> = ["mcp", "serve", "webdriver", "worker", "identity"]
     if services.contains(o.command) { return service_usage_error(o) }
     if o.command != "fetch" && o.command != "scrape" {

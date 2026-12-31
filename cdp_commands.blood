@@ -18,6 +18,8 @@ priv struct CdpSession {
     seen: std.json.Value = .Null
     worlds: Vec<CdpScript> = []
     contexts: Vec<u64> = []
+    /// Those of `contexts` that are isolated worlds.
+    isolated: Vec<u64> = []
 }
 
 /// A registered new-document script. It never holds code, only the isolated world it asks for.
@@ -28,7 +30,7 @@ priv struct CdpScript {
 
 priv struct CdpClient {
     owner: u64
-    allow_private: bool
+    policy: BrowserPolicy
     sessions: Vec<CdpSession>
     before: Vec<str> = []
     after: Vec<str> = []
@@ -39,7 +41,7 @@ priv struct CdpError {
     message: str
 }
 
-/// What events need to know about a page, copied out of the store.
+/// What events and listings need to know about a page.
 priv struct CdpView {
     id: str
     context: str
@@ -49,6 +51,8 @@ priv struct CdpView {
     loader: str
     status: u16
     bytes: u64
+    /// Whether the page runs scripts.
+    live: bool
 }
 
 priv fn cdp_fail(message: str) -> Result<str, CdpError> { .Err(CdpError { code: -32000, message: message.clone() }) }
@@ -87,22 +91,21 @@ priv fn cdp_admits(filter: std.json.Value, kind: str) -> bool {
     false
 }
 
-priv fn cdp_view(tab: BrowserTab) -> CdpView {
+priv fn cdp_view(id: str, context: str, doc: BrowserDoc) -> CdpView {
     CdpView {
-        id: tab.id.clone(), context: tab.context.clone(), url: tab.doc.url.clone(),
-        kind: tab.doc.kind.clone(), title: tab.doc.title.clone(), loader: tab.doc.loader.clone(),
-        status: tab.doc.status, bytes: tab.doc.bytes,
+        id: id.clone(), context: context.clone(), url: doc.url.clone(), kind: doc.kind.clone(),
+        title: doc.title.clone(), loader: doc.loader.clone(), status: doc.status, bytes: doc.bytes, live: doc.live != 0,
     }
 }
 
 priv fn cdp_look(store: view std.sync.Mutex<BrowserState>, id: str) -> Option<CdpView> {
     store.with(|mut s: BrowserState| -> Option<CdpView> {
-        if browser_find(s, id) is .Some(i) { .Some(cdp_view(s.tabs[i])) } else { .None }
+        if browser_find(s, id) is .Some(i) { .Some(s.tabs[i].view.clone()) } else { .None }
     })
 }
 
 priv fn cdp_views(store: view std.sync.Mutex<BrowserState>) -> Vec<CdpView> {
-    store.with(|mut s: BrowserState| -> Vec<CdpView> { s.tabs.map(|t| cdp_view(t)) })
+    store.with(|mut s: BrowserState| -> Vec<CdpView> { s.tabs.map(|t| t.view.clone()) })
 }
 
 /// The tab id behind a target id, and whether the target is the wrapper.
@@ -166,23 +169,19 @@ priv fn cdp_gone(mut c: CdpClient, tab: str) {
 }
 
 priv fn cdp_close(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, tab: str) -> bool {
-    let closed = store.with(|mut s: BrowserState| -> bool {
-        let .Some(i) = browser_find(s, tab) else { return false }
-        let _ = s.tabs.remove(i) ?? return false
-        true
-    })
+    let closed = browser_remove(store, |t| t.view.id == tab)
     if closed { cdp_gone(mut c, tab) }
     closed
 }
 
 /// Disposes of the contexts that die with their connection.
 priv fn cdp_release(store: view std.sync.Mutex<BrowserState>, owner: u64) {
+    let dead: Vec<str> = []
     store.with(|mut s: BrowserState| -> () {
-        let dead: Vec<str> = []
         for context in s.contexts { if context.owner == owner { dead.push(context.id.clone()) } }
         s.contexts.retain(|x| !dead.contains(x.id))
-        s.tabs.retain(|t| !dead.contains(t.context))
     })
+    let _ = browser_remove(store, |t| dead.contains(t.view.context))
 }
 
 priv fn cdp_frame(v: CdpView) -> str {
@@ -196,10 +195,11 @@ priv fn cdp_origin(url: str) -> str {
     if parsed.scheme == "http" || parsed.scheme == "https" { parsed.origin() } else { "://" }
 }
 
-/// Queues a context event for session `at`. Contexts name a document. They cannot run code.
+/// Queues a context event for session `at`. Only the main context of a trusted page can run code.
 priv fn cdp_context(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, v: CdpView, world: Option<str>) -> u64 {
     let id = store.with(|mut s: BrowserState| -> u64 { browser_take(mut s, 1) })
     c.sessions[at].contexts.push(id)
+    if world is .Some(_) { c.sessions[at].isolated.push(id) }
     if !c.sessions[at].runtime { return id }
     let kind = if world is .None { "default" } else { "isolated" }
     let name = world ?? ""
@@ -250,6 +250,7 @@ priv fn cdp_loaded(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, v
         if page { c.after.push(cdp_event(session, "Page.frameStartedLoading", frame)) }
         cdp_lifecycle(mut c, i, v, "init")
         c.sessions[i].contexts = []
+        c.sessions[i].isolated = []
         if c.sessions[i].runtime { c.after.push(cdp_event(session, "Runtime.executionContextsCleared", "{}")) }
         if page { c.after.push(cdp_event(session, "Page.frameNavigated", "{\"frame\":${cdp_frame(v)},\"type\":\"Navigation\"}")) }
         let _ = cdp_context(store, mut c, i, v, .None)
@@ -310,10 +311,8 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     if tab.is_empty() || wrapper { return missing }
     let .Some(view_now) = cdp_look(store, tab) else { return cdp_fail(BROWSER_NO_PAGE) }
     if method.starts_with("DOM.") {
-        return store.with(|mut s: BrowserState| -> Result<str, CdpError> {
-            let .Some(i) = browser_find(s, tab) else { return cdp_fail(BROWSER_NO_PAGE) }
-            cdp_dom(s.tabs[i].doc, method, params, mut c, at)
-        })
+        let answer: Option<Result<str, CdpError>> = browser_read(store, tab, |mut doc| cdp_dom(doc, method, params, mut c, at))
+        return answer ?? cdp_fail(BROWSER_NO_PAGE)
     }
     if method.starts_with("Page.") { return cdp_page(store, mut c, at, view_now, method, params) }
     match method {
@@ -347,15 +346,146 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
                 if !c.sessions[at].contexts.contains(value.as_u64() ?? 0) { return cdp_fail("Cannot find context with specified id") }
             }
             let source = cdp_text(params, if evaluate { "expression" } else { "functionDeclaration" })
-            let answer = store.with(|mut s: BrowserState| -> Option<str> {
-                if browser_find(s, tab) is .Some(i) { cdp_property(s.tabs[i].doc, source, !evaluate) } else { .None }
-            })
-            match answer {
+            if evaluate && view_now.live {
+                if cdp_evaluate(store, mut c, at, tab, source, params) is .Some(result) { return result.clone() }
+            }
+            let answer: Option<Option<str>> = browser_read(store, tab, |mut doc| cdp_property(doc, source, !evaluate))
+            match answer ?? .None {
                 .Some(text) => .Ok("{\"result\":{\"type\":\"string\",\"value\":${cdp_json(text)}}}"),
                 .None => cdp_fail(CDP_NO_SCRIPT),
             }
         },
+        "Input.insertText" => {
+            if !view_now.live { return missing }
+            let .Some(value) = params.get_view("text") else { return cdp_invalid("text must be a string") }
+            let .Some(text) = value.as_str() else { return cdp_invalid("text must be a string") }
+            cdp_input(store, mut c, at, tab, method, "{\"op\":\"insert\",\"text\":${cdp_json(text)}}")
+        },
+        "Input.dispatchMouseEvent" => {
+            // Static pages cannot react to input.
+            if !view_now.live { return missing }
+            match cdp_mouse(params) {
+                .Ok(command) => cdp_input(store, mut c, at, tab, method, command),
+                .Err(reason) => cdp_invalid(reason),
+            }
+        },
         _ => missing,
+    }
+}
+
+/// Runs a command in a trusted page's scripts, or returns `.None` for any other page.
+priv fn cdp_live(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, command: str) -> Option<Result<str, str>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let allow = c.policy.allow_private
+    // The page lays itself out for the viewport of the session that asks.
+    let full = "${command[0..command.len() - 1]},\"width\":${c.sessions[at].width},\"height\":${c.sessions[at].height}}"
+    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| browser_run(mut doc, full, allow))
+    let .Some(result) = ran ?? .None else { return .None }
+    match result {
+        .Err(reason) => .Some(.Err(reason.clone())),
+        .Ok(run) => {
+            if run.changed {
+                for i in 0..c.sessions.len() {
+                    if c.sessions[i].target == tab { c.after.push(cdp_event(c.sessions[i].id, "DOM.documentUpdated", "{}")) }
+                }
+            }
+            if !run.navigate.is_empty() {
+                // Scripts may not make this server contact another origin.
+                if !browser_trusts(c.policy, run.navigate) { return .Some(.Err("the page tried to open another origin, which is blocked")) }
+                if cdp_navigate(store, mut c, tab, run.navigate, .Push) is .Err(reason) { return .Some(.Err(reason.clone())) }
+            }
+            .Some(.Ok(run.value.clone()))
+        },
+    }
+}
+
+/// Evaluates in a trusted page's main context. Results are always copied, never kept as remote objects.
+priv fn cdp_evaluate(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, source: str, params: std.json.Value) -> Option<Result<str, CdpError>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if cdp_flag(params, "awaitPromise") { return .Some(cdp_invalid("awaitPromise is not supported")) }
+    if params.get_view("contextId") is .Some(value) {
+        if c.sessions[at].isolated.contains(value.as_u64() ?? 0) { return .Some(cdp_invalid("isolated worlds cannot run scripts")) }
+    }
+    let .Some(ran) = cdp_live(store, mut c, at, tab, "{\"op\":\"eval\",\"expression\":${cdp_json(source)}}") else { return .None }
+    match ran {
+        .Err(reason) => {
+            let error = "{\"type\":\"object\",\"subtype\":\"error\",\"description\":${cdp_json(reason)}}"
+            .Some(.Ok("{\"result\":$error,\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\",\"lineNumber\":0,\"columnNumber\":0,\"exception\":$error}}"))
+        },
+        .Ok(value) => .Some(cdp_result(value, cdp_flag(params, "returnByValue"))),
+    }
+}
+
+/// A JSON value as a CDP remote object. An empty text stands for `undefined`.
+priv fn cdp_result(raw: str, by_value: bool) -> Result<str, CdpError> {
+    if raw.is_empty() { return .Ok("{\"result\":{\"type\":\"undefined\"}}") }
+    let value = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return cdp_fail("the script engine returned an invalid value") }
+    if (value.is_object() || value.is_array()) && !by_value { return cdp_invalid("an object result needs returnByValue") }
+    let kind = if value.is_null() { "\"object\",\"subtype\":\"null\"" }
+        else if value.is_array() { "\"object\",\"subtype\":\"array\"" }
+        else if value.is_object() { "\"object\"" }
+        else if value.as_str() is .Some(_) { "\"string\"" }
+        else if value.as_bool() is .Some(_) { "\"boolean\"" }
+        else { "\"number\"" }
+    .Ok("{\"result\":{\"type\":$kind,\"value\":$raw}}")
+}
+
+test "script values become remote objects" {
+    for (raw, want) in [
+        ("", "{\"type\":\"undefined\"}"), ("null", "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}"),
+        ("[1]", "{\"type\":\"object\",\"subtype\":\"array\",\"value\":[1]}"), ("{}", "{\"type\":\"object\",\"value\":{}}"),
+        ("\"a\"", "{\"type\":\"string\",\"value\":\"a\"}"), ("true", "{\"type\":\"boolean\",\"value\":true}"), ("1.5", "{\"type\":\"number\",\"value\":1.5}"),
+    ] {
+        assert cdp_result(raw, true) is .Ok(text) && text == "{\"result\":$want}"
+    }
+    assert cdp_result("{}", false) is .Err(_)
+    assert cdp_result("nonsense", true) is .Err(_)
+}
+
+/// Sends an input event to a trusted page.
+priv fn cdp_input(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: u64, tab: str, method: str, command: str) -> Result<str, CdpError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let .Some(ran) = cdp_live(store, mut c, at, tab, command) else {
+        return .Err(CdpError { code: -32601, message: "'$method' is not supported on a page without scripts" })
+    }
+    match ran {
+        .Ok(_) => .Ok("{}"),
+        .Err(reason) => cdp_fail(reason),
+    }
+}
+
+/// The session command for a mouse event.
+priv fn cdp_mouse(params: std.json.Value) -> Result<str, str> {
+    let kind = cdp_text(params, "type")
+    if !(kind is "mousePressed" | "mouseReleased" | "mouseMoved") { return .Err("type must be mousePressed, mouseReleased or mouseMoved") }
+    let button = if params.get_view("button") is .Some(value) { value.as_str() ?? "" } else { "none" }
+    if !(button is "none" | "left" | "middle" | "right" | "back" | "forward") { return .Err("unknown button") }
+    let numbers = ""
+    for key in ["x", "y"] {
+        let given: Option<f64> = if params.get_view(key) is .Some(value) { value.as_f64() } else { .None }
+        let .Some(n) = given else { return .Err("$key must be a number") }
+        numbers.push(",\"$key\":${std.json.encode(n)}")
+    }
+    for key in ["buttons", "clickCount", "modifiers"] {
+        let given: Option<u64> = if params.get_view(key) is .Some(value) { value.as_u64() } else { .Some(0) }
+        let .Some(n) = given else { return .Err("$key must be a non-negative integer") }
+        numbers.push(",\"$key\":$n")
+    }
+    .Ok("{\"op\":\"mouse\",\"type\":\"$kind\",\"button\":\"$button\"$numbers}")
+}
+
+test "mouse events are checked before they reach a page" {
+    for (text, want) in [
+        ("{\"type\":\"mousePressed\",\"x\":1.5,\"y\":2,\"button\":\"left\",\"buttons\":1,\"clickCount\":1,\"extra\":\"no\"}", true),
+        ("{\"type\":\"mouseWheel\",\"x\":1,\"y\":2}", false), ("{\"type\":\"mouseMoved\",\"x\":1}", false),
+        ("{\"type\":\"mouseMoved\",\"x\":1,\"y\":\"2\"}", false), ("{\"type\":\"mouseMoved\",\"x\":1,\"y\":2,\"button\":\"\\\"\"}", false),
+    ] {
+        let made = cdp_mouse(std.json.Value.parse(text)?)
+        assert made is .Ok(_) == want
+        if made is .Ok(command) {
+            assert std.json.Value.parse(command)?.get_view("x") is .Some(x) && x.as_f64() == .Some(1.5)
+            assert !command.contains("extra")
+        }
     }
 }
 
@@ -507,7 +637,7 @@ priv fn cdp_target(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, a
             })
             if !known { return cdp_fail("Failed to find browser context with id") }
             let url = cdp_text(params, "url")
-            match browser_open(store, if url.is_empty() { "about:blank" } else { url }, context, c.allow_private, CDP_TIMEOUT) {
+            match browser_open(store, if url.is_empty() { "about:blank" } else { url }, context, c.policy, CDP_TIMEOUT) {
                 .Err(reason) => cdp_fail(reason),
                 .Ok(id) => {
                     if cdp_look(store, id) is .Some(v) { cdp_announce(mut c, v) }
@@ -556,7 +686,7 @@ priv fn cdp_target(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, a
 /// Runs a load and answers with its frame. A failure is part of the result, as in Chrome.
 priv fn cdp_navigate(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, tab: str, url: str, how: BrowserMove) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    match browser_go(store, tab, url, how, c.allow_private, CDP_TIMEOUT) {
+    match browser_go(store, tab, url, how, c.policy, CDP_TIMEOUT) {
         .Err(reason) => .Err(reason.clone()),
         .Ok(loader) => {
             if cdp_look(store, tab) is .Some(v) { cdp_loaded(store, mut c, v) }

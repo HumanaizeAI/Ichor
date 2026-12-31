@@ -1,28 +1,96 @@
-/// CSS selectors over a parsed page. Each part of a selector narrows a set with one flag per
-/// node, and a combinator moves a set along parent or sibling links in one pass. Nothing
-/// backtracks, so time grows with nodes times selector parts.
+/// CSS selectors over a parsed page. Selectors are parsed and validated once into a flat plan
+/// before touching the tree, then executed with zero-allocation single-pass or sparse-frontier
+/// paths when possible and a non-backtracking linear-time fallback otherwise.
 namespace ichor
 
 priv const SELECTOR_MAX_BYTES: u64 = 4096
 priv const SELECTOR_MAX_PARTS: u64 = 256
 priv const SELECTOR_MAX_NESTING: u64 = 16
 
+priv const FLAG_TAG: u8 = 1u8
+priv const FLAG_ID: u8 = 2u8
+priv const FLAG_CLASSES: u8 = 4u8
+priv const FLAG_ATTRS: u8 = 8u8
+priv const FLAG_PSEUDOS: u8 = 16u8
+priv const FLAG_NEED_ATTRS: u8 = 14u8
+
 priv struct SelectorError { at: u64, why: str }
 
-priv struct SelectorStep { combinator: u8, matches: Vec<bool> }
+priv struct AttrCheck {
+    name: str
+    /// 0 for presence (`[attr]`), otherwise `'='`, `'|'`, `'~'`, `'^'`, `'$'`, `'*'`.
+    operator: u8
+    /// Already ASCII-lowercased when `fold` is true.
+    want: str
+    fold: bool
+}
 
-/// `live` marks elements outside `<template>` contents, which selectors cannot see. Node 0 is
-/// the document and never live, so it also stands for "no parent" and "no previous sibling".
-priv struct SelectorQuery {
+@derive(Copy)
+priv enum Pseudo {
+    FirstChild
+    LastChild
+    OnlyChild
+    FirstOfType
+    LastOfType
+    OnlyOfType
+    Nth { step: i64, offset: i64, by_type: bool, from_end: bool, of_list: Option<u64> }
+    Root
+    Empty
+    Link
+    Checked
+    Required
+    Optional
+    Disabled
+    Enabled
+    Never
+    Is(u64)
+    Not(u64)
+    Has(u64)
+}
+
+priv struct CompoundSel {
+    tag: str = ""
+    tag_len: u64 = 0
+    tag_b0: u8 = 0
+    tag_last: u8 = 0
+    id: str = ""
+    classes: Vec<str> = []
+    attrs: Vec<AttrCheck> = []
+    pseudos: Vec<Pseudo> = []
+    flags: u8 = 0
+    never: bool = false
+    has_root: bool = false
+    local_only: bool = true
+    simple_pos: bool = false
+    pos_index: u64 = 0
+}
+
+priv struct ComplexStep {
+    combinator: u8
+    compound: CompoundSel
+}
+
+priv struct ComplexSel {
+    steps: Vec<ComplexStep>
+    never: bool = false
+    frontier_ok: bool = true
+}
+
+priv struct SelectorPlan {
+    lists: Vec<Vec<ComplexSel>>
+    root: u64
+    needs_previous: bool = false
+}
+
+priv struct SelectorParser {
     source: view str
-    tree: view html.Tree
-    live: Vec<bool>
-    parent: Vec<u64>
-    previous: Vec<u64>
+    bytes: [u8]
     at: u64 = 0
     parts: u64 = 0
     nesting: u64 = 0
     in_has: bool = false
+    lists: Vec<Vec<ComplexSel>> = []
+    needs_previous: bool = false
 }
 
 /// Indices into `tree.nodes()` of the elements `selector` matches, unique and in document order.
@@ -35,68 +103,61 @@ pub fn select_nodes(tree: html.Tree, selector: str) -> Result<Vec<u64>, str> {
     if selector.len() > SELECTOR_MAX_BYTES {
         return .Err("invalid selector: longer than $SELECTOR_MAX_BYTES bytes")
     }
-    let count = tree.nodes().len()
-    let query = SelectorQuery {
-        source: selector,
-        tree,
-        live: Vec.filled(count, false),
-        parent: Vec.filled(count, 0u64),
-        previous: Vec.filled(count, 0u64),
-    }
-    // The parser appends nodes as it meets them, so every parent precedes its children.
-    for id in 0..count {
-        if id != 0 && (!query.live[id] || tree.nodes()[id].tag == "template") { continue }
-        let previous: u64 = 0
-        for child in tree.children(id) {
-            if !(tree.nodes()[child].kind is .Element) { continue }
-            query.live[child] = true
-            query.parent[child] = id
-            query.previous[child] = previous
-            previous = child
-        }
-    }
-    let matches = query.whole() catch {
+    let plan = parse_selector(selector) catch {
         SelectorError { at, why } => { return .Err("invalid selector at byte $at: $why") }
     }
-    let found: Vec<u64> = []
-    for id in 0..count { if matches[id] { found.push(id) } }
-    .Ok(found)
+    let nodes: [html.Node] = tree.nodes()
+    if nodes.len <= 1 { return .Ok([]) }
+    .Ok(execute_plan(tree, nodes, plan))
 }
 
-priv fn SelectorQuery.whole(mut q: SelectorQuery) -> Vec<bool> fails { SelectorError } {
-    let matches = q.list(false)?
-    if q.at < q.source.len() { q.reject("unexpected character")? }
-    matches
+// ---------------------------------------------------------------------------
+// Parsing into a flat SelectorPlan (zero tree work before validation succeeds)
+// ---------------------------------------------------------------------------
+
+priv fn parse_selector(selector: str) -> SelectorPlan fails { SelectorError } {
+    let p = SelectorParser { source: selector, bytes: selector }
+    let root = p.parse_list(false, false)?
+    if p.at < p.bytes.len { p.reject("unexpected character")? }
+    SelectorPlan {
+        lists: p.lists,
+        root,
+        needs_previous: p.needs_previous,
+    }
 }
 
-priv fn SelectorQuery.reject(q: SelectorQuery, why: str) fails { SelectorError } {
-    fail SelectorError { at: q.at, why: why.clone() }
+priv fn SelectorParser.reject(p: SelectorParser, why: str) fails { SelectorError } {
+    fail SelectorError { at: p.at, why: why.clone() }
 }
 
 /// The byte `ahead` of the cursor, or 0 past the end. No rule accepts a real NUL byte.
-priv fn SelectorQuery.peek(q: SelectorQuery, ahead: u64 = 0) -> u8 {
-    if q.at + ahead < q.source.len() { q.source.byte(q.at + ahead) } else { 0 }
+@inline
+priv fn SelectorParser.peek(p: SelectorParser, ahead: u64 = 0) -> u8 {
+    let idx = p.at + ahead
+    if idx < p.bytes.len { p.bytes[idx] } else { 0 }
 }
 
-priv fn SelectorQuery.eat(mut q: SelectorQuery, byte: u8) -> bool {
-    if byte == 0 || q.peek() != byte { return false }
-    q.at += 1
+@inline
+priv fn SelectorParser.eat(mut p: SelectorParser, byte: u8) -> bool {
+    if byte == 0 || p.peek() != byte { return false }
+    p.at += 1
     true
 }
 
 /// Skips spaces and comments. Only a space counts as a descendant combinator.
-priv fn SelectorQuery.space(mut q: SelectorQuery) -> bool fails { SelectorError } {
+priv fn SelectorParser.space(mut p: SelectorParser) -> bool fails { SelectorError } {
     let seen = false
     while true {
-        if std.text.is_ascii_space(q.peek()) {
-            q.at += 1
+        let b = p.peek()
+        if std.text.is_ascii_space(b) {
+            p.at += 1
             seen = true
-        } else if q.peek() == '/' && q.peek(1) == '*' {
-            let end = q.at + 2
-            while end + 1 < q.source.len() &&
-                !(q.source.byte(end) == '*' && q.source.byte(end + 1) == '/') { end += 1 }
-            if end + 1 >= q.source.len() { q.reject("unclosed comment")? }
-            q.at = end + 2
+        } else if b == '/' && p.peek(1) == '*' {
+            let end = p.at + 2
+            while end + 1 < p.bytes.len &&
+                !(p.bytes[end] == '*' && p.bytes[end + 1] == '/') { end += 1 }
+            if end + 1 >= p.bytes.len { p.reject("unclosed comment")? }
+            p.at = end + 2
         } else {
             break
         }
@@ -104,218 +165,294 @@ priv fn SelectorQuery.space(mut q: SelectorQuery) -> bool fails { SelectorError 
     seen
 }
 
+@inline
 priv fn is_name_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b >= 128
 }
 
-priv fn SelectorQuery.at_name(q: SelectorQuery) -> bool {
-    let skip: u64 = if q.peek() == '-' { 1 } else { 0 }
-    let first = q.peek(skip)
-    if first == '\\' { return q.at + skip + 1 < q.source.len() && !is_newline(q.peek(skip + 1)) }
+priv fn SelectorParser.at_name(p: SelectorParser) -> bool {
+    let skip: u64 = if p.peek() == '-' { 1 } else { 0 }
+    let first = p.peek(skip)
+    if first == '\\' { return p.at + skip + 1 < p.bytes.len && !is_newline(p.peek(skip + 1)) }
     is_name_byte(first) && !std.text.is_ascii_digit(first) && (first != '-' || skip == 1)
 }
 
+@inline
 priv fn is_newline(b: u8) -> bool { b == 10 || b == 12 || b == 13 }
 
 /// Reads an escape after its backslash.
-priv fn SelectorQuery.escape(mut q: SelectorQuery, mut output: str) fails { SelectorError } {
-    if q.at >= q.source.len() || is_newline(q.peek()) { q.reject("bad escape")? }
-    if !std.text.is_ascii_hexdigit(q.peek()) {
-        let next = std.text.decode_char(q.source, q.at)
+priv fn SelectorParser.escape(mut p: SelectorParser, mut output: str) fails { SelectorError } {
+    if p.at >= p.bytes.len || is_newline(p.peek()) { p.reject("bad escape")? }
+    if !std.text.is_ascii_hexdigit(p.peek()) {
+        let next = std.text.decode_char(p.source, p.at)
         std.text.push_char(mut output, next.c)
-        q.at += next.len
+        p.at += next.len
         return
     }
     let value: u32 = 0
     let digits: u64 = 0
-    while digits < 6 && std.text.is_ascii_hexdigit(q.peek()) {
-        let b = std.text.ascii_lower(q.peek())
+    while digits < 6 && std.text.is_ascii_hexdigit(p.peek()) {
+        let b = std.text.ascii_lower(p.peek())
         let digit = if std.text.is_ascii_digit(b) { b - '0' } else { b - 'a' + 10 }
         value = value * 16 + digit.to_u32()
         digits += 1
-        q.at += 1
+        p.at += 1
     }
-    if q.peek() == 13 && q.peek(1) == 10 { q.at += 2 }
-    else if std.text.is_ascii_space(q.peek()) { q.at += 1 }
+    if p.peek() == 13 && p.peek(1) == 10 { p.at += 2 }
+    else if std.text.is_ascii_space(p.peek()) { p.at += 1 }
     let unknown: std.text.Char = 0xFFFD
     let decoded = std.text.Char.check(value) ?? unknown
     std.text.push_char(mut output, if value == 0 { unknown } else { decoded })
 }
 
-priv fn SelectorQuery.name(mut q: SelectorQuery) -> str fails { SelectorError } {
-    if !q.at_name() { q.reject("expected a name")? }
+priv fn SelectorParser.name(mut p: SelectorParser) -> str fails { SelectorError } {
+    if !p.at_name() { p.reject("expected a name")? }
     let output = ""
     while true {
-        let start = q.at
-        while is_name_byte(q.peek()) { q.at += 1 }
-        output.push(q.source[start..q.at])
-        if q.peek() != '\\' { break }
-        q.at += 1
-        q.escape(mut output)?
+        let start = p.at
+        while is_name_byte(p.peek()) { p.at += 1 }
+        output.push(p.source[start..p.at])
+        if p.peek() != '\\' { break }
+        p.at += 1
+        p.escape(mut output)?
     }
     output
 }
 
-priv fn SelectorQuery.quoted(mut q: SelectorQuery) -> str fails { SelectorError } {
-    let quote = q.peek()
-    q.at += 1
+priv fn SelectorParser.quoted(mut p: SelectorParser) -> str fails { SelectorError } {
+    let quote = p.peek()
+    p.at += 1
     let output = ""
     while true {
-        let start = q.at
-        while q.at < q.source.len() && q.peek() != quote && q.peek() != '\\' &&
-            !is_newline(q.peek()) { q.at += 1 }
-        output.push(q.source[start..q.at])
-        if q.eat(quote) { break }
-        if !q.eat('\\') { q.reject("unclosed string")? }
-        if q.peek() == 13 && q.peek(1) == 10 { q.at += 2 }
-        else if is_newline(q.peek()) { q.at += 1 }
-        else { q.escape(mut output)? }
+        let start = p.at
+        while p.at < p.bytes.len && p.peek() != quote && p.peek() != '\\' &&
+            !is_newline(p.peek()) { p.at += 1 }
+        output.push(p.source[start..p.at])
+        if p.eat(quote) { break }
+        if !p.eat('\\') { p.reject("unclosed string")? }
+        if p.peek() == 13 && p.peek(1) == 10 { p.at += 2 }
+        else if is_newline(p.peek()) { p.at += 1 }
+        else { p.escape(mut output)? }
     }
     output
 }
 
-/// Reads a comma separated list, up to and including `)` when `nested`.
-priv fn SelectorQuery.list(mut q: SelectorQuery, nested: bool, relative: bool = false) -> Vec<bool> fails { SelectorError } {
-    if nested {
-        q.nesting += 1
-        if q.nesting > SELECTOR_MAX_NESTING { q.reject("nested too deeply")? }
-    }
-    let matches = q.complex(relative)?
-    while q.eat(',') {
-        let more = q.complex(relative)?
-        for id in 0..more.len() { if more[id] { matches[id] = true } }
-    }
-    if nested {
-        if !q.eat(')') { q.reject("expected )")? }
-        q.nesting -= 1
-    }
-    matches
+priv fn SelectorParser.count_part(mut p: SelectorParser) fails { SelectorError } {
+    p.parts += 1
+    if p.parts > SELECTOR_MAX_PARTS { p.reject("too many parts")? }
 }
 
-/// Reads compounds joined by combinators. The result is the elements the last compound matches,
-/// or for a relative selector the elements that `:has()` should keep.
-priv fn SelectorQuery.complex(mut q: SelectorQuery, relative: bool) -> Vec<bool> fails { SelectorError } {
-    let steps: Vec<SelectorStep> = []
+priv fn SelectorParser.parse_list(mut p: SelectorParser, nested: bool, relative: bool) -> u64 fails { SelectorError } {
+    if nested {
+        p.nesting += 1
+        if p.nesting > SELECTOR_MAX_NESTING { p.reject("nested too deeply")? }
+    }
+    let items: Vec<ComplexSel> = []
+    items.push(p.parse_complex(relative)?)
+    while p.eat(',') {
+        items.push(p.parse_complex(relative)?)
+    }
+    if nested {
+        if !p.eat(')') { p.reject("expected )")? }
+        p.nesting -= 1
+    }
+    let id = p.lists.len()
+    p.lists.push(move items)
+    id
+}
+
+priv fn SelectorParser.parse_complex(mut p: SelectorParser, relative: bool) -> ComplexSel fails { SelectorError } {
+    let steps: Vec<ComplexStep> = []
     let combinator: u8 = ' '
-    q.space()?
-    if relative && q.peek() is '>' | '+' | '~' {
-        combinator = q.peek()
-        q.at += 1
+    p.space()?
+    if relative && p.peek() is '>' | '+' | '~' {
+        combinator = p.peek()
+        if combinator is '+' | '~' { p.needs_previous = true }
+        p.at += 1
     }
+    let never = false
     while true {
-        q.space()?
-        let matches = q.compound()?
-        steps.push(SelectorStep { combinator, matches })
-        let spaced = q.space()?
-        let next = q.peek()
-        if q.at >= q.source.len() || next is ',' | ')' { break }
+        p.space()?
+        let compound = p.parse_compound()?
+        if compound.never { never = true }
+        steps.push(ComplexStep { combinator, compound })
+        let spaced = p.space()?
+        let next = p.peek()
+        if p.at >= p.bytes.len || next is ',' | ')' { break }
         if next is '>' | '+' | '~' {
             combinator = next
-            q.at += 1
+            if combinator is '+' | '~' { p.needs_previous = true }
+            p.at += 1
         } else if spaced {
             combinator = ' '
         } else {
-            q.reject("unexpected character")?
+            p.reject("unexpected character")?
         }
     }
-    if relative {
-        let reached = q.live.clone()
-        for back in 0..steps.len() {
-            let i = steps.len() - 1 - back
-            keep_common(mut reached, steps[i].matches)
-            reached = q.origins(steps[i].combinator, reached)
+    let frontier_ok = true
+    let i: u64 = 0
+    while i < steps.len() {
+        let j = i + 1
+        while j < steps.len() && steps[j].combinator is '+' | '~' { j += 1 }
+        if j - i == 1 {
+            if !steps[i].compound.local_only && !steps[i].compound.simple_pos {
+                frontier_ok = false
+                break
+            }
+        } else {
+            for k in i..j {
+                if !steps[k].compound.local_only {
+                    frontier_ok = false
+                    break
+                }
+            }
+            if !frontier_ok { break }
         }
-        return reached
+        i = j
     }
-    let reached = std.mem.take(mut steps[0].matches)
-    for i in 1..steps.len() {
-        reached = q.targets(steps[i].combinator, reached)
-        keep_common(mut reached, steps[i].matches)
+    ComplexSel { steps, never, frontier_ok }
+}
+
+priv fn contains_ascii_space(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len {
+        if std.text.is_ascii_space(b[i]) { return true }
     }
-    reached
+    false
 }
 
-priv fn keep_common(mut matches: Vec<bool>, other: Vec<bool>) {
-    for id in 0..matches.len() { if !other[id] { matches[id] = false } }
-}
-
-/// The node one link back from `id`: its parent, or its previous sibling for `+` and `~`.
-priv fn SelectorQuery.link(q: SelectorQuery, combinator: u8, id: u64) -> u64 {
-    if combinator is '+' | '~' { q.previous[id] } else { q.parent[id] }
-}
-
-/// Elements that `combinator` reaches from any element in `from`.
-priv fn SelectorQuery.targets(q: SelectorQuery, combinator: u8, from: Vec<bool>) -> Vec<bool> {
-    let far = combinator is ' ' | '~'
-    let output = Vec.filled(from.len(), false)
-    for id in 1..from.len() {
-        let back = q.link(combinator, id)
-        output[id] = q.live[id] && (from[back] || (far && output[back]))
+priv fn is_local_list(lists: [Vec<ComplexSel>], lid: u64) -> bool {
+    let items: view Vec<ComplexSel> = lists[lid]
+    for i in 0..items.len() {
+        let c: view ComplexSel = items[i]
+        if c.never { continue }
+        if c.steps.len() != 1 || !c.steps[0].compound.local_only { return false }
     }
-    output
+    true
 }
 
-/// Elements from which `combinator` reaches any element in `to`.
-priv fn SelectorQuery.origins(q: SelectorQuery, combinator: u8, to: Vec<bool>) -> Vec<bool> {
-    let far = combinator is ' ' | '~'
-    let output = Vec.filled(to.len(), false)
-    for step in 1..to.len() {
-        let id = to.len() - step
-        if to[id] || (far && output[id]) { output[q.link(combinator, id)] = true }
+priv fn is_child_chain_has_list(lists: [Vec<ComplexSel>], lid: u64) -> bool {
+    let items: view Vec<ComplexSel> = lists[lid]
+    for i in 0..items.len() {
+        let c: view ComplexSel = items[i]
+        if c.never { continue }
+        for s in 0..c.steps.len() {
+            if c.steps[s].combinator != '>' || !c.steps[s].compound.local_only { return false }
+        }
     }
-    output[0] = false
-    output
+    true
 }
 
-priv fn SelectorQuery.count_part(mut q: SelectorQuery) fails { SelectorError } {
-    q.parts += 1
-    if q.parts > SELECTOR_MAX_PARTS { q.reject("too many parts")? }
-}
-
-priv fn narrow(mut matches: Vec<bool>, keep: u64 -> bool) {
-    for id in 0..matches.len() { if matches[id] && !keep(id) { matches[id] = false } }
-}
-
-priv fn SelectorQuery.compound(mut q: SelectorQuery) -> Vec<bool> fails { SelectorError } {
-    let matches = q.live.clone()
-    let start = q.at
-    if q.peek() == '*' {
-        q.count_part()?
-        q.at += 1
-    } else if q.at_name() {
-        q.count_part()?
+priv fn SelectorParser.parse_compound(mut p: SelectorParser) -> CompoundSel fails { SelectorError } {
+    let c = CompoundSel {}
+    let start = p.at
+    if p.peek() == '*' {
+        p.count_part()?
+        p.at += 1
+    } else if p.at_name() {
+        p.count_part()?
         // The parser lowercases every tag, SVG ones too.
-        let tag = std.text.ascii_lower_str(q.name()?)
-        narrow(mut matches) { id => q.tree.nodes()[id].tag == tag }
+        c.tag = std.text.ascii_lower_str(p.name()?)
+        let tb: [u8] = c.tag
+        c.tag_len = tb.len
+        if tb.len > 0 {
+            c.tag_b0 = tb[0]
+            c.tag_last = tb[tb.len - 1]
+            c.flags = c.flags | FLAG_TAG
+        }
     }
     while true {
         // A comment, unlike a space, does not end a compound.
-        if q.at > start && q.peek() == '/' {
-            let resume = q.at
-            if q.space()? || !(q.peek() is '#' | '.' | '[' | ':') {
-                q.at = resume
+        if p.at > start && p.peek() == '/' {
+            let resume = p.at
+            if p.space()? || !(p.peek() is '#' | '.' | '[' | ':') {
+                p.at = resume
                 break
             }
         }
-        let first = q.peek()
+        let first = p.peek()
         if !(first is '#' | '.' | '[' | ':') { break }
-        q.count_part()?
-        q.at += 1
+        p.count_part()?
+        p.at += 1
         match first {
             '#' => {
-                let want = q.name()?
-                narrow(mut matches) { id => attr_matches(q.tree, id, "id", '=', want, false) }
+                let want = p.name()?
+                if (c.flags & FLAG_ID) == 0 {
+                    c.id = want
+                    c.flags = c.flags | FLAG_ID
+                } else if c.id != want {
+                    c.never = true
+                }
             },
             '.' => {
-                let want = q.name()?
-                narrow(mut matches) { id => attr_matches(q.tree, id, "class", '~', want, false) }
+                let want = p.name()?
+                if want.is_empty() || contains_ascii_space(want) {
+                    c.never = true
+                } else {
+                    c.classes.push(want)
+                    c.flags = c.flags | FLAG_CLASSES
+                }
             },
-            '[' => q.attribute(mut matches)?,
-            _ => q.pseudo(mut matches)?,
+            '[' => p.parse_attribute(mut c)?,
+            _ => p.parse_pseudo(mut c)?,
         }
     }
-    if q.at == start { q.reject("expected a selector")? }
-    matches
+    if p.at == start { p.reject("expected a selector")? }
+    if !c.pseudos.is_empty() { c.flags = c.flags | FLAG_PSEUDOS }
+    let pos_count: u64 = 0
+    let pos_idx: u64 = 0
+    let non_local = false
+    for i in 0..c.pseudos.len() {
+        match c.pseudos[i] {
+            .Root | .Empty | .Link | .Checked | .Required | .Optional | .Never => {},
+            .Is(lid) | .Not(lid) => {
+                if !is_local_list(p.lists.view_of(), lid) { non_local = true }
+            },
+            .Has(lid) => {
+                if !is_child_chain_has_list(p.lists.view_of(), lid) { non_local = true }
+            },
+            .FirstChild | .LastChild | .OnlyChild => {
+                pos_count += 1
+                pos_idx = i
+            },
+            .FirstOfType | .LastOfType | .OnlyOfType => {
+                if c.tag_len == 0 {
+                    non_local = true
+                } else {
+                    pos_count += 1
+                    pos_idx = i
+                }
+            },
+            .Nth { by_type, of_list, .. } => {
+                let of_ok = match of_list {
+                    .None => true,
+                    .Some(lid) => is_local_list(p.lists.view_of(), lid),
+                }
+                if (by_type && c.tag_len == 0) || !of_ok {
+                    non_local = true
+                } else {
+                    pos_count += 1
+                    pos_idx = i
+                }
+            },
+            .Disabled | .Enabled => { non_local = true },
+        }
+    }
+    if non_local {
+        c.local_only = false
+        c.simple_pos = false
+    } else if pos_count == 0 {
+        c.local_only = true
+        c.simple_pos = false
+    } else if pos_count == 1 {
+        c.local_only = false
+        c.simple_pos = true
+        c.pos_index = pos_idx
+    } else {
+        c.local_only = false
+        c.simple_pos = false
+    }
+    c
 }
 
 /// HTML compares the values of these attributes without regard to ASCII case.
@@ -328,154 +465,414 @@ priv fn ignores_case(name: view str) -> bool {
         "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" | "vlink"
 }
 
-priv fn SelectorQuery.attribute(mut q: SelectorQuery, mut matches: Vec<bool>) fails { SelectorError } {
-    q.space()?
-    let name = std.text.ascii_lower_str(q.name()?)
-    q.space()?
-    if q.eat(']') {
-        narrow(mut matches) { id => q.tree.attr(id, name) is .Some(_) }
+priv fn SelectorParser.parse_attribute(mut p: SelectorParser, mut c: CompoundSel) fails { SelectorError } {
+    p.space()?
+    let name = std.text.ascii_lower_str(p.name()?)
+    p.space()?
+    if p.eat(']') {
+        c.attrs.push(AttrCheck { name, operator: 0, want: "", fold: false })
+        c.flags = c.flags | FLAG_ATTRS
         return
     }
-    let operator = q.peek()
-    if operator is '~' | '|' | '^' | '$' | '*' { q.at += 1 }
-    if !q.eat('=') { q.reject("expected an attribute operator")? }
-    q.space()?
-    let want = if q.peek() is '"' | '\'' { q.quoted()? } else { q.name()? }
-    q.space()?
+    let operator = p.peek()
+    if operator is '~' | '|' | '^' | '$' | '*' { p.at += 1 }
+    if !p.eat('=') { p.reject("expected an attribute operator")? }
+    p.space()?
+    let want = if p.peek() is '"' | '\'' { p.quoted()? } else { p.name()? }
+    p.space()?
     let fold = ignores_case(name)
-    if !(q.peek() is ']') {
-        match std.text.ascii_lower_str(q.name()?) {
+    if !(p.peek() is ']') {
+        match std.text.ascii_lower_str(p.name()?) {
             "i" => { fold = true },
             "s" => { fold = false },
-            _ => q.reject("unknown attribute flag")?,
+            _ => p.reject("unknown attribute flag")?,
         }
-        q.space()?
+        p.space()?
     }
-    if !q.eat(']') { q.reject("expected ]")? }
+    if !p.eat(']') { p.reject("expected ]")? }
     if fold { want = std.text.ascii_lower_str(want) }
-    narrow(mut matches) { id => attr_matches(q.tree, id, name, operator, want, fold) }
-}
-
-/// With `fold`, `want` must already be lowercase.
-priv fn attr_matches(tree: html.Tree, id: u64, name: str, operator: u8, want: str, fold: bool) -> bool {
-    let .Some(value) = tree.attr(id, name) else { return false }
-    if !fold { return value_matches(value, operator, want) }
-    let lowered = std.text.ascii_lower_str(value.to_owned())
-    value_matches(lowered, operator, want)
-}
-
-priv fn value_matches(value: str, operator: u8, want: str) -> bool {
-    match operator {
-        '=' => value == want,
-        '|' => value.starts_with(want) &&
-            (value.len() == want.len() || value.byte(want.len()) == '-'),
-        '~' => has_word(value, want),
-        '^' => !want.is_empty() && value.starts_with(want),
-        '$' => !want.is_empty() && value.ends_with(want),
-        _ => !want.is_empty() && value.contains(want),
+    if operator is '^' | '$' | '*' && want.is_empty() {
+        c.never = true
+    } else if operator == '~' && (want.is_empty() || contains_ascii_space(want)) {
+        c.never = true
+    } else {
+        c.attrs.push(AttrCheck { name, operator, want, fold })
+        c.flags = c.flags | FLAG_ATTRS
     }
 }
 
-priv fn has_word(value: str, want: str) -> bool {
-    if want.is_empty() { return false }
-    let start: u64 = 0
-    for end in 0..=value.len() {
-        if end < value.len() && !std.text.is_ascii_space(value.byte(end)) { continue }
-        if end - start == want.len() && value[start..end] == want { return true }
-        start = end + 1
-    }
-    false
-}
-
-priv fn SelectorQuery.pseudo(mut q: SelectorQuery, mut matches: Vec<bool>) fails { SelectorError } {
-    let start = q.at
-    if q.peek() == ':' { q.reject("pseudo-elements are not supported")? }
-    let name = std.text.ascii_lower_str(q.name()?)
-    if q.eat('(') {
+priv fn SelectorParser.parse_pseudo(mut p: SelectorParser, mut c: CompoundSel) fails { SelectorError } {
+    let start = p.at
+    if p.peek() == ':' { p.reject("pseudo-elements are not supported")? }
+    let name = std.text.ascii_lower_str(p.name()?)
+    if p.eat('(') {
         match name {
-            "is" | "where" => keep_common(mut matches, q.list(true)?),
+            "is" | "where" => {
+                let lid = p.parse_list(true, false)?
+                c.pseudos.push(.Is(lid))
+            },
             "not" => {
-                let excluded = q.list(true)?
-                narrow(mut matches) { id => !excluded[id] }
+                let lid = p.parse_list(true, false)?
+                c.pseudos.push(.Not(lid))
             },
             "has" => {
-                if q.in_has { q.reject(":has() cannot be nested")? }
-                q.in_has = true
-                keep_common(mut matches, q.list(true, true)?)
-                q.in_has = false
+                if p.in_has { p.reject(":has() cannot be nested")? }
+                p.in_has = true
+                let lid = p.parse_list(true, true)?
+                p.in_has = false
+                c.pseudos.push(.Has(lid))
             },
-            "nth-child" => q.nth(mut matches, false, false)?,
-            "nth-last-child" => q.nth(mut matches, false, true)?,
-            "nth-of-type" => q.nth(mut matches, true, false)?,
-            "nth-last-of-type" => q.nth(mut matches, true, true)?,
+            "nth-child" => p.parse_nth(mut c, false, false)?,
+            "nth-last-child" => p.parse_nth(mut c, false, true)?,
+            "nth-of-type" => p.parse_nth(mut c, true, false)?,
+            "nth-last-of-type" => p.parse_nth(mut c, true, true)?,
             _ => {
-                q.at = start
-                q.reject("unsupported pseudo-class")?
+                p.at = start
+                p.reject("unsupported pseudo-class")?
             },
         }
         return
     }
     match name {
-        "first-child" => q.keep_nth(mut matches, 0, 1, false, false, q.live),
-        "last-child" => q.keep_nth(mut matches, 0, 1, false, true, q.live),
-        "only-child" => {
-            q.keep_nth(mut matches, 0, 1, false, false, q.live)
-            q.keep_nth(mut matches, 0, 1, false, true, q.live)
+        "first-child" => c.pseudos.push(.FirstChild),
+        "last-child" => c.pseudos.push(.LastChild),
+        "only-child" => c.pseudos.push(.OnlyChild),
+        "first-of-type" => c.pseudos.push(.FirstOfType),
+        "last-of-type" => c.pseudos.push(.LastOfType),
+        "only-of-type" => c.pseudos.push(.OnlyOfType),
+        "root" | "scope" => {
+            c.has_root = true
+            c.pseudos.push(.Root)
         },
-        "first-of-type" => q.keep_nth(mut matches, 0, 1, true, false, q.live),
-        "last-of-type" => q.keep_nth(mut matches, 0, 1, true, true, q.live),
-        "only-of-type" => {
-            q.keep_nth(mut matches, 0, 1, true, false, q.live)
-            q.keep_nth(mut matches, 0, 1, true, true, q.live)
+        "empty" => c.pseudos.push(.Empty),
+        "link" | "any-link" => c.pseudos.push(.Link),
+        "checked" => c.pseudos.push(.Checked),
+        "required" => c.pseudos.push(.Required),
+        "optional" => c.pseudos.push(.Optional),
+        "disabled" => c.pseudos.push(.Disabled),
+        "enabled" => c.pseudos.push(.Enabled),
+        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "target" | "visited" => {
+            c.never = true
+            c.pseudos.push(.Never)
         },
-        "root" | "scope" => narrow(mut matches) { id =>
-            q.parent[id] == 0 && q.tree.nodes()[id].tag == "html"
-        },
-        "empty" => narrow(mut matches) { id => is_empty_element(q.tree, id) },
-        "link" | "any-link" => narrow(mut matches) { id =>
-            q.tree.nodes()[id].tag is "a" | "area" && q.tree.attr(id, "href") is .Some(_)
-        },
-        "checked" => narrow(mut matches) { id => is_checked(q.tree, id) },
-        "required" => narrow(mut matches) { id =>
-            q.tree.nodes()[id].tag is "input" | "select" | "textarea" && q.tree.attr(id, "required") is .Some(_)
-        },
-        "optional" => narrow(mut matches) { id =>
-            q.tree.nodes()[id].tag is "input" | "select" | "textarea" && q.tree.attr(id, "required") is .None
-        },
-        "disabled" => {
-            let disabled = q.disabled()
-            narrow(mut matches) { id => disabled[id] }
-        },
-        "enabled" => {
-            let disabled = q.disabled()
-            narrow(mut matches) { id => !disabled[id] && can_disable(q.tree.nodes()[id].tag) }
-        },
-        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "target" | "visited" =>
-            narrow(mut matches) { _ => false },
         _ => {
-            q.at = start
-            q.reject("unsupported pseudo-class")?
+            p.at = start
+            p.reject("unsupported pseudo-class")?
         },
     }
 }
 
-priv fn is_empty_element(tree: html.Tree, id: u64) -> bool {
-    let node: view html.Node = tree.nodes()[id]
-    if node.tag == "template" { return true }
+priv fn SelectorParser.parse_nth(mut p: SelectorParser, mut c: CompoundSel, by_type: bool, from_end: bool) fails { SelectorError } {
+    p.space()?
+    let step: i64 = 0
+    let offset: i64 = 0
+    if p.word("even") {
+        step = 2
+    } else if p.word("odd") {
+        step = 2
+        offset = 1
+    } else {
+        let sign = p.sign()
+        let digits = std.text.is_ascii_digit(p.peek())
+        let number: i64 = if digits { p.integer()? } else { 1 }
+        if p.eat('n') || p.eat('N') {
+            step = number * (sign ?? 1)
+            let resume = p.at
+            p.space()?
+            if p.sign() is .Some(direction) {
+                p.space()?
+                offset = p.integer()? * direction
+            } else {
+                p.at = resume
+            }
+        } else {
+            if !digits { p.reject("expected a position such as 2n+1")? }
+            offset = number * (sign ?? 1)
+        }
+    }
+    let spaced = p.space()?
+    let of_list: Option<u64> = .None
+    if !by_type && spaced && p.word("of") {
+        of_list = .Some(p.parse_list(true, false)?)
+    } else if !p.eat(')') {
+        p.reject("expected )")?
+    }
+    if step <= 0 && offset <= 0 {
+        c.never = true
+    } else {
+        c.pseudos.push(.Nth { step, offset, by_type, from_end, of_list })
+    }
+}
+
+/// Consumes `want` when it is the whole next word.
+priv fn SelectorParser.word(mut p: SelectorParser, want: str) -> bool {
+    let wb: [u8] = want
+    for i in 0..wb.len {
+        if std.text.ascii_lower(p.peek(i)) != wb[i] { return false }
+    }
+    if is_name_byte(p.peek(wb.len)) || p.peek(wb.len) == '\\' { return false }
+    p.at += wb.len
+    true
+}
+
+priv fn SelectorParser.sign(mut p: SelectorParser) -> Option<i64> {
+    if p.eat('-') { return .Some(-1) }
+    if p.eat('+') { return .Some(1) }
+    .None
+}
+
+/// Reads digits, stopping growth past any possible node count.
+priv fn SelectorParser.integer(mut p: SelectorParser) -> i64 fails { SelectorError } {
+    if !std.text.is_ascii_digit(p.peek()) { p.reject("expected a number")? }
+    let value: i64 = 0
+    while std.text.is_ascii_digit(p.peek()) {
+        value = std.num.min(value * 10 + (p.peek() - '0').to_i64(), 1_000_000_000_000)
+        p.at += 1
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Low-level zero-allocation element & attribute predicates
+// ---------------------------------------------------------------------------
+
+/// One past the rightmost descendant of `id` in the pre-order arena.
+@inline(always)
+priv fn subtree_end(nodes: [html.Node], id: u64) -> u64 {
+    let cur = id
+    while true {
+        let kids: [u64] = nodes[cur].children.view_of()
+        if kids.len == 0 { return cur + 1 }
+        cur = kids[kids.len - 1]
+    }
+    id + 1
+}
+
+@inline(always)
+priv fn is_template_tag(tag: view str) -> bool {
+    let b: [u8] = tag
+    b.len == 8 && b[0] == 't' && b[7] == 'e' &&
+        b[1] == 'e' && b[2] == 'm' && b[3] == 'p' && b[4] == 'l' && b[5] == 'a' && b[6] == 't'
+}
+
+@inline(always)
+priv fn eq_bytes_inline(a: [u8], b: [u8]) -> bool {
+    let n = a.len
+    if n != b.len { return false }
+    if n == 0 { return true }
+    if a[0] != b[0] { return false }
+    if n == 1 { return true }
+    if a[n - 1] != b[n - 1] { return false }
+    if n == 2 { return true }
+    for i in 1..(n - 1) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn eq_tag_str(node_tag: view str, want: str) -> bool {
+    let a: [u8] = node_tag
+    let b: [u8] = want
+    eq_bytes_inline(a, b)
+}
+
+@inline(always)
+priv fn eq_compound_tag(node_tag: view str, c: CompoundSel) -> bool {
+    let a: [u8] = node_tag
+    let tlen = c.tag_len
+    if a.len != tlen { return false }
+    if a[0] != c.tag_b0 { return false }
+    if tlen == 1 { return true }
+    if a[tlen - 1] != c.tag_last { return false }
+    if tlen == 2 { return true }
+    let b: [u8] = c.tag
+    for i in 1..(tlen - 1) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn find_id_attr(attrs: [html.Node.Attr]) -> Option<u64> {
+    for i in 0..attrs.len {
+        let ab: [u8] = attrs[i].name
+        if ab.len == 2 && ab[0] == 'i' && ab[1] == 'd' { return .Some(i) }
+    }
+    .None
+}
+
+@inline(always)
+priv fn find_class_attr(attrs: [html.Node.Attr]) -> Option<u64> {
+    for i in 0..attrs.len {
+        let ab: [u8] = attrs[i].name
+        if ab.len == 5 && ab[0] == 'c' && ab[1] == 'l' && ab[2] == 'a' && ab[3] == 's' && ab[4] == 's' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn find_attr_index(attrs: [html.Node.Attr], name: str) -> Option<u64> {
+    let wb: [u8] = name
+    let wlen = wb.len
+    if wlen == 0 { return .None }
+    let w0 = wb[0]
+    let wlast = wb[wlen - 1]
+    for i in 0..attrs.len {
+        let ab: [u8] = attrs[i].name
+        if ab.len == wlen && ab[0] == w0 && ab[wlen - 1] == wlast {
+            if wlen <= 2 { return .Some(i) }
+            let ok = for k in 1..(wlen - 1) {
+                if ab[k] != wb[k] { break false }
+            } else { true }
+            if ok { return .Some(i) }
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn has_word_exact(value: view str, want: str) -> bool {
+    let vb: [u8] = value
+    let wb: [u8] = want
+    let vlen = vb.len
+    let wlen = wb.len
+    if wlen == 0 || vlen < wlen { return false }
+    if vlen == wlen { return eq_bytes_inline(vb, wb) }
+    let w0 = wb[0]
+    let i: u64 = 0
+    while i + wlen <= vlen {
+        // Skip leading whitespace.
+        while i < vlen && std.text.is_ascii_space(vb[i]) { i += 1 }
+        if i + wlen > vlen { return false }
+        let end = i + wlen
+        if vb[i] == w0 && (end == vlen || std.text.is_ascii_space(vb[end])) {
+            let ok = for k in 1..wlen {
+                if vb[i + k] != wb[k] { break false }
+            } else { true }
+            if ok { return true }
+        }
+        // Advance past the current non-matching word.
+        while i < vlen && !std.text.is_ascii_space(vb[i]) { i += 1 }
+    }
+    false
+}
+
+priv fn has_word_icase(vb: [u8], want: str) -> bool {
+    let wb: [u8] = want
+    let vlen = vb.len
+    let wlen = wb.len
+    if wlen == 0 || vlen < wlen { return false }
+    if vlen == wlen {
+        return std.bytes.eq_ignore_ascii_case(vb, 0, vlen, want)
+    }
+    let start: u64 = 0
+    for end in 0..=vlen {
+        if end < vlen && !std.text.is_ascii_space(vb[end]) { continue }
+        if end - start == wlen && std.bytes.eq_ignore_ascii_case(vb, start, end, want) {
+            return true
+        }
+        start = end + 1
+    }
+    false
+}
+
+priv fn contains_icase(vb: [u8], want: str) -> bool {
+    let wb: [u8] = want
+    let vlen = vb.len
+    let wlen = wb.len
+    if wlen == 0 || vlen < wlen { return false }
+    let w0 = wb[0]
+    let limit = vlen - wlen
+    for i in 0..=limit {
+        if std.text.ascii_lower(vb[i]) == w0 &&
+            (wlen == 1 || std.bytes.eq_ignore_ascii_case(vb, i, i + wlen, want)) {
+            return true
+        }
+    }
+    false
+}
+
+/// With `fold`, `want` must already be lowercase.
+@inline
+priv fn attr_matches(tree: html.Tree, id: u64, name: str, operator: u8, want: str, fold: bool) -> bool {
+    let nodes: [html.Node] = tree.nodes()
+    if id >= nodes.len { return false }
+    let attrs: [html.Node.Attr] = nodes[id].attrs.view_of()
+    if attrs.len == 0 { return false }
+    let .Some(idx) = find_attr_index(attrs, name) else { return false }
+    if operator == '~' && (want.is_empty() || contains_ascii_space(want)) { return false }
+    attr_value_matches(attrs[idx].value, operator, want, fold)
+}
+
+@inline(always)
+priv fn attr_value_matches(val: view str, operator: u8, want: str, fold: bool) -> bool {
+    let vb: [u8] = val
+    let wb: [u8] = want
+    let vlen = vb.len
+    let wlen = wb.len
+    if !fold {
+        return match operator {
+            '=' => eq_bytes_inline(vb, wb),
+            '|' => vlen >= wlen && (vlen == wlen || vb[wlen] == '-') &&
+                std.bytes.starts_with(vb, wb),
+            '~' => has_word_exact(val, want),
+            '^' => wlen > 0 && vlen >= wlen && std.bytes.starts_with(vb, wb),
+            '$' => wlen > 0 && vlen >= wlen && std.bytes.ends_with(vb, wb),
+            _ => wlen > 0 && vlen >= wlen && std.bytes.find(vb, 0, vlen, wb) < vlen,
+        }
+    }
+    match operator {
+        '=' => vlen == wlen && std.bytes.eq_ignore_ascii_case(vb, 0, vlen, want),
+        '|' => vlen >= wlen && (vlen == wlen || vb[wlen] == '-') &&
+            std.bytes.eq_ignore_ascii_case(vb, 0, wlen, want),
+        '~' => has_word_icase(vb, want),
+        '^' => wlen > 0 && vlen >= wlen && std.bytes.eq_ignore_ascii_case(vb, 0, wlen, want),
+        '$' => wlen > 0 && vlen >= wlen &&
+            std.bytes.eq_ignore_ascii_case(vb, vlen - wlen, vlen, want),
+        _ => contains_icase(vb, want),
+    }
+}
+
+@inline(always)
+priv fn attr_check_matches(attrs: [html.Node.Attr], check: AttrCheck) -> bool {
+    let .Some(idx) = find_attr_index(attrs, check.name) else { return false }
+    if check.operator == 0 { return true }
+    attr_value_matches(attrs[idx].value, check.operator, check.want, check.fold)
+}
+
+priv fn is_root_node(nodes: [html.Node], id: u64) -> bool {
+    if !eq_tag_str(nodes[id].tag, "html") { return false }
+    let root_kids: [u64] = nodes[0].children.view_of()
+    for i in 0..root_kids.len {
+        if root_kids[i] == id { return true }
+    }
+    false
+}
+
+priv fn is_empty_element(nodes: [html.Node], id: u64) -> bool {
+    let node: view html.Node = nodes[id]
+    if is_template_tag(node.tag) { return true }
     if !node.text.is_empty() { return false }
-    for child in tree.children(id) {
-        let next: view html.Node = tree.nodes()[child]
+    let kids: [u64] = node.children.view_of()
+    for i in 0..kids.len {
+        let next: view html.Node = nodes[kids[i]]
         if next.kind is .Element || !next.text.is_empty() { return false }
     }
     true
 }
 
 /// Reads the markup only: a browser also checks the first option of a select with none selected.
-priv fn is_checked(tree: html.Tree, id: u64) -> bool {
-    let tag: view str = tree.nodes()[id].tag
-    if tag == "option" { return tree.attr(id, "selected") is .Some(_) }
-    if tag != "input" || tree.attr(id, "checked") is .None { return false }
-    let kind = tree.attr(id, "type") ?? ""
+priv fn is_checked_node(node: html.Node) -> bool {
+    let attrs: [html.Node.Attr] = node.attrs.view_of()
+    if attrs.len == 0 { return false }
+    let tag: view str = node.tag
+    if eq_tag_str(tag, "option") { return find_attr_index(attrs, "selected") is .Some(_) }
+    if !eq_tag_str(tag, "input") || find_attr_index(attrs, "checked") is .None { return false }
+    let .Some(tidx) = find_attr_index(attrs, "type") else { return false }
+    let kind: view str = attrs[tidx].value
     std.text.eq_ignore_ascii_case(kind, "checkbox") || std.text.eq_ignore_ascii_case(kind, "radio")
 }
 
@@ -483,133 +880,1135 @@ priv fn can_disable(tag: view str) -> bool {
     tag is "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
 }
 
-/// Elements disabled by their own attribute, by an optgroup, or by a fieldset. A fieldset does
-/// not disable the contents of its first legend.
-priv fn SelectorQuery.disabled(q: SelectorQuery) -> Vec<bool> {
-    let count = q.live.len()
+@inline(always)
+priv fn nth_hits(pos: i64, step: i64, offset: i64) -> bool {
+    let past = pos - offset
+    if step == 0 { past == 0 } else { past % step == 0 && past / step >= 0 }
+}
+
+/// Matches id, classes, and attrs on `nodes[id]` (tag already verified if `FLAG_TAG` is set).
+@inline(always)
+priv fn matches_attrs_only(node: html.Node, c: CompoundSel) -> bool {
+    let flags = c.flags
+    if (flags & FLAG_NEED_ATTRS) == 0 { return true }
+    let attrs: [html.Node.Attr] = node.attrs.view_of()
+    if attrs.len == 0 { return false }
+    if (flags & FLAG_ID) != 0 {
+        let .Some(idx) = find_id_attr(attrs) else { return false }
+        if !eq_tag_str(attrs[idx].value, c.id) { return false }
+    }
+    if (flags & FLAG_CLASSES) != 0 {
+        let .Some(cidx) = find_class_attr(attrs) else { return false }
+        let cls: view str = attrs[cidx].value
+        for i in 0..c.classes.len() {
+            if !has_word_exact(cls, c.classes[i]) { return false }
+        }
+    }
+    if (flags & FLAG_ATTRS) != 0 {
+        for i in 0..c.attrs.len() {
+            if !attr_check_matches(attrs, c.attrs[i]) { return false }
+        }
+    }
+    true
+}
+
+/// Matches the non-pseudo (tag, id, classes, attrs) part of a compound on `nodes[id]`.
+@inline(always)
+priv fn matches_core(nodes: [html.Node], id: u64, c: CompoundSel) -> bool {
+    let node: view html.Node = nodes[id]
+    if (c.flags & FLAG_TAG) != 0 && !eq_compound_tag(node.tag, c) { return false }
+    matches_attrs_only(node, c)
+}
+
+/// Matches all local pseudos on `nodes[id]`, optionally skipping `skip_pos` (`std.u64.MAX` for none).
+priv fn matches_local_pseudos(plan: SelectorPlan, nodes: [html.Node], id: u64, c: CompoundSel, skip_pos: u64) -> bool {
+    let node: view html.Node = nodes[id]
+    for i in 0..c.pseudos.len() {
+        if i == skip_pos { continue }
+        let ok = match c.pseudos[i] {
+            .Root => is_root_node(nodes, id),
+            .Empty => is_empty_element(nodes, id),
+            .Link => (eq_tag_str(node.tag, "a") || eq_tag_str(node.tag, "area")) &&
+                find_attr_index(node.attrs.view_of(), "href") is .Some(_),
+            .Checked => is_checked_node(node),
+            .Required => (eq_tag_str(node.tag, "input") || eq_tag_str(node.tag, "select") || eq_tag_str(node.tag, "textarea")) &&
+                find_attr_index(node.attrs.view_of(), "required") is .Some(_),
+            .Optional => (eq_tag_str(node.tag, "input") || eq_tag_str(node.tag, "select") || eq_tag_str(node.tag, "textarea")) &&
+                find_attr_index(node.attrs.view_of(), "required") is .None,
+            .Never => false,
+            .Is(lid) => matches_local_list(plan, nodes, id, lid),
+            .Not(lid) => !matches_local_list(plan, nodes, id, lid),
+            .Has(lid) => matches_child_chain_has(plan, nodes, id, lid),
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn matches_local_after_tag(plan: SelectorPlan, nodes: [html.Node], id: u64, c: CompoundSel) -> bool {
+    if !matches_attrs_only(nodes[id], c) { return false }
+    if (c.flags & FLAG_PSEUDOS) == 0 { return true }
+    matches_local_pseudos(plan, nodes, id, c, std.u64.MAX)
+}
+
+@inline(always)
+priv fn matches_local_compound(plan: SelectorPlan, nodes: [html.Node], id: u64, c: CompoundSel) -> bool {
+    if c.never { return false }
+    let node: view html.Node = nodes[id]
+    if (c.flags & FLAG_TAG) != 0 && !eq_compound_tag(node.tag, c) { return false }
+    if !matches_attrs_only(node, c) { return false }
+    if (c.flags & FLAG_PSEUDOS) == 0 { return true }
+    matches_local_pseudos(plan, nodes, id, c, std.u64.MAX)
+}
+
+priv fn matches_local_list(plan: SelectorPlan, nodes: [html.Node], id: u64, lid: u64) -> bool {
+    let items: view Vec<ComplexSel> = plan.lists[lid]
+    for i in 0..items.len() {
+        let item: view ComplexSel = items[i]
+        if !item.never && matches_local_compound(plan, nodes, id, item.steps[0].compound) {
+            return true
+        }
+    }
+    false
+}
+
+/// Top-down DFS along a child-only (`>`) chain inside `:has()`. Every tree has at most `N` paths
+/// of each length `k`, so total work across the tree is strictly `O(k * N)` with zero allocations.
+priv fn matches_child_chain_step(plan: SelectorPlan, nodes: [html.Node], id: u64, steps: [ComplexStep], idx: u64) -> bool {
+    if is_template_tag(nodes[id].tag) { return false }
+    let kids: [u64] = nodes[id].children.view_of()
+    let last = idx + 1 == steps.len
+    let comp: view CompoundSel = steps[idx].compound
+    for i in 0..kids.len {
+        let child = kids[i]
+        if !(nodes[child].kind is .Element) { continue }
+        if !matches_local_compound(plan, nodes, child, comp) { continue }
+        if last || matches_child_chain_step(plan, nodes, child, steps, idx + 1) { return true }
+    }
+    false
+}
+
+priv fn matches_child_chain_has(plan: SelectorPlan, nodes: [html.Node], id: u64, lid: u64) -> bool {
+    let items: view Vec<ComplexSel> = plan.lists[lid]
+    for i in 0..items.len() {
+        let item: view ComplexSel = items[i]
+        if !item.never && matches_child_chain_step(plan, nodes, id, item.steps.view_of(), 0) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Fast-path execution (single-pass & sparse forward frontier)
+// ---------------------------------------------------------------------------
+
+priv fn execute_plan(tree: html.Tree, nodes: [html.Node], plan: SelectorPlan) -> Vec<u64> {
+    let root_items: view Vec<ComplexSel> = plan.lists[plan.root]
+    let active_count: u64 = 0
+    let first_active: u64 = 0
+    let all_single_local = true
+    let all_frontier_ok = true
+    for i in 0..root_items.len() {
+        let item: view ComplexSel = root_items[i]
+        if item.never { continue }
+        if active_count == 0 { first_active = i }
+        active_count += 1
+        if item.steps.len() != 1 || !item.steps[0].compound.local_only {
+            all_single_local = false
+        }
+        if !item.frontier_ok { all_frontier_ok = false }
+    }
+    if active_count == 0 { return [] }
+    if all_single_local {
+        if active_count == 1 {
+            let out: Vec<u64> = []
+            scan_single_local_into(plan, nodes, root_items[first_active].steps[0].compound, 1, nodes.len, mut out)
+            return out
+        }
+        return scan_local_list(plan, nodes, plan.root)
+    }
+    if all_frontier_ok {
+        if active_count == 1 {
+            return exec_frontier_complex(plan, nodes, root_items[first_active])
+        }
+        let acc: Vec<u64> = []
+        for i in 0..root_items.len() {
+            let item: view ComplexSel = root_items[i]
+            if item.never { continue }
+            let part = exec_frontier_complex(plan, nodes, item)
+            if part.is_empty() { continue }
+            if acc.is_empty() {
+                acc = move part
+            } else {
+                acc = merge_sorted_unique(acc, part)
+            }
+        }
+        return acc
+    }
+    exec_dp(tree, nodes, plan)
+}
+
+/// Scans `[from, end)` for a single local compound, appending matches to `out` and skipping
+/// `<template>` subtrees.
+priv fn scan_single_local_into(
+    plan: SelectorPlan,
+    nodes: [html.Node],
+    c: CompoundSel,
+    from: u64,
+    end: u64,
+    mut out: Vec<u64>,
+) {
+    if c.never || from >= end { return }
+    if c.has_root {
+        let root_kids: [u64] = nodes[0].children.view_of()
+        for i in 0..root_kids.len {
+            let id = root_kids[i]
+            if id >= from && id < end && nodes[id].kind is .Element &&
+                matches_local_compound(plan, nodes, id, c) {
+                out.push(id)
+            }
+        }
+        return
+    }
+    let flags = c.flags
+    // Universal `*`
+    if flags == 0 {
+        let id = from
+        while id < end {
+            let node: view html.Node = nodes[id]
+            if node.kind is .Element {
+                out.push(id)
+                if !node.children.is_empty() && is_template_tag(node.tag) {
+                    id = subtree_end(nodes, id)
+                    continue
+                }
+            }
+            id += 1
+        }
+        return
+    }
+    // Any compound with a fixed tag: reject non-matching tags (and Text nodes, which have len 0)
+    // in 2-3 instructions without loading attributes or calling into general matching.
+    if (flags & FLAG_TAG) != 0 {
+        let tlen = c.tag_len
+        let t0 = c.tag_b0
+        let tlast = c.tag_last
+        let want_tpl = tlen == 8 && t0 == 't' && is_template_tag(c.tag)
+        let tag_only = flags == FLAG_TAG
+        let id = from
+        while id < end {
+            let node: view html.Node = nodes[id]
+            let nb: [u8] = node.tag
+            let nlen = nb.len
+            if nlen == tlen && nb[0] == t0 && nb[nlen - 1] == tlast &&
+                (nlen <= 2 || eq_compound_tag(node.tag, c)) {
+                if tag_only || matches_local_after_tag(plan, nodes, id, c) { out.push(id) }
+                if want_tpl && !node.children.is_empty() {
+                    id = subtree_end(nodes, id)
+                    continue
+                }
+            } else if nlen == 8 && nb[0] == 't' && !node.children.is_empty() && is_template_tag(node.tag) {
+                id = subtree_end(nodes, id)
+                continue
+            }
+            id += 1
+        }
+        return
+    }
+    // `#id`-only selector
+    if flags == FLAG_ID {
+        let id = from
+        while id < end {
+            let node: view html.Node = nodes[id]
+            if node.kind is .Element {
+                let attrs: [html.Node.Attr] = node.attrs.view_of()
+                if attrs.len > 0 {
+                    if find_id_attr(attrs) is .Some(aidx) {
+                        if eq_tag_str(attrs[aidx].value, c.id) { out.push(id) }
+                    }
+                }
+                if !node.children.is_empty() && is_template_tag(node.tag) {
+                    id = subtree_end(nodes, id)
+                    continue
+                }
+            }
+            id += 1
+        }
+        return
+    }
+    // Single `.class`-only selector
+    if flags == FLAG_CLASSES && c.classes.len() == 1 {
+        let want_cls: view str = c.classes[0]
+        let id = from
+        while id < end {
+            let node: view html.Node = nodes[id]
+            if node.kind is .Element {
+                let attrs: [html.Node.Attr] = node.attrs.view_of()
+                if attrs.len > 0 {
+                    if find_class_attr(attrs) is .Some(aidx) {
+                        if has_word_exact(attrs[aidx].value, want_cls) { out.push(id) }
+                    }
+                }
+                if !node.children.is_empty() && is_template_tag(node.tag) {
+                    id = subtree_end(nodes, id)
+                    continue
+                }
+            }
+            id += 1
+        }
+        return
+    }
+    // Single `[attr...]`-only selector
+    if flags == FLAG_ATTRS && c.attrs.len() == 1 {
+        let check: view AttrCheck = c.attrs[0]
+        let id = from
+        while id < end {
+            let node: view html.Node = nodes[id]
+            if node.kind is .Element {
+                let attrs: [html.Node.Attr] = node.attrs.view_of()
+                if attrs.len > 0 && attr_check_matches(attrs, check) { out.push(id) }
+                if !node.children.is_empty() && is_template_tag(node.tag) {
+                    id = subtree_end(nodes, id)
+                    continue
+                }
+            }
+            id += 1
+        }
+        return
+    }
+    let id = from
+    while id < end {
+        let node: view html.Node = nodes[id]
+        if node.kind is .Element {
+            if matches_local_after_tag(plan, nodes, id, c) { out.push(id) }
+            if !node.children.is_empty() && is_template_tag(node.tag) {
+                id = subtree_end(nodes, id)
+                continue
+            }
+        }
+        id += 1
+    }
+}
+
+/// Scans `[1, nodes.len)` in one pass for a comma-separated list of single local compounds.
+priv fn scan_local_list(plan: SelectorPlan, nodes: [html.Node], lid: u64) -> Vec<u64> {
+    let items: view Vec<ComplexSel> = plan.lists[lid]
+    let found: Vec<u64> = []
+    let id: u64 = 1
+    let end = nodes.len
+    while id < end {
+        let node: view html.Node = nodes[id]
+        if node.kind is .Element {
+            for i in 0..items.len() {
+                let item: view ComplexSel = items[i]
+                if !item.never && matches_local_compound(plan, nodes, id, item.steps[0].compound) {
+                    found.push(id)
+                    break
+                }
+            }
+            if !node.children.is_empty() && is_template_tag(node.tag) {
+                id = subtree_end(nodes, id)
+                continue
+            }
+        }
+        id += 1
+    }
+    found
+}
+
+@inline(always)
+priv fn push_ordered(mut out: Vec<u64>, mut need_sort: bool, id: u64) {
+    if out.len() > 0 && id < out[out.len() - 1] { need_sort = true }
+    out.push(id)
+}
+
+/// Matches a `simple_pos` compound among the direct element children of `par`.
+priv fn match_pos_on_children(
+    plan: SelectorPlan,
+    nodes: [html.Node],
+    par: u64,
+    c: CompoundSel,
+    mut out: Vec<u64>,
+    mut need_sort: bool,
+) {
+    let kids: [u64] = nodes[par].children.view_of()
+    if kids.len == 0 { return }
+    let skip = c.pos_index
+    let extra_pseudos = c.pseudos.len() > 1
+    match c.pseudos[skip] {
+        .FirstChild => {
+            for i in 0..kids.len {
+                let child = kids[i]
+                if !(nodes[child].kind is .Element) { continue }
+                if matches_core(nodes, child, c) && (!extra_pseudos || matches_local_pseudos(plan, nodes, child, c, skip)) {
+                    push_ordered(mut out, mut need_sort, child)
+                }
+                return
+            }
+        },
+        .LastChild => {
+            let i = kids.len
+            while i > 0 {
+                i -= 1
+                let child = kids[i]
+                if !(nodes[child].kind is .Element) { continue }
+                if matches_core(nodes, child, c) && (!extra_pseudos || matches_local_pseudos(plan, nodes, child, c, skip)) {
+                    push_ordered(mut out, mut need_sort, child)
+                }
+                return
+            }
+        },
+        .OnlyChild => {
+            let sole: u64 = 0
+            for i in 0..kids.len {
+                let child = kids[i]
+                if !(nodes[child].kind is .Element) { continue }
+                if sole != 0 { return }
+                sole = child
+            }
+            if sole != 0 && matches_core(nodes, sole, c) && (!extra_pseudos || matches_local_pseudos(plan, nodes, sole, c, skip)) {
+                push_ordered(mut out, mut need_sort, sole)
+            }
+        },
+        .FirstOfType => {
+            for i in 0..kids.len {
+                let child = kids[i]
+                if !eq_compound_tag(nodes[child].tag, c) { continue }
+                if matches_attrs_only(nodes[child], c) && (!extra_pseudos || matches_local_pseudos(plan, nodes, child, c, skip)) {
+                    push_ordered(mut out, mut need_sort, child)
+                }
+                return
+            }
+        },
+        .LastOfType => {
+            let i = kids.len
+            while i > 0 {
+                i -= 1
+                let child = kids[i]
+                if !eq_compound_tag(nodes[child].tag, c) { continue }
+                if matches_attrs_only(nodes[child], c) && (!extra_pseudos || matches_local_pseudos(plan, nodes, child, c, skip)) {
+                    push_ordered(mut out, mut need_sort, child)
+                }
+                return
+            }
+        },
+        .OnlyOfType => {
+            let sole: u64 = 0
+            for i in 0..kids.len {
+                let child = kids[i]
+                if !eq_compound_tag(nodes[child].tag, c) { continue }
+                if sole != 0 { return }
+                sole = child
+            }
+            if sole != 0 && matches_attrs_only(nodes[sole], c) && (!extra_pseudos || matches_local_pseudos(plan, nodes, sole, c, skip)) {
+                push_ordered(mut out, mut need_sort, sole)
+            }
+        },
+        .Nth { step, offset, by_type, from_end, of_list } => {
+            let pos: i64 = 0
+            let stop_after: i64 = if step <= 0 { offset } else { 0 }
+            let count = kids.len
+            for step_i in 0..count {
+                let child = if from_end { kids[count - 1 - step_i] } else { kids[step_i] }
+                if by_type {
+                    if !eq_compound_tag(nodes[child].tag, c) { continue }
+                } else {
+                    if !(nodes[child].kind is .Element) { continue }
+                    if of_list is .Some(lid) {
+                        if !matches_local_list(plan, nodes, child, lid) { continue }
+                    }
+                }
+                pos += 1
+                if stop_after > 0 && pos > stop_after { break }
+                if nth_hits(pos, step, offset) && matches_core(nodes, child, c) &&
+                    (!extra_pseudos || matches_local_pseudos(plan, nodes, child, c, skip)) {
+                    push_ordered(mut out, mut need_sort, child)
+                }
+                if step == 0 && pos == offset { break }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Evaluates a contiguous sibling run `steps[from..to]` (`to - from >= 2`, combinators `+`/`~`)
+/// over the direct element children of `par`.
+priv fn match_sibling_run_on_children(
+    plan: SelectorPlan,
+    nodes: [html.Node],
+    par: u64,
+    steps: [ComplexStep],
+    from: u64,
+    to: u64,
+    mut out: Vec<u64>,
+    mut need_sort: bool,
+    mut ready: Vec<bool>,
+) {
+    let kids: [u64] = nodes[par].children.view_of()
+    if kids.len < 2 { return }
+    let run_len = to - from
+    if run_len == 2 {
+        let comb = steps[from + 1].combinator
+        let a: view CompoundSel = steps[from].compound
+        let b: view CompoundSel = steps[from + 1].compound
+        if comb == '+' {
+            let prev = false
+            for i in 0..kids.len {
+                let child = kids[i]
+                if !(nodes[child].kind is .Element) { continue }
+                if prev && matches_local_compound(plan, nodes, child, b) {
+                    push_ordered(mut out, mut need_sort, child)
+                }
+                prev = matches_local_compound(plan, nodes, child, a)
+            }
+        } else {
+            let seen = false
+            for i in 0..kids.len {
+                let child = kids[i]
+                if !(nodes[child].kind is .Element) { continue }
+                if seen {
+                    if matches_local_compound(plan, nodes, child, b) {
+                        push_ordered(mut out, mut need_sort, child)
+                    }
+                } else if matches_local_compound(plan, nodes, child, a) {
+                    seen = true
+                }
+            }
+        }
+        return
+    }
+    let edges = run_len - 1
+    for e in 0..edges { ready[e] = false }
+    let last_c: view CompoundSel = steps[to - 1].compound
+    for i in 0..kids.len {
+        let child = kids[i]
+        if !(nodes[child].kind is .Element) { continue }
+        if ready[edges - 1] && matches_local_compound(plan, nodes, child, last_c) {
+            push_ordered(mut out, mut need_sort, child)
+        }
+        let j = edges
+        while j > 0 {
+            j -= 1
+            let next_comb = steps[from + j + 1].combinator
+            if next_comb == '~' && ready[j] { continue }
+            let can = if j == 0 { true } else { ready[j - 1] }
+            let hit = can && matches_local_compound(plan, nodes, child, steps[from + j].compound)
+            if next_comb == '~' {
+                if hit { ready[j] = true }
+            } else {
+                ready[j] = hit
+            }
+        }
+    }
+}
+
+/// Scans live parents in `[from, end)` running `match_pos_on_children`.
+priv fn scan_parents_pos(plan: SelectorPlan, nodes: [html.Node], c: CompoundSel, from: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let need_sort = false
+    let par = from
+    while par < end {
+        let node: view html.Node = nodes[par]
+        if node.children.is_empty() {
+            par += 1
+            continue
+        }
+        if par != 0 && is_template_tag(node.tag) {
+            par = subtree_end(nodes, par)
+            continue
+        }
+        match_pos_on_children(plan, nodes, par, c, mut out, mut need_sort)
+        par += 1
+    }
+    if need_sort { out.sort() }
+    out
+}
+
+/// Scans live parents in `[from, end)` running a sibling run `steps[s_from..s_to]`.
+priv fn scan_parents_sibling_run(
+    plan: SelectorPlan,
+    nodes: [html.Node],
+    steps: [ComplexStep],
+    s_from: u64,
+    s_to: u64,
+    from: u64,
+    end: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let need_sort = false
+    let run_len = s_to - s_from
+    let ready: Vec<bool> = if run_len > 2 { Vec.filled(run_len - 1, false) } else { [] }
+    let par = from
+    while par < end {
+        let node: view html.Node = nodes[par]
+        let klen = node.children.len()
+        if klen == 0 {
+            par += 1
+            continue
+        }
+        if par != 0 && is_template_tag(node.tag) {
+            par = subtree_end(nodes, par)
+            continue
+        }
+        if klen >= 2 {
+            match_sibling_run_on_children(plan, nodes, par, steps, s_from, s_to, mut out, mut need_sort, mut ready)
+        }
+        par += 1
+    }
+    if need_sort { out.sort() }
+    out
+}
+
+/// Fused single-pass `A B` (descendant) when both `A` and `B` are local: visits every node at
+/// most once with zero intermediate allocations.
+priv fn exec_fused_descendant(plan: SelectorPlan, nodes: [html.Node], a: CompoundSel, b: CompoundSel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end = nodes.len
+    if a.has_root {
+        let root_kids: [u64] = nodes[0].children.view_of()
+        for i in 0..root_kids.len {
+            let id = root_kids[i]
+            if nodes[id].kind is .Element && matches_local_compound(plan, nodes, id, a) &&
+                !is_template_tag(nodes[id].tag) {
+                let sub_end = subtree_end(nodes, id)
+                scan_single_local_into(plan, nodes, b, id + 1, sub_end, mut out)
+            }
+        }
+        return out
+    }
+    let has_tag = (a.flags & FLAG_TAG) != 0
+    let id: u64 = 1
+    while id < end {
+        let node: view html.Node = nodes[id]
+        if node.children.is_empty() {
+            id += 1
+            continue
+        }
+        if is_template_tag(node.tag) {
+            id = subtree_end(nodes, id)
+            continue
+        }
+        let hit = if has_tag {
+            eq_compound_tag(node.tag, a) && matches_local_after_tag(plan, nodes, id, a)
+        } else {
+            matches_local_after_tag(plan, nodes, id, a)
+        }
+        if hit {
+            let sub_end = subtree_end(nodes, id)
+            scan_single_local_into(plan, nodes, b, id + 1, sub_end, mut out)
+            id = sub_end
+            continue
+        }
+        id += 1
+    }
+    out
+}
+
+/// Fused single-pass `A > B` (child) when `A` is local and `B` is local or `simple_pos`: avoids
+/// allocating any intermediate candidate `Vec<u64>`.
+priv fn exec_fused_child(plan: SelectorPlan, nodes: [html.Node], a: CompoundSel, b: CompoundSel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let need_sort = false
+    let end = nodes.len
+    let b_local = b.local_only
+    if a.has_root {
+        let root_kids: [u64] = nodes[0].children.view_of()
+        for i in 0..root_kids.len {
+            let par = root_kids[i]
+            if nodes[par].kind is .Element && !nodes[par].children.is_empty() &&
+                !is_template_tag(nodes[par].tag) && matches_local_compound(plan, nodes, par, a) {
+                if b_local {
+                    let kids: [u64] = nodes[par].children.view_of()
+                    for k in 0..kids.len {
+                        let child = kids[k]
+                        if nodes[child].kind is .Element && matches_local_compound(plan, nodes, child, b) {
+                            push_ordered(mut out, mut need_sort, child)
+                        }
+                    }
+                } else {
+                    match_pos_on_children(plan, nodes, par, b, mut out, mut need_sort)
+                }
+            }
+        }
+        if need_sort { out.sort() }
+        return out
+    }
+    let has_tag = (a.flags & FLAG_TAG) != 0
+    let id: u64 = 1
+    while id < end {
+        let node: view html.Node = nodes[id]
+        if node.children.is_empty() {
+            id += 1
+            continue
+        }
+        if is_template_tag(node.tag) {
+            id = subtree_end(nodes, id)
+            continue
+        }
+        let hit = if has_tag {
+            eq_compound_tag(node.tag, a) && matches_local_after_tag(plan, nodes, id, a)
+        } else {
+            matches_local_after_tag(plan, nodes, id, a)
+        }
+        if hit {
+            if b_local {
+                let kids: [u64] = node.children.view_of()
+                for k in 0..kids.len {
+                    let child = kids[k]
+                    if nodes[child].kind is .Element && matches_local_compound(plan, nodes, child, b) {
+                        push_ordered(mut out, mut need_sort, child)
+                    }
+                }
+            } else {
+                match_pos_on_children(plan, nodes, id, b, mut out, mut need_sort)
+            }
+        }
+        id += 1
+    }
+    if need_sort { out.sort() }
+    out
+}
+
+/// Executes a `ComplexSel` whose groups all fit the zero-table sparse frontier engine.
+priv fn exec_frontier_complex(plan: SelectorPlan, nodes: [html.Node], sel: ComplexSel) -> Vec<u64> {
+    if sel.never { return [] }
+    let steps: [ComplexStep] = sel.steps.view_of()
+    let total = steps.len
+    // Fused zero-intermediate-allocation fast paths for 2-step `A B` and `A > B`.
+    if total == 2 && steps[0].compound.local_only {
+        let comb = steps[1].combinator
+        if comb == ' ' && steps[1].compound.local_only {
+            return exec_fused_descendant(plan, nodes, steps[0].compound, steps[1].compound)
+        }
+        if comb == '>' {
+            return exec_fused_child(plan, nodes, steps[0].compound, steps[1].compound)
+        }
+    }
+    // Group 0: steps[0 .. run_end]
+    let run_end: u64 = 1
+    while run_end < total && steps[run_end].combinator is '+' | '~' { run_end += 1 }
+    let cands: Vec<u64> = if run_end == 1 {
+        if steps[0].compound.local_only {
+            let v: Vec<u64> = []
+            scan_single_local_into(plan, nodes, steps[0].compound, 1, nodes.len, mut v)
+            v
+        } else {
+            scan_parents_pos(plan, nodes, steps[0].compound, 0, nodes.len)
+        }
+    } else {
+        scan_parents_sibling_run(plan, nodes, steps, 0, run_end, 0, nodes.len)
+    }
+    if cands.is_empty() { return [] }
+
+    let next_cands: Vec<u64> = []
+    let idx = run_end
+    while idx < total {
+        let comb = steps[idx].combinator // '>' or ' '
+        let next_end = idx + 1
+        while next_end < total && steps[next_end].combinator is '+' | '~' { next_end += 1 }
+        let run_len = next_end - idx
+        next_cands.clear()
+        let need_sort = false
+        if comb == '>' {
+            if run_len == 1 {
+                let comp: view CompoundSel = steps[idx].compound
+                if comp.local_only {
+                    for ci in 0..cands.len() {
+                        let par = cands[ci]
+                        let kids: [u64] = nodes[par].children.view_of()
+                        if kids.len == 0 || is_template_tag(nodes[par].tag) { continue }
+                        for k in 0..kids.len {
+                            let child = kids[k]
+                            if nodes[child].kind is .Element &&
+                                matches_local_compound(plan, nodes, child, comp) {
+                                push_ordered(mut next_cands, mut need_sort, child)
+                            }
+                        }
+                    }
+                } else {
+                    for ci in 0..cands.len() {
+                        let par = cands[ci]
+                        if nodes[par].children.is_empty() || is_template_tag(nodes[par].tag) { continue }
+                        match_pos_on_children(plan, nodes, par, comp, mut next_cands, mut need_sort)
+                    }
+                }
+            } else {
+                let ready: Vec<bool> = if run_len > 2 { Vec.filled(run_len - 1, false) } else { [] }
+                for ci in 0..cands.len() {
+                    let par = cands[ci]
+                    if nodes[par].children.len() < 2 || is_template_tag(nodes[par].tag) { continue }
+                    match_sibling_run_on_children(plan, nodes, par, steps, idx, next_end, mut next_cands, mut need_sort, mut ready)
+                }
+            }
+        } else {
+            let max_end: u64 = 0
+            if run_len == 1 && steps[idx].compound.local_only {
+                let comp: view CompoundSel = steps[idx].compound
+                for ci in 0..cands.len() {
+                    let anc = cands[ci]
+                    if anc < max_end || nodes[anc].children.is_empty() || is_template_tag(nodes[anc].tag) { continue }
+                    let end = subtree_end(nodes, anc)
+                    max_end = end
+                    scan_single_local_into(plan, nodes, comp, anc + 1, end, mut next_cands)
+                }
+            } else if run_len == 1 {
+                let comp: view CompoundSel = steps[idx].compound
+                for ci in 0..cands.len() {
+                    let anc = cands[ci]
+                    if anc < max_end || nodes[anc].children.is_empty() || is_template_tag(nodes[anc].tag) { continue }
+                    let end = subtree_end(nodes, anc)
+                    max_end = end
+                    let par = anc
+                    while par < end {
+                        let node: view html.Node = nodes[par]
+                        if node.children.is_empty() {
+                            par += 1
+                            continue
+                        }
+                        if par != anc && is_template_tag(node.tag) {
+                            par = subtree_end(nodes, par)
+                            continue
+                        }
+                        match_pos_on_children(plan, nodes, par, comp, mut next_cands, mut need_sort)
+                        par += 1
+                    }
+                }
+            } else {
+                let ready: Vec<bool> = if run_len > 2 { Vec.filled(run_len - 1, false) } else { [] }
+                for ci in 0..cands.len() {
+                    let anc = cands[ci]
+                    if anc < max_end || nodes[anc].children.is_empty() || is_template_tag(nodes[anc].tag) { continue }
+                    let end = subtree_end(nodes, anc)
+                    max_end = end
+                    let par = anc
+                    while par < end {
+                        let node: view html.Node = nodes[par]
+                        let klen = node.children.len()
+                        if klen == 0 {
+                            par += 1
+                            continue
+                        }
+                        if par != anc && is_template_tag(node.tag) {
+                            par = subtree_end(nodes, par)
+                            continue
+                        }
+                        if klen >= 2 {
+                            match_sibling_run_on_children(plan, nodes, par, steps, idx, next_end, mut next_cands, mut need_sort, mut ready)
+                        }
+                        par += 1
+                    }
+                }
+            }
+        }
+        if need_sort { next_cands.sort() }
+        if next_cands.is_empty() { return [] }
+        std.mem.swap(mut cands, mut next_cands)
+        idx = next_end
+    }
+    cands
+}
+
+priv fn merge_sorted_unique(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let av = a[i]
+        let bv = b[j]
+        if av < bv {
+            out.push(av)
+            i += 1
+        } else if bv < av {
+            out.push(bv)
+            j += 1
+        } else {
+            out.push(av)
+            i += 1
+            j += 1
+        }
+    }
+    while i < a.len() { out.push(a[i]); i += 1 }
+    while j < b.len() { out.push(b[j]); j += 1 }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// General non-backtracking DP fallback (for :disabled, general :has, etc.)
+// ---------------------------------------------------------------------------
+
+priv struct DpContext {
+    tree: view html.Tree
+    live: Vec<bool>
+    parent: Vec<u64>
+    previous: Vec<u64>
+    disabled_cache: Option<Vec<bool>> = .None
+    type_groups_cache: Option<Vec<u64>> = .None
+}
+
+priv fn exec_dp(tree: html.Tree, nodes: [html.Node], plan: SelectorPlan) -> Vec<u64> {
+    let count = nodes.len
+    let live = Vec.filled(count, false)
+    let parent = Vec.filled(count, 0u64)
+    let previous = if plan.needs_previous { Vec.filled(count, 0u64) } else { [] }
+    for id in 0..count {
+        if id != 0 && (!live[id] || is_template_tag(nodes[id].tag)) { continue }
+        let prev: u64 = 0
+        let kids: [u64] = nodes[id].children.view_of()
+        for k in 0..kids.len {
+            let child = kids[k]
+            if !(nodes[child].kind is .Element) { continue }
+            live[child] = true
+            parent[child] = id
+            if plan.needs_previous {
+                previous[child] = prev
+                prev = child
+            }
+        }
+    }
+    let ctx = DpContext { tree, live, parent, previous }
+    let matches = ctx.eval_list(nodes, plan, plan.root, false)
+    let found: Vec<u64> = []
+    for id in 1..count { if matches[id] { found.push(id) } }
+    found
+}
+
+priv fn DpContext.eval_list(mut ctx: DpContext, nodes: [html.Node], plan: SelectorPlan, lid: u64, relative: bool) -> Vec<bool> {
+    let items: view Vec<ComplexSel> = plan.lists[lid]
+    let count = nodes.len
+    let out = Vec.filled(count, false)
+    let first = true
+    for i in 0..items.len() {
+        let item: view ComplexSel = items[i]
+        if item.never { continue }
+        let part = ctx.eval_complex(nodes, plan, item, relative)
+        if first {
+            out = move part
+            first = false
+        } else {
+            for id in 1..count { if part[id] { out[id] = true } }
+        }
+    }
+    out
+}
+
+priv fn has_any(v: Vec<bool>) -> bool {
+    for i in 1..v.len() { if v[i] { return true } }
+    false
+}
+
+priv fn DpContext.eval_complex(mut ctx: DpContext, nodes: [html.Node], plan: SelectorPlan, sel: ComplexSel, relative: bool) -> Vec<bool> {
+    let count = nodes.len
+    if sel.never { return Vec.filled(count, false) }
+    let steps: [ComplexStep] = sel.steps.view_of()
+    if relative {
+        let reached = ctx.live.clone()
+        for back in 0..steps.len {
+            let i = steps.len - 1 - back
+            ctx.narrow_compound(nodes, plan, mut reached, steps[i].compound)
+            if !has_any(reached) { return reached }
+            reached = ctx.origins(steps[i].combinator, reached)
+            if !has_any(reached) { return reached }
+        }
+        return reached
+    }
+    let reached = ctx.live.clone()
+    ctx.narrow_compound(nodes, plan, mut reached, steps[0].compound)
+    for i in 1..steps.len {
+        if !has_any(reached) { return reached }
+        reached = ctx.targets(steps[i].combinator, reached)
+        if !has_any(reached) { return reached }
+        ctx.narrow_compound(nodes, plan, mut reached, steps[i].compound)
+    }
+    reached
+}
+
+@inline
+priv fn DpContext.link(ctx: DpContext, combinator: u8, id: u64) -> u64 {
+    if combinator is '+' | '~' { ctx.previous[id] } else { ctx.parent[id] }
+}
+
+priv fn DpContext.targets(ctx: DpContext, combinator: u8, from: Vec<bool>) -> Vec<bool> {
+    let far = combinator is ' ' | '~'
+    let count = from.len()
+    let output = Vec.filled(count, false)
+    for id in 1..count {
+        let back = ctx.link(combinator, id)
+        output[id] = ctx.live[id] && (from[back] || (far && output[back]))
+    }
+    output
+}
+
+priv fn DpContext.origins(ctx: DpContext, combinator: u8, to: Vec<bool>) -> Vec<bool> {
+    let far = combinator is ' ' | '~'
+    let count = to.len()
+    let output = Vec.filled(count, false)
+    for step in 1..count {
+        let id = count - step
+        if to[id] || (far && output[id]) { output[ctx.link(combinator, id)] = true }
+    }
+    output[0] = false
+    output
+}
+
+priv fn DpContext.narrow_compound(mut ctx: DpContext, nodes: [html.Node], plan: SelectorPlan, mut matches: Vec<bool>, c: CompoundSel) {
+    let count = matches.len()
+    if c.never {
+        for id in 1..count { matches[id] = false }
+        return
+    }
+    for id in 1..count {
+        if !matches[id] { continue }
+        if !matches_core(nodes, id, c) {
+            matches[id] = false
+            continue
+        }
+        if (c.flags & FLAG_PSEUDOS) == 0 { continue }
+        let node: view html.Node = nodes[id]
+        for pi in 0..c.pseudos.len() {
+            let ok = match c.pseudos[pi] {
+                .Root => ctx.parent[id] == 0 && eq_tag_str(node.tag, "html"),
+                .Empty => is_empty_element(nodes, id),
+                .Link => (eq_tag_str(node.tag, "a") || eq_tag_str(node.tag, "area")) &&
+                    find_attr_index(node.attrs.view_of(), "href") is .Some(_),
+                .Checked => is_checked_node(node),
+                .Required => (eq_tag_str(node.tag, "input") || eq_tag_str(node.tag, "select") || eq_tag_str(node.tag, "textarea")) &&
+                    find_attr_index(node.attrs.view_of(), "required") is .Some(_),
+                .Optional => (eq_tag_str(node.tag, "input") || eq_tag_str(node.tag, "select") || eq_tag_str(node.tag, "textarea")) &&
+                    find_attr_index(node.attrs.view_of(), "required") is .None,
+                .Never => false,
+                _ => true,
+            }
+            if !ok {
+                matches[id] = false
+                break
+            }
+        }
+    }
+    if (c.flags & FLAG_PSEUDOS) == 0 { return }
+    for pi in 0..c.pseudos.len() {
+        if !has_any(matches) { return }
+        match c.pseudos[pi] {
+            .FirstChild => ctx.keep_nth(nodes, plan, mut matches, 0, 1, false, false, .None),
+            .LastChild => ctx.keep_nth(nodes, plan, mut matches, 0, 1, false, true, .None),
+            .OnlyChild => {
+                ctx.keep_nth(nodes, plan, mut matches, 0, 1, false, false, .None)
+                ctx.keep_nth(nodes, plan, mut matches, 0, 1, false, true, .None)
+            },
+            .FirstOfType => ctx.keep_nth(nodes, plan, mut matches, 0, 1, true, false, .None),
+            .LastOfType => ctx.keep_nth(nodes, plan, mut matches, 0, 1, true, true, .None),
+            .OnlyOfType => {
+                ctx.keep_nth(nodes, plan, mut matches, 0, 1, true, false, .None)
+                ctx.keep_nth(nodes, plan, mut matches, 0, 1, true, true, .None)
+            },
+            .Nth { step, offset, by_type, from_end, of_list } => {
+                ctx.keep_nth(nodes, plan, mut matches, step, offset, by_type, from_end, of_list)
+            },
+            .Disabled => {
+                ctx.ensure_disabled(nodes)
+                if ctx.disabled_cache is .Some(disabled) {
+                    for id in 1..count { if matches[id] && !disabled[id] { matches[id] = false } }
+                }
+            },
+            .Enabled => {
+                ctx.ensure_disabled(nodes)
+                if ctx.disabled_cache is .Some(disabled) {
+                    for id in 1..count {
+                        if matches[id] && (disabled[id] || !can_disable(nodes[id].tag)) {
+                            matches[id] = false
+                        }
+                    }
+                }
+            },
+            .Is(lid) => {
+                let inc = ctx.eval_list(nodes, plan, lid, false)
+                for id in 1..count { if matches[id] && !inc[id] { matches[id] = false } }
+            },
+            .Not(lid) => {
+                let exc = ctx.eval_list(nodes, plan, lid, false)
+                for id in 1..count { if matches[id] && exc[id] { matches[id] = false } }
+            },
+            .Has(lid) => {
+                let hit = ctx.eval_list(nodes, plan, lid, true)
+                for id in 1..count { if matches[id] && !hit[id] { matches[id] = false } }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn DpContext.ensure_disabled(mut ctx: DpContext, nodes: [html.Node]) {
+    if ctx.disabled_cache is .Some(_) { return }
+    let count = ctx.live.len()
     let output = Vec.filled(count, false)
     let inherited = Vec.filled(count, false)
     let has_legend = Vec.filled(count, false)
     for id in 1..count {
-        if !q.live[id] { continue }
-        let parent = q.parent[id]
-        let tag: view str = q.tree.nodes()[id].tag
-        let above: view str = q.tree.nodes()[parent].tag
-        let off_above = q.tree.attr(parent, "disabled") is .Some(_)
-        let first_legend = tag == "legend" && !has_legend[parent]
-        if tag == "legend" { has_legend[parent] = true }
-        inherited[id] = inherited[parent] || (above == "fieldset" && off_above && !first_legend)
-        let own = q.tree.attr(id, "disabled") is .Some(_)
+        if !ctx.live[id] { continue }
+        let parent = ctx.parent[id]
+        let tag: view str = nodes[id].tag
+        let above: view str = nodes[parent].tag
+        let off_above = find_attr_index(nodes[parent].attrs.view_of(), "disabled") is .Some(_)
+        let first_legend = eq_tag_str(tag, "legend") && !has_legend[parent]
+        if eq_tag_str(tag, "legend") { has_legend[parent] = true }
+        inherited[id] = inherited[parent] || (eq_tag_str(above, "fieldset") && off_above && !first_legend)
+        let own = find_attr_index(nodes[id].attrs.view_of(), "disabled") is .Some(_)
         output[id] = can_disable(tag) && (own || match tag {
-            "option" => above == "optgroup" && off_above,
+            "option" => eq_tag_str(above, "optgroup") && off_above,
             "optgroup" => false,
             _ => inherited[id],
         })
     }
-    output
+    ctx.disabled_cache = .Some(output)
 }
 
-/// Reads the argument of an `:nth-*()` after its parenthesis.
-priv fn SelectorQuery.nth(mut q: SelectorQuery, mut matches: Vec<bool>, by_type: bool, from_end: bool) fails { SelectorError } {
-    q.space()?
-    let step: i64 = 0
-    let offset: i64 = 0
-    if q.word("even") {
-        step = 2
-    } else if q.word("odd") {
-        step = 2
-        offset = 1
-    } else {
-        let sign = q.sign()
-        let digits = std.text.is_ascii_digit(q.peek())
-        let number: i64 = if digits { q.integer()? } else { 1 }
-        if q.eat('n') || q.eat('N') {
-            step = number * (sign ?? 1)
-            let resume = q.at
-            q.space()?
-            if q.sign() is .Some(direction) {
-                q.space()?
-                offset = q.integer()? * direction
-            } else {
-                q.at = resume
-            }
-        } else {
-            if !digits { q.reject("expected a position such as 2n+1")? }
-            offset = number * (sign ?? 1)
-        }
+priv fn DpContext.ensure_type_groups(mut ctx: DpContext, nodes: [html.Node]) {
+    if ctx.type_groups_cache is .Some(_) { return }
+    let count = ctx.live.len()
+    let ids: Vec<u64> = []
+    for id in 1..count { if ctx.live[id] { ids.push(id) } }
+    let tree: view html.Tree = ctx.tree
+    ids.sort_by { (a: u64, b: u64) -> Ordering =>
+        if ctx.parent[a] != ctx.parent[b] { ctx.parent[a].cmp(ctx.parent[b]) }
+        else { tree.nodes()[a].tag.cmp(tree.nodes()[b].tag) }
     }
-    let spaced = q.space()?
-    if !by_type && spaced && q.word("of") {
-        let among = q.list(true)?
-        q.keep_nth(mut matches, step, offset, by_type, from_end, among)
-        return
+    let output = Vec.filled(count, 0u64)
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let same = i > 0 && ctx.parent[ids[i - 1]] == ctx.parent[id] &&
+            nodes[ids[i - 1]].tag == nodes[id].tag
+        output[id] = if same { output[ids[i - 1]] } else { i }
     }
-    if !q.eat(')') { q.reject("expected )")? }
-    q.keep_nth(mut matches, step, offset, by_type, from_end, q.live)
+    ctx.type_groups_cache = .Some(output)
 }
 
-/// Consumes `want` when it is the whole next word.
-priv fn SelectorQuery.word(mut q: SelectorQuery, want: str) -> bool {
-    for i in 0..want.len() {
-        if std.text.ascii_lower(q.peek(i)) != want.byte(i) { return false }
-    }
-    if is_name_byte(q.peek(want.len())) || q.peek(want.len()) == '\\' { return false }
-    q.at += want.len()
-    true
-}
-
-priv fn SelectorQuery.sign(mut q: SelectorQuery) -> Option<i64> {
-    if q.eat('-') { return .Some(-1) }
-    if q.eat('+') { return .Some(1) }
-    .None
-}
-
-/// Reads digits, stopping growth past any possible node count.
-priv fn SelectorQuery.integer(mut q: SelectorQuery) -> i64 fails { SelectorError } {
-    if !std.text.is_ascii_digit(q.peek()) { q.reject("expected a number")? }
-    let value: i64 = 0
-    while std.text.is_ascii_digit(q.peek()) {
-        value = std.num.min(value * 10 + (q.peek() - '0').to_i64(), 1_000_000_000_000)
-        q.at += 1
-    }
-    value
-}
-
-/// Keeps elements whose one-based position among siblings in `among` is `step * k + offset` for
-/// some `k >= 0`. With `by_type`, only siblings with the same tag count.
-priv fn SelectorQuery.keep_nth(q: SelectorQuery, mut matches: Vec<bool>, step: i64, offset: i64, by_type: bool, from_end: bool, among: Vec<bool>) {
+priv fn DpContext.keep_nth(mut ctx: DpContext, nodes: [html.Node], plan: SelectorPlan, mut matches: Vec<bool>, step: i64, offset: i64, by_type: bool, from_end: bool, of_list: Option<u64>) {
     let count = matches.len()
-    let types: Vec<u64> = if by_type { q.type_groups() } else { [] }
+    let among_owned: Vec<bool> = match of_list {
+        .Some(lid) => ctx.eval_list(nodes, plan, lid, false),
+        .None => [],
+    }
+    let use_custom = of_list is .Some(_)
+    if by_type { ctx.ensure_type_groups(nodes) }
     let seen = Vec.filled(count, 0i64)
     for i in 1..count {
         let id = if from_end { count - i } else { i }
-        if !among[id] {
+        let in_among = if use_custom { among_owned[id] } else { ctx.live[id] }
+        if !in_among {
             matches[id] = false
             continue
         }
-        let group = if by_type { types[id] } else { q.parent[id] }
+        let group: u64 = if by_type {
+            match ctx.type_groups_cache {
+                .Some(tg) => tg[id],
+                .None => 0,
+            }
+        } else {
+            ctx.parent[id]
+        }
         seen[group] += 1
-        let past = seen[group] - offset
-        let hit = if step == 0 { past == 0 } else { past % step == 0 && past / step >= 0 }
-        if !hit { matches[id] = false }
+        if !nth_hits(seen[group], step, offset) { matches[id] = false }
     }
-}
-
-/// Gives siblings with the same tag the same number. Sorting avoids hashing page text.
-priv fn SelectorQuery.type_groups(q: SelectorQuery) -> Vec<u64> {
-    let tree: view html.Tree = q.tree
-    let ids: Vec<u64> = []
-    for id in 1..q.live.len() { if q.live[id] { ids.push(id) } }
-    ids.sort_by { (a: u64, b: u64) -> Ordering =>
-        if q.parent[a] != q.parent[b] { q.parent[a].cmp(q.parent[b]) }
-        else { tree.nodes()[a].tag.cmp(tree.nodes()[b].tag) }
-    }
-    let output = Vec.filled(q.live.len(), 0u64)
-    for i in 0..ids.len() {
-        let id = ids[i]
-        let same = i > 0 && q.parent[ids[i - 1]] == q.parent[id] &&
-            tree.nodes()[ids[i - 1]].tag == tree.nodes()[id].tag
-        output[id] = if same { output[ids[i - 1]] } else { i }
-    }
-    output
 }

@@ -4,12 +4,17 @@
 Set CLI_BIN to test another build. Pages arrive on stdin and nothing touches the network. A failed method is added to
 tests/regressions.json, see scripts/gate.py.
 """
+import hashlib
 import json
 import os
 import pathlib
+import re
+import runpy
 import subprocess
 import sys
+import tempfile
 import time
+import types
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -44,6 +49,54 @@ class LiveTests(unittest.TestCase):
         result = run(page, *flags)
         self.assertEqual((result.returncode, result.stdout), (1, b""))
         self.assertIn(message, result.stderr.decode())
+
+    def test_binary_names_the_v8_it_links(self):
+        built = re.findall(rb"ichor-v8-build: (static|shared) (\d+)\.\d+\0", BINARY.read_bytes())
+        self.assertEqual(len(built), 1, "expected one build label")
+        tool = ["otool", "-L"] if sys.platform == "darwin" else ["ldd"]
+        libraries = subprocess.run([*tool, BINARY], capture_output=True, text=True, check=True).stdout.splitlines()[1:]
+        self.assertEqual(any("libnode" in line for line in libraries), built[0][0] == b"shared", libraries)
+        if built[0][0] == b"static":
+            # Every other library would add to the start of each command.
+            self.assertEqual([x for x in libraries if not x.strip().startswith(("/usr/lib/", "/System/"))], [])
+
+    def test_temporal_is_complete(self):
+        if b"ichor-v8-build: shared 12." in BINARY.read_bytes():
+            self.skipTest("V8 12 has no Temporal")
+        self.check("<p>x</p>", [
+            ("Temporal.PlainDate.from('2024-01-31').add({ months: 1 }).toString()", "2024-02-29"),
+            ("Temporal.ZonedDateTime.from('2024-03-10T01:30[America/New_York]').add({ hours: 1 }).toString()",
+             "2024-03-10T03:30:00-04:00[America/New_York]"),
+            ("Temporal.PlainDate.from('2024-02-10').withCalendar('chinese').monthCode", "M01"),
+            ("new Date(0).toTemporalInstant().toString()", "1970-01-01T00:00:00Z"),
+            ("Temporal.PlainDate.from('nope')", "RangeError"),
+        ])
+
+    def test_text_of_every_size_crosses_into_the_page(self):
+        round_trip = """(() => {
+          const p = document.querySelector('p');
+          const wrong = [];
+          for (const unit of ['a', '\\u00e9', '\\u2615', '\\u{1f600}', '\\0']) {
+            for (const n of [0, 1, 31, 32, 33, 63, 64, 65, 85, 86, 127, 128, 129, 255, 256, 257, 5000]) {
+              const text = unit.repeat(n);
+              p.setAttribute('title', text);
+              p.textContent = text;
+              if (p.getAttribute('title') !== text || p.textContent !== text) wrong.push([unit, n]);
+            }
+          }
+          p.setAttribute('title', 'a\\ud800b');
+          return JSON.stringify([wrong, p.getAttribute('title') === 'a\\ufffdb']);
+        })()"""
+        self.assertEqual(json.loads(self.value(round_trip.replace("\\\\", "\\"))), [[], True])
+
+    def test_build_rejects_a_changed_download(self):
+        build = types.SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/build-live")))
+        with tempfile.TemporaryDirectory() as folder:
+            source = pathlib.Path(folder) / "library"
+            source.write_bytes(b"changed")
+            with self.assertRaisesRegex(SystemExit, "does not match its pinned SHA-256"):
+                build.download((source.as_uri(), "0" * 64), pathlib.Path(folder) / "copy")
+            build.download((source.as_uri(), hashlib.sha256(b"changed").hexdigest()), pathlib.Path(folder) / "copy")
 
     def test_inline_scripts_change_the_html(self):
         page = """<!DOCTYPE html><html lang="en"><head><title>Old</title></head><body><ul id="list"><li>one</li></ul>
@@ -180,6 +233,65 @@ class LiveTests(unittest.TestCase):
             ("document.querySelector('span').querySelectorAll('section p').length", 1),
             ("document.getElementsByClassName('b a').length", 1), ("document.getElementsByTagName('P').length", 4),
         ])
+
+    def test_queries_see_every_change(self):
+        """Queries keep some answers between calls, so each step here changes what the last one read."""
+        self.assertEqual(json.loads(self.value("""(() => {
+            const box = document.getElementById('box'), out = [];
+            const see = (...selectors) => out.push(selectors.map(s => [...box.querySelectorAll(s)].map(e => e.id).join('')).join(' '));
+            const [a, b, c] = box.children;
+            see('.x', 'p:nth-child(2)', 'p:last-child', 'i:first-of-type');
+            b.className = 'x'; see('.x');
+            a.setAttribute('class', 'y'); see('.x', '.y');
+            a.removeAttribute('class'); see('.y', '.x');
+            b.classList.replace('x', 'z'); see('.x', '.z');
+            const copy = b.cloneNode(true); copy.id = 'd'; box.prepend(copy); see('.z', 'p:nth-child(2)', 'p:nth-last-child(1)');
+            copy.className = 'x'; see('.x', '.z');
+            c.remove(); see('p:last-child', ':nth-child(3)', 'i');
+            b.id = 'e'; see('#b', '#e'); out.push(document.getElementById('b') === null && document.getElementById('e') === b);
+            box.innerHTML = '<p id=f class=x></p>'; see('.x', 'p:only-child', 'p:nth-child(1)');
+            return out;
+        })()""", "<div id=box><p id=a class=x></p><p id=b></p><i id=c></i></div>")),
+            ["a b  c", "ab", "b a", " b", " b", "db a ", "d b", "b b ", " e", True, "f f f"])
+
+    def test_class_names_in_queries(self):
+        page = "<p id=a class='one\ttwo\nthree'></p><p id=b class='One'></p><p id=c class='a:b 1x é'></p><p id=d class></p><p id=e class='onetwo'></p>"
+        ids = "[...document.querySelectorAll(%s)].map(e => e.id).join('')"
+        self.check(page, [(ids % json.dumps(selector), want) for selector, want in (
+            (".one", "a"), (".two", "a"), (".three.one", "a"), ("p.two", "a"), ("i.two", ""), (".One", "b"), (".a\\:b", "c"),
+            (".\\31 x", "c"), (".é", "c"), (".on", ""), ("p:not(.one)", "bcde"), (".one, .One, #d", "abd"))] + [
+            ("document.getElementsByClassName('two one').length", 1),
+            ("document.getElementsByClassName(' ').length", 0)])
+
+    def test_class_list_writes_only_real_changes(self):
+        self.check("<p id=a class=' x  y '></p><p id=b></p>", [
+            ("(() => { const a = document.getElementById('a'); return [a.classList.toggle('x', true), a.classList.toggle('q', false), a.className]; })()", [True, False, " x  y "]),
+            ("(() => { const b = document.getElementById('b'); return [b.classList.toggle('x', false), b.hasAttribute('class'), b.classList.toggle('x'), b.className, b.classList.toggle('x'), b.className]; })()",
+             [False, False, True, "x", False, ""])])
+
+    def test_moving_one_node(self):
+        self.assertEqual(json.loads(self.value("""(() => {
+            const [a, b] = document.querySelectorAll('div'), [p, q] = a.children, out = [];
+            const see = () => out.push(a.innerHTML + '|' + b.innerHTML);
+            b.append(p); see();
+            b.append(p); see();
+            q.replaceWith(q); see();
+            q.replaceWith(p); see();
+            p.before(q); see();
+            for (const bad of [() => p.append(a), () => p.append(p)]) try { bad(); } catch (e) { out.push(e.name); }
+            see();
+            p.textContent = 'x<y'; see();
+            p.textContent = ''; out.push(p.childNodes.length);
+            return out;
+        })()""", "<div><p></p><q></q></div><div></div>")),
+            ["<q></q>|<p></p>", "<q></q>|<p></p>", "<q></q>|<p></p>", "<p></p>|", "<q></q><p></p>|", "HierarchyRequestError",
+             "HierarchyRequestError", "<q></q><p></p>|", "<q></q><p>x&lt;y</p>|", 0])
+
+    def test_sibling_positions_do_not_cost_a_scan_each(self):
+        # Counting the siblings of each of the 30,000 again would need 450 million steps.
+        page = "<ul>" + "<li></li>" * 30000 + "</ul>"
+        self.assertEqual(self.value("[document.querySelectorAll('li:nth-child(3n)').length, document.querySelectorAll('li:nth-last-of-type(2n+1)').length]", page, "--timeout", "5"),
+                         "[10000,15000]")
 
     def test_tree_reading(self):
         self.check('<div id="d">a<b>b</b><!-- c -->d</div>', [

@@ -4,13 +4,17 @@ OBSCURA ?= $(CURDIR)/.tools/obscura/obscura
 BIN ?= ichor
 BENCH_JSON ?= .tools/bench.json
 LIVE_BIN := .tools/ichor-live
+# Extra flags for scripts/build-live, such as --static-v8.
+LIVE_FLAGS ?=
 # Run by scripts/gate.py, which fails on any skipped or missing test and records failures.
 SUITES := cli mcp server features worker identity
-LIVE_SUITES := live platform
-AUTOMATION := $(patsubst %,benchmarks/%.cjs,browser load runtime http report)
+LIVE_SUITES := live platform session
+# In the order they run. livebrowser is browser.cjs --live. load is the heaviest, so it goes last.
+BROWSER_BENCHES := browser livebrowser runtime http queries load
+AUTOMATION := $(patsubst %,benchmarks/%.cjs,$(filter-out livebrowser,$(BROWSER_BENCHES)) report)
 # Builds, tests and benchmarks run one at a time, even under make -j.
 .NOTPARALLEL:
-.PHONY: setup setup-oracle build static bench-self-test lint check parity bench live check-live
+.PHONY: setup setup-oracle build static bench-self-test lint check parity bench bench-browser live check-live
 
 setup:
 	./scripts/bootstrap
@@ -51,12 +55,30 @@ bench:
 	$(BLOOD) --frozen build --release --offline -o .tools/bench
 	python3 benchmarks/run.py --candidate .tools/bench --reference "$(OBSCURA)" --json "$(BENCH_JSON)"
 
+# Ichor against Obscura, one engine at a time. A script with failed rows still saves them, so the rest runs
+# and the target fails at the end. One that saves nothing stops it. Results are published only as a full set.
+bench-browser: $(AUTOMATION)
+	@test -x .tools/obscura/obscura || { echo "bench-browser needs Obscura 0.3.0, run make setup-oracle" >&2; exit 1; }
+	$(BLOOD) --frozen build --release --offline -o .tools/bench
+	./scripts/build-live --release $(LIVE_FLAGS) -o $(LIVE_BIN)
+	@out=.tools/bench-browser; failed=; rm -rf $$out && mkdir -p $$out || exit 1; \
+	for name in $(BROWSER_BENCHES); do \
+		echo "== $$name"; \
+		case $$name in livebrowser) script="browser.cjs --live" ;; *) script=$$name.cjs ;; esac; \
+		node benchmarks/$$script --runs 7 --json $$out/$$name.json || failed="$$failed $$name"; \
+		test -s $$out/$$name.json || { echo "bench-browser: $$name saved no results" >&2; exit 1; }; \
+	done; \
+	node benchmarks/report.cjs $(BROWSER_BENCHES:%=.tools/bench-browser/%.json) > $$out/browser.html || exit 1; \
+	mv $$out/* benchmarks/results/ || exit 1; \
+	test -z "$$failed" || { echo "bench-browser: failed rows in$$failed" >&2; exit 1; }
+
 # Opt-in V8 build. make lint and make check never run these.
 live:
-	./scripts/build-live
+	./scripts/build-live $(LIVE_FLAGS)
 	@test -x $(LIVE_BIN) || { echo "scripts/build-live did not produce $(LIVE_BIN)" >&2; exit 1; }
 
 check-live:
 	@command -v node >/dev/null || { echo "check-live needs node on PATH, because tests/platform.py compares with it" >&2; exit 1; }
 	$(MAKE) live
+	./scripts/build-live --test $(LIVE_FLAGS)
 	CLI_BIN=$(LIVE_BIN) python3 scripts/gate.py run $(LIVE_SUITES)

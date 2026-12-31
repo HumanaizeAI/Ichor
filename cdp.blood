@@ -12,7 +12,7 @@ priv const CDP_NO_SCRIPT: str = "JavaScript is not supported"
 
 priv struct ServeConfig {
     port: u16
-    allow_private: bool
+    policy: BrowserPolicy
     webdriver: bool
     browser: str
 }
@@ -50,18 +50,18 @@ test "only loopback hosts without an origin are served" {
 }
 
 /// Serves CDP, or WebDriver, on 127.0.0.1 until the process ends. Returns 1 when it cannot listen.
-pub fn serve_main(port: u16, allow_private: bool, webdriver: bool) -> u8
+pub fn serve_main(port: u16, policy: BrowserPolicy, webdriver: bool) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.tasks.Tasks } {
     try {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let actual = std.sys.Net.local_port(listener)?
-        let config = ServeConfig { port: actual, allow_private, webdriver, browser: browser_id() }
+        let config = ServeConfig { port: actual, policy: policy.clone(), webdriver, browser: browser_id() }
         let store = std.sync.Mutex.new(BrowserState { default_context: browser_id() })
         if webdriver {
             std.sys.Stdio.eprintln("WebDriver listening on http://127.0.0.1:$actual")
         } else {
-            let _ = browser_open(store, "about:blank", "", false, CDP_TIMEOUT)
+            let _ = browser_open(store, "about:blank", "", policy, CDP_TIMEOUT)
             std.sys.Stdio.eprintln("DevTools listening on ws://127.0.0.1:$actual/devtools/browser/${config.browser}")
         }
         // One connection per worker, which also bounds how many clients can connect at once.
@@ -163,8 +163,8 @@ priv fn cdp_json(text: str) -> str { std.json.encode(text) }
 priv fn cdp_refusal(status: u16, text: str) -> ServeReply { ServeReply { status, body: "{\"error\":${cdp_json(text)}}" } }
 
 priv fn cdp_listing(tab: BrowserTab, host: str) -> str {
-    let path = "$host/devtools/page/${tab.id}"
-    "{\"description\":\"\",\"id\":\"${tab.id}\",\"title\":${cdp_json(tab.doc.title)},\"type\":\"page\",\"url\":${cdp_json(tab.doc.url)},\"webSocketDebuggerUrl\":${cdp_json("ws://$path")}}"
+    let path = "$host/devtools/page/${tab.view.id}"
+    "{\"description\":\"\",\"id\":\"${tab.view.id}\",\"title\":${cdp_json(tab.view.title)},\"type\":\"page\",\"url\":${cdp_json(tab.view.url)},\"webSocketDebuggerUrl\":${cdp_json("ws://$path")}}"
 }
 
 priv fn cdp_discovery(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, method: str, path: str, request: http.Request) -> ServeReply
@@ -187,7 +187,7 @@ priv fn cdp_discovery(store: view std.sync.Mutex<BrowserState>, config: ServeCon
             let raw = std.text.from_utf8_slice(request.query()) catch { std.Malformed { .. } => return cdp_refusal(400, "invalid URL") }
             let url = ""
             std.url.decode_component(raw, mut url) catch { std.Malformed { .. } => return cdp_refusal(400, "invalid URL") }
-            match browser_open(store, if url.is_empty() { "about:blank" } else { url }, "", config.allow_private, CDP_TIMEOUT) {
+            match browser_open(store, if url.is_empty() { "about:blank" } else { url }, "", config.policy, CDP_TIMEOUT) {
                 .Err(reason) => cdp_refusal(500, reason),
                 .Ok(id) => {
                     let row = store.with(|mut s: BrowserState| -> str { if browser_find(s, id) is .Some(i) { cdp_listing(s.tabs[i], host) } else { "{}" } })
@@ -200,11 +200,7 @@ priv fn cdp_discovery(store: view std.sync.Mutex<BrowserState>, config: ServeCon
                 if !read { return cdp_refusal(405, "use GET") }
                 let close = trimmed.starts_with("/json/close/")
                 let id = trimmed[(if close { 12u64 } else { 15u64 })..trimmed.len()].clone()
-                let found = store.with(|mut s: BrowserState| -> bool {
-                    let .Some(i) = browser_find(s, id) else { return false }
-                    if close { let _ = s.tabs.remove(i) ?? return false }
-                    true
-                })
+                let found = if close { browser_remove(store, |t| t.view.id == id) } else { cdp_look(store, id) is .Some(_) }
                 if found { return ServeReply { status: 200, body: "{}" } }
                 return cdp_refusal(404, "no such target")
             }
@@ -231,7 +227,7 @@ priv fn serve_upgrade(mut socket: http.Socket, move rx: std.bytes.Bytes, request
         return serve_refuse(mut socket, 400, "expected a WebSocket upgrade\n")?
     }
     socket.write_all(tx.view_of(), serve_deadline(SERVE_WRITE))?
-    let c = CdpClient { owner: worker, allow_private: config.allow_private, sessions: [CdpSession { id: "", target: page }] }
+    let c = CdpClient { owner: worker, policy: config.policy.clone(), sessions: [CdpSession { id: "", target: page }] }
     defer cdp_release(store, worker)
     cdp_socket(mut socket, move rx, store, mut c)?
 }

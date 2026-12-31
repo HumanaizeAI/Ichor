@@ -1,0 +1,53 @@
+namespace ichor
+
+priv fn resource_result(result: Result<str, str>) -> str {
+    match result {
+        .Ok(text) => text.clone(),
+        .Err(reason) => "error: $reason",
+    }
+}
+
+test "page resources resolve only within the exact loopback origin" {
+    let base = "http://127.0.0.1:8080/d/page?x#y"
+    assert resource_result(resource_url(base, "app.js?1#f")) == "http://127.0.0.1:8080/d/app.js?1"
+    assert resource_result(resource_url(base, "/data.json")) == "http://127.0.0.1:8080/data.json"
+    assert resource_result(resource_url(base, "http://127.0.0.1:8080/a")) == "http://127.0.0.1:8080/a"
+    assert resource_result(resource_url("http://[::1]:9/", "a")) == "http://[::1]:9/a"
+    for target in ["http://127.0.0.1:8081/", "http://127.0.0.1/", "https://127.0.0.1:8080/", "//example.org/a", "http://localhost:8080/", "http://127.0.0.2:8080/", "http://u:secret@127.0.0.1:8080/", "file:///etc/hosts", "data:text/plain,a", "\\\\example.org\\a"] {
+        assert resource_result(resource_url(base, target)) == "error: cross-origin resource blocked"
+    }
+    for page in ["http://localhost:8080/", "http://10.0.0.1/", "http://169.254.169.254/", "https://127.0.0.1/", "http://example.org/", "http://u:secret@127.0.0.1/", "http://127.0.0.1.example.org/", "about:blank"] {
+        assert resource_result(resource_url(page, "http://127.0.0.1:8080/a")) == "error: page resources need a trusted loopback HTTP origin"
+    }
+}
+
+test "page resources refuse redirects, bad statuses, unknown codings and binary bodies" {
+    let binary = reply("http://127.0.0.1/binary#", 200, [], "")?
+    binary.reply = .Ok { status: 200, headers: http.ClientHeaders.new(), body: [255, 0] }
+    let config = http.ClientStubConfig {
+        routes: [
+            reply("http://127.0.0.1/ok#", 200, [("Set-Cookie", "a=1")], "\u{feff}caf\u{e9}")?,
+            reply("http://127.0.0.1/away#", 302, [("Location", "/ok")], "")?,
+            reply("http://127.0.0.1/gone#", 404, [], "secret")?,
+            reply("http://127.0.0.1/br#", 200, [("Content-Encoding", "br")], "x")?,
+            move binary,
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move config), CookieInUrl } {
+        let s = Session { user_agent: "test", began: 0, timeout: 1 }
+        for pair in [("ok", "caf\u{e9}"), ("ok", "caf\u{e9}"), ("away", "error: resource redirect blocked"), ("gone", "error: HTTP status 404"),
+            ("br", "error: unsupported content encoding"), ("binary", "error: resource is not valid UTF-8")] {
+            assert resource_result(read_resource(s, "http://127.0.0.1/${pair.0}")) == pair.1
+        }
+    }
+}
+
+test "page resources need the private network flag and reach only their own origin" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Dns.Memory, tls.Disabled } {
+        assert resource_result(load_resource("http://127.0.0.1:9/", "/a", true)) == "error: connection failed"
+        assert resource_result(load_resource("http://10.0.0.1/", "/a", true)) == "error: page resources need a trusted loopback HTTP origin"
+        assert resource_result(load_resource("http://127.0.0.1:9/", "http://10.0.0.1/a", true)) == "error: cross-origin resource blocked"
+        assert resource_result(load_resource("http://127.0.0.1:9/", "/a", false)).contains("private network blocked")
+        assert fetch_error_of(fetch_url("http://127.0.0.1:9/a", false, "test", 1)) == .Some("private network blocked (use --allow-private-network for trusted targets)")
+    }
+}

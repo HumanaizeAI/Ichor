@@ -6,19 +6,37 @@
 /// every invalid one, go to `select_nodes`.
 namespace ichor
 
-/// Index entries per page. A long value counts as several, one per 64 bytes.
-priv const MCP_MAX_INDEXED: u64 = 100_000
-priv const MCP_MAX_GROUPS: u64 = 16
+/// The parser caps nodes and attributes, which bounds every index but the one of class words.
+priv const MCP_MAX_WORDS: u64 = 1_000_000
+priv const MCP_MAX_GROUPS: u64 = 64
 priv const MCP_MAX_PARTS: u64 = 64
 
-/// Elements by the value of one attribute, or by tag ("") or class word (".").
+/// A piece of a tag or attribute, by position, so that no text is copied.
+@derive(Copy)
+priv struct McpWord {
+    id: u64
+    start: u64
+    end: u64
+    /// Of the text. Different hashes save comparing it.
+    hash: u64 = 0
+}
+
+/// Elements by the value of one attribute, or by tag ("") or class word ("."). `table` is an open
+/// hash table of value numbers plus one. The elements of value `v` are `ids[first[v]..first[v + 1]]`.
 priv struct McpGroup {
     name: str
-    /// False when the index is full. Callers then look at every element.
+    /// False without an index. Callers then look at every element.
     ready: bool = false
-    units: u64 = 0
+    /// Whether `table` exists. Only exact values need it, `all` is enough for other operators.
+    filed: bool = false
+    /// Page text picks the keys, so the hash is a keyed one.
+    k0: u64 = 0
+    k1: u64 = 0
     all: Vec<u64> = []
-    values: Option<std.SecureMap<str, Vec<u64>>> = .None
+    table: Vec<u64> = []
+    values: Vec<McpWord> = []
+    first: Vec<u64> = []
+    ids: Vec<u64> = []
 }
 
 /// Links between elements by node number. 0 is the document and stands for "none".
@@ -41,7 +59,6 @@ priv struct McpView {
     /// False if the parser ever numbers nodes in another order. Then only `select_nodes` is used.
     ordered: bool = true
     groups: Vec<McpGroup> = []
-    indexed: u64 = 0
     /// Estimated bytes, to bound what an HTTP server keeps.
     cost: u64 = 0
 }
@@ -111,56 +128,129 @@ priv fn mcp_view(move tree: html.Tree) -> McpView {
     McpView { tree, links, live, ordered, cost }
 }
 
-/// Files an element under a value, or returns false when the index is full.
-priv fn mcp_file(mut map: std.SecureMap<str, Vec<u64>>, mut units: u64, room: u64, value: view str, id: u64) -> bool {
-    units += 1 + value.len() / 64
-    if units > room { return false }
-    let slot = map.ensure_str(value, [])
-    // A repeated class word would list the element twice.
-    let filed = map.values_view()[slot].len()
-    if filed == 0 || map.values_view()[slot][filed - 1] != id { map.push_at(slot, id) }
-    true
+/// The text an index called `name` files an element under.
+priv fn mcp_indexed(tree: html.Tree, name: str, id: u64) -> Option<view str> from { tree } {
+    if name.is_empty() { return .Some(tree.nodes()[id].tag[..]) }
+    if name == "." {
+        if tree.attr(id, "class") is .Some(text) { return .Some(text) }
+    } else if tree.attr(id, name) is .Some(text) {
+        return .Some(text)
+    }
+    .None
 }
 
-/// Indexes one attribute of the whole page. Page text picks the keys, so the map is a keyed one.
-priv fn McpView.index(view: McpView, name: str) -> McpGroup needs { std.sys.Random } {
-    let full = McpGroup { name: name.clone() }
-    let map = std.SecureMap.new<str, Vec<u64>>() catch { std.sys.IoError { .. } => return full }
-    let room = MCP_MAX_INDEXED - view.indexed
-    let units: u64 = 0
-    let all: Vec<u64> = []
-    let fold = ignores_case(name)
+priv fn McpGroup.hash(group: McpGroup, value: str) -> u64 {
+    if ignores_case(group.name) { return std.crypto.siphash13(group.k0, group.k1, std.text.ascii_lower_str(value)) }
+    std.crypto.siphash13(group.k0, group.k1, value)
+}
+
+/// The table slot of a value: its own, or the free one where it belongs.
+priv fn McpGroup.slot(group: McpGroup, tree: html.Tree, value: str, hash: u64) -> u64 {
+    let mask = group.table.len() - 1
+    let slot = hash & mask
+    while group.table[slot] != 0 {
+        let word = group.values[group.table[slot] - 1]
+        if word.hash == hash {
+            if mcp_indexed(tree, group.name, word.id) is .Some(text) {
+                let known: str = text[word.start..word.end]
+                if known == value || (ignores_case(group.name) && std.text.eq_ignore_ascii_case(known, value)) { break }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+/// Indexes one attribute of the whole page in time linear in its size, by value if `exact`.
+priv fn McpView.index(view: McpView, name: str, exact: bool) -> McpGroup needs { std.sys.Random } {
+    let group = McpGroup { name: name.clone() }
+    if !exact {
+        for id in view.live { if view.tree.has_attr(id, name) { group.all.push(id) } }
+        group.ready = true
+        return group
+    }
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return group }
+    for i in 0..8 {
+        group.k0 = group.k0 << 8 | raw[i].to_u64()
+        group.k1 = group.k1 << 8 | raw[i + 8].to_u64()
+    }
+    let words: Vec<McpWord> = []
     for id in view.live {
-        if name.is_empty() {
-            if !mcp_file(mut map, mut units, room, view.tree.nodes()[id].tag, id) { return full }
+        let .Some(text) = mcp_indexed(view.tree, name, id) else { continue }
+        if name != "." {
+            words.push(McpWord { id, start: 0, end: text.len() })
             continue
         }
-        let .Some(value) = view.tree.attr(id, if name == "." { "class" } else { name }) else { continue }
-        all.push(id)
-        if name == "." {
-            for word in std.text.split_whitespace(value) {
-                if !mcp_file(mut map, mut units, room, word, id) { return full }
-            }
-        } else if fold {
-            let lowered = std.text.ascii_lower_str(value.to_owned())
-            if !mcp_file(mut map, mut units, room, lowered, id) { return full }
-        } else if !mcp_file(mut map, mut units, room, value, id) {
-            return full
+        let start: u64 = 0
+        for end in 0..=text.len() {
+            if end < text.len() && !std.text.is_ascii_space(text.byte(end)) { continue }
+            if end > start { words.push(McpWord { id, start, end }) }
+            start = end + 1
         }
+        if words.len() > MCP_MAX_WORDS { return group }
     }
-    McpGroup { name: name.clone(), ready: true, units, all, values: .Some(move map) }
+    let size: u64 = 8
+    while size < words.len() * 2 { size *= 2 }
+    group.table = Vec.filled(size, 0u64)
+    // The value number of each word, and how many elements each value has.
+    let numbers: Vec<u64> = []
+    let latest: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for word in words {
+        let number = group.values.len()
+        if mcp_indexed(view.tree, name, word.id) is .Some(text) {
+            let value: str = text[word.start..word.end]
+            let hash = group.hash(value)
+            let slot = group.slot(view.tree, value, hash)
+            if group.table[slot] == 0 {
+                group.table[slot] = number + 1
+                group.values.push(McpWord { id: word.id, start: word.start, end: word.end, hash })
+                latest.push(0)
+                counts.push(0)
+            }
+            number = group.table[slot] - 1
+        }
+        // A repeated class word would list its element twice.
+        if latest[number] != word.id { counts[number] += 1 }
+        latest[number] = word.id
+        numbers.push(number)
+    }
+    let total: u64 = 0
+    for count in counts {
+        group.first.push(total)
+        total += count
+    }
+    let next = group.first.clone()
+    group.first.push(total)
+    group.ids = Vec.filled(total, 0u64)
+    for i in 0..words.len() {
+        let id = words[i].id
+        let at = next[numbers[i]]
+        if at > group.first[numbers[i]] && group.ids[at - 1] == id { continue }
+        group.ids[at] = id
+        next[numbers[i]] = at + 1
+    }
+    if !(name is "" | ".") { for word in words { group.all.push(word.id) } }
+    group.ready = true
+    group.filed = true
+    group
+}
+
+/// Estimated bytes of an index.
+pub fn McpGroup.cost(group: McpGroup) -> u64 {
+    (group.all.len() + group.table.len() + group.first.len() + group.ids.len() + group.values.len() * 4) * 8
 }
 
 /// Elements that may match a part, in document order. Without an index that is every element.
-priv fn McpView.hits(view: McpView, part: McpPart) -> [u64] from { view } {
+pub fn McpView.hits(view: McpView, part: McpPart) -> [u64] from { view } {
     if part.operator is '!' | '&' | 'n' | 'l' { return view.live[..] }
     for i in 0..view.groups.len() {
         if !view.groups[i].ready || view.groups[i].name != part.group { continue }
         if part.operator != '=' { return view.groups[i].all[..] }
-        if view.groups[i].values is .Some(map) {
-            if map.get_view_str(part.want) is .Some(ids) { return ids[..] }
-            return view.live[0..0]
-        }
+        if !view.groups[i].filed { break }
+        let number = view.groups[i].table[view.groups[i].slot(view.tree, part.want, view.groups[i].hash(part.want))]
+        if number == 0 { return view.live[0..0] }
+        return view.groups[i].ids[view.groups[i].first[number - 1]..view.groups[i].first[number]]
     }
     view.live[..]
 }
@@ -193,20 +283,30 @@ priv fn McpView.matches_all(view: McpView, parts: Vec<McpPart>, id: u64) -> bool
 /// Indexes the attributes a compound asks about, while there is room.
 priv fn McpView.prepare(mut view: McpView, parts: Vec<McpPart>) needs { std.sys.Random } {
     for part in parts {
-        let known = part.operator is '!' | '&' | 'n' | 'l' || view.groups.len() >= MCP_MAX_GROUPS
-        for i in 0..view.groups.len() { if view.groups[i].name == part.group { known = true } }
-        if known { continue }
-        let group = view.index(part.group)
-        view.indexed += group.units
-        view.cost += group.units * 128
+        if part.operator is '!' | '&' | 'n' | 'l' { continue }
+        let exact = part.operator == '='
+        let at = view.groups.len()
+        for i in 0..view.groups.len() { if view.groups[i].name == part.group { at = i } }
+        if at == MCP_MAX_GROUPS { continue }
+        if at < view.groups.len() {
+            // An index that had no room stays absent.
+            if !exact || view.groups[at].filed || !view.groups[at].ready { continue }
+            view.cost -= view.groups[at].cost()
+        }
+        let group = view.index(part.group, exact)
+        view.cost += group.cost()
+        if at < view.groups.len() {
+            view.groups[at] = move group
+            continue
+        }
         view.groups.push(move group)
     }
 }
 
 /// Whether `hits` is exact for a part, so its elements need no second look.
-priv fn McpView.proves(view: McpView, part: McpPart) -> bool {
+pub fn McpView.proves(view: McpView, part: McpPart) -> bool {
     if part.operator != 0 && part.operator != '=' { return false }
-    for i in 0..view.groups.len() { if view.groups[i].name == part.group { return view.groups[i].ready } }
+    for i in 0..view.groups.len() { if view.groups[i].name == part.group { return if part.operator == '=' { view.groups[i].filed } else { view.groups[i].ready } } }
     false
 }
 

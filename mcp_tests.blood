@@ -69,7 +69,7 @@ priv const MCP_ODD: str = "<title>T</title><div id=top class='a  b a' data-k=1><
 test "mcp selectors find the same elements with and without an index" {
     let tree = html.parse(MCP_ODD)?
     let limited = mcp_view(html.parse(MCP_ODD)?)
-    limited.indexed = MCP_MAX_INDEXED - 3
+    for name in ["", ".", "id", "data-k", "type"] { limited.groups.push(McpGroup { name: name.clone() }) }
     let parsed = mcp_view(html.parse(MCP_ODD)?)
     provide { std.sim.SimTapeStore, std.sim.SimRandom } {
         for selector in ["*", "p", "P", "svg", "circle", "template", "video", "#top", "p#top", "#inner", "#TOP", ".a", ".b", ".B", ".a.b",
@@ -100,7 +100,10 @@ test "mcp selectors find the same elements with and without an index" {
             }
         }
     }
-    assert parsed.groups.len() <= MCP_MAX_GROUPS && limited.indexed <= MCP_MAX_INDEXED
+    for name in ["", ".", "id", "data-k", "type"] {
+        for i in 0..parsed.groups.len() { if parsed.groups[i].name == name { assert parsed.groups[i].ready } }
+        for i in 0..limited.groups.len() { if limited.groups[i].name == name { assert !limited.groups[i].ready } }
+    }
 }
 
 test "mcp selectors agree on nested pages for every pair of compounds" {
@@ -133,12 +136,38 @@ test "mcp reads common selectors itself and leaves the rest to the full matcher"
     }
 }
 
+test "mcp keeps exact indexes on a page near the parser limits" {
+    // Long unique values and several words per element used to exhaust the index and force scans.
+    let count: u64 = 60_000
+    let pad = "x".repeat(150)
+    let source = "<main>"
+    for i in 0..count { source.push("<p id=r$i class='row c${i % 100} u$i' data-v='$pad$i'><b>$i</b></p>") }
+    let tree = html.parse(source)?
+    assert tree.nodes().len() > 180_000
+    let parsed = mcp_view(html.parse(source)?)
+    provide { std.sim.SimTapeStore, std.sim.SimRandom } {
+        for (selector, looked_at) in [("#r59999", 1u64), (".u41234", 1), (".c7", 600), ("[data-v='${pad}30000']", 1), ("b", count), ("#nope", 0)] {
+            assert mcp_select(mut parsed, selector, false) == select_nodes(tree, selector)
+            // Not only the right answer, but found without a scan.
+            let .Some(steps) = mcp_steps(selector) else { continue }
+            assert McpView.proves(parsed, steps[0][0].parts[0]) && McpView.hits(parsed, steps[0][0].parts[0]).len() == looked_at
+        }
+        for selector in ["#r59999 b", "#r500 ~ .c7", "main > .c7:not(.u7) > b"] {
+            assert mcp_select(mut parsed, selector, false) == select_nodes(tree, selector)
+        }
+    }
+    // The indexes hold positions, not copies of the text.
+    let indexes: u64 = 0
+    for i in 0..parsed.groups.len() { indexes += McpGroup.cost(parsed.groups[i]) }
+    assert indexes < 32 * 1024 * 1024
+}
+
 test "mcp keeps answering when a page has more attributes than indexes" {
     let source = "<p"
-    for i in 0..40 { source.push(" a$i=v$i") }
-    let parsed = mcp_view(html.parse("$source>x</p><p a39=w>y</p>")?)
+    for i in 0..80 { source.push(" a$i=v$i") }
+    let parsed = mcp_view(html.parse("$source>x</p><p a79=w>y</p>")?)
     provide { std.sim.SimTapeStore, std.sim.SimRandom } {
-        for i in 0..40 { assert mcp_count(mut parsed, "p[a$i=v$i]") == .Ok("1") }
+        for i in 0..80 { assert mcp_count(mut parsed, "p[a$i=v$i]") == .Ok("1") }
     }
     assert parsed.groups.len() == MCP_MAX_GROUPS
 }

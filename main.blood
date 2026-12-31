@@ -202,7 +202,12 @@ pub fn main() -> u8 {
         if o.command == "serve" || o.command == "webdriver" {
             let webdriver = o.command == "webdriver"
             let port = o.port ?? (if webdriver { 4444 } else { 9222 })
-            return serve_main(port.to_u16(), o.allow_private_network, webdriver)
+            if o.trusted_origin is .Some(_) && !live_available() {
+                std.sys.Stdio.eprintln("ichor: --trusted-origin needs the opt-in V8 build, see scripts/build-live")
+                return 2
+            }
+            let policy = BrowserPolicy { allow_private: o.allow_private_network, trusted: o.trusted_origin ?? "" }
+            return serve_main(port.to_u16(), policy, webdriver)
         }
         if o.identity is .Some(name) && o.user_agent is .None {
             match identity_agent(name) {

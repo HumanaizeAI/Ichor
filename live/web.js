@@ -7,7 +7,10 @@ const NONE = 0xffffffff;
 const VIRTUAL_MS = 5000; // Timers due later than this after load do not run.
 const wrappers = new Map();
 const started = new Set(); // Scripts that ran, or that innerHTML created and so never run.
+const CHANGES = { __proto__: null, insert: true, remove: true, setData: true, setAttr: true, removeAttr: true };
+let version = 0; // Counts changes to the page.
 const call = (op, a = 0, b = 0, c = NONE, s = '', t = '') => {
+  if (CHANGES[op]) version++;
   try {
     return dom(op, a, b, c, s, t);
   } catch (e) {
@@ -160,22 +163,49 @@ const listOf = nodes => { const list = new NodeList(); for (const n of nodes) li
 
 const KEY = Symbol('node');
 let idOf;
-const wrap = id => {
-  if (id === null) return null;
-  let node = wrappers.get(id);
-  if (!node) {
-    const kind = call('kind', id);
-    const Type = kind === 1 ? ELEMENTS[call('tag', id)] ?? HTMLElement
-      : { 3: Text, 8: Comment, 9: Document, 11: DocumentFragment }[kind];
-    wrappers.set(id, node = new Type(KEY, id));
-  }
+const wrapAs = (id, Type) => {
+  const node = new Type(KEY, id);
+  wrappers.set(id, node);
   return node;
 };
-const need = node => { if (!(node instanceof Node)) throw new TypeError('argument is not a Node'); return idOf(node); };
-const elementsIn = (id, tag = '*') => {
-  const found = withText('elements', id, tag);
-  return found ? found.split(',').map(n => wrap(+n)) : [];
+const wrap = id => {
+  if (id === null) return null;
+  const node = wrappers.get(id);
+  if (node) return node;
+  const tag = tagOf(id);
+  return wrapAs(id, tag ? ELEMENTS[tag] ?? HTMLElement : { 3: Text, 8: Comment, 9: Document, 11: DocumentFragment }[typeOf(id)]);
 };
+
+// Queries work on indexes and only wrap what they return, because each `dom` call is costly.
+// An index keeps its type for good, so types are remembered: an element's tag or another node's number.
+const types = [];
+const typeOf = id => types[id] ??= call('type', id);
+const tagOf = id => { const type = typeOf(id); return typeof type === 'string' ? type : ''; };
+// Blood replaces lone surrogates, so only a plain tag is sure to be stored as given.
+const learnTag = (id, tag) => { if (/^[a-z][\w-]*$/.test(tag)) types[id] = tag; return id; };
+// The class of each element read since its last change. setAttribute and removeAttribute are the
+// only ways to change an attribute, and both forget it here.
+const classes = [];
+const attrOf = (id, name) => {
+  if (name !== 'class') return call('attr', id, 0, NONE, name);
+  const known = classes[id];
+  return known !== undefined ? known : classes[id] = call('attr', id, 0, NONE, name);
+};
+const parentElementOf = id => { const p = call('parent', id); return p !== null && tagOf(p) ? p : null; };
+const elementFrom = (id, step) => { while (id !== null && !tagOf(id)) id = call(step, id); return id; };
+const besideOf = (id, step) => elementFrom(call(step, id), step);
+const childElementsOf = id => {
+  const found = [];
+  for (let n = elementFrom(call('first', id), 'next'); n !== null; n = besideOf(n, 'next')) found.push(n);
+  return found;
+};
+const need = node => { if (!(node instanceof Node)) throw new TypeError('argument is not a Node'); return idOf(node); };
+/** Indexes of the elements under `id` with this tag, and with this class unless it is ''. */
+const idsIn = (id, tag = '*', name = '') => {
+  const found = withText('elements', id, tag, name);
+  return found ? found.split(',').map(n => learnTag(+n, tag)) : [];
+};
+const elementsIn = (id, tag) => idsIn(id, tag).map(wrap);
 
 class Node extends EventTarget {
   #id;
@@ -185,7 +215,7 @@ class Node extends EventTarget {
     super();
     this.#id = id;
   }
-  get nodeType() { return call('kind', this.#id); }
+  get nodeType() { return tagOf(this.#id) ? 1 : typeOf(this.#id); }
   get nodeName() { return { 3: '#text', 8: '#comment', 9: '#document', 11: '#document-fragment' }[this.nodeType]; }
   get nodeValue() { return null; }
   set nodeValue(_) {}
@@ -202,17 +232,21 @@ class Node extends EventTarget {
     for (let n = this.firstChild; n; n = n.nextSibling) list.push(n);
     return list;
   }
-  get isConnected() { return this.getRootNode() === document; }
+  get isConnected() { return call('root', this.#id) === 0; }
   get textContent() { return this === document ? null : call('textContent', this.#id); }
   set textContent(value) {
     if (this === document) return;
-    this.replaceChildren(...(value === null || `${value}` === '' ? [] : [`${value}`]));
+    value = value === null ? '' : `${value}`;
+    const text = value === '' ? null : withText('text', 0, value);
+    this.#clear();
+    if (text !== null) call('insert', this.#id, text);
   }
+  #clear() { for (let n; (n = call('first', this.#id)) !== null;) call('remove', n); }
   getRootNode() { return wrap(call('root', this.#id)); }
   hasChildNodes() { return this.firstChild !== null; }
   contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
   insertBefore(node, before) {
-    const inserted = need(node) !== null && node.nodeType === 11 ? node.childNodes : [node];
+    const inserted = need(node) !== null && node instanceof DocumentFragment ? node.childNodes : [node];
     call('insert', this.#id, need(node), before == null ? NONE : need(before));
     inserted.forEach(runInserted);
     return node;
@@ -248,19 +282,23 @@ class Node extends EventTarget {
   prepend(...nodes) { this.insertBefore(gather(nodes), this.firstChild); }
   replaceChildren(...nodes) {
     const added = gather(nodes);
-    for (let n; (n = this.firstChild);) this.removeChild(n);
+    this.#clear();
     this.insertBefore(added, null);
   }
-  get children() { return listOf(this.childNodes.filter(n => n instanceof Element)); }
-  get childElementCount() { return this.children.length; }
-  get firstElementChild() { return this.children[0] ?? null; }
-  get lastElementChild() { return this.children.at(-1) ?? null; }
+  get children() { return listOf(childElementsOf(this.#id).map(wrap)); }
+  get childElementCount() { return childElementsOf(this.#id).length; }
+  get firstElementChild() { return wrap(elementFrom(call('first', this.#id), 'next')); }
+  get lastElementChild() { return wrap(elementFrom(call('last', this.#id), 'prev')); }
   querySelector(selector) { return select(this, selector, true)[0] ?? null; }
   querySelectorAll(selector) { return select(this, selector, false); }
   getElementsByTagName(tag) { return listOf(elementsIn(this.#id, lower(tag))); }
   getElementsByClassName(names) {
     const wanted = words(names);
-    return listOf(wanted.length ? elementsIn(this.#id).filter(e => wanted.every(c => e.classList.contains(c))) : []);
+    if (!wanted.length) return listOf([]);
+    const matches = id => wanted.every(c => hasWord(attrOf(id, 'class') ?? '', c));
+    const [name] = wanted;
+    const found = CAN_ASK.test(name) ? idsIn(this.#id, '*', name) : idsIn(this.#id);
+    return listOf((wanted.length === 1 && CAN_ASK.test(name) ? found : found.filter(matches)).map(wrap));
   }
   // Shared by elements, text and comments.
   remove() { this.parentNode?.removeChild(this); }
@@ -273,18 +311,33 @@ class Node extends EventTarget {
     parent.replaceChild(mark, this);
     parent.replaceChild(gather(nodes), mark);
   }
-  get previousElementSibling() { let n = this; do n = n.previousSibling; while (n && !(n instanceof Element)); return n; }
-  get nextElementSibling() { let n = this; do n = n.nextSibling; while (n && !(n instanceof Element)); return n; }
+  get previousElementSibling() { return wrap(besideOf(this.#id, 'prev')); }
+  get nextElementSibling() { return wrap(besideOf(this.#id, 'next')); }
 }
 [['ELEMENT', 1], ['TEXT', 3], ['COMMENT', 8], ['DOCUMENT', 9], ['DOCUMENT_FRAGMENT', 11]].forEach(([name, value]) => {
   Node[name + '_NODE'] = Node.prototype[name + '_NODE'] = value;
 });
 const gather = nodes => {
+  if (nodes.length === 1) return nodes[0] instanceof Node ? nodes[0] : document.createTextNode(nodes[0]);
   const fragment = document.createDocumentFragment();
   for (const n of nodes) call('insert', idOf(fragment), need(n instanceof Node ? n : document.createTextNode(n)));
   return fragment;
 };
 const words = s => `${s}`.split(/[\t\n\f\r ]+/).filter(Boolean);
+// Class names Blood can compare. It would see a lone surrogate as U+FFFD.
+const CAN_ASK = /^[^\s\ud800-\udfff]+$/;
+const isSpace = c => c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+/** Whether `word` is one of the space separated words in `list`. */
+const hasWord = (list, word) => {
+  if (word === '') return false;
+  for (let at = list.indexOf(word); at >= 0; at = list.indexOf(word, at + 1)) {
+    const end = at + word.length;
+    if ((at === 0 || isSpace(list.charCodeAt(at - 1))) && (end === list.length || isSpace(list.charCodeAt(end)))) {
+      return !/[\t\n\f\r ]/.test(word);
+    }
+  }
+  return false;
+};
 
 class CharacterData extends Node {
   get data() { return call('data', idOf(this)); }
@@ -318,10 +371,16 @@ class DOMTokenList {
   get value() { return this.#element.className; }
   set value(v) { this.#element.className = v; }
   item(i) { return [...this][i] ?? null; }
-  contains(name) { return words(this.#element.className).includes(`${name}`); }
+  contains(name) { return hasWord(attrOf(idOf(this.#element), 'class') ?? '', `${name}`); }
   add(...names) { this.#check(names); this.#edit(l => names.forEach(n => l.add(`${n}`))); }
   remove(...names) { this.#check(names); if (this.#element.hasAttribute('class')) this.#edit(l => names.forEach(n => l.delete(`${n}`))); }
-  toggle(name, force = !this.contains(name)) { if (force) this.add(name); else this.remove(name); return !!force; }
+  toggle(name, force) {
+    this.#check([name]);
+    const has = this.contains(name);
+    const want = force === undefined ? !has : !!force;
+    if (want !== has) { if (want) this.add(name); else this.remove(name); }
+    return want;
+  }
   replace(old, name) {
     this.#check([old, name]);
     if (!this.contains(old)) return false;
@@ -396,14 +455,21 @@ class Element extends Node {
   #classList; #style; #dataset;
   get tagName() { return this.localName.toUpperCase(); }
   get nodeName() { return this.tagName; }
-  get localName() { return call('tag', idOf(this)); }
+  get localName() { return tagOf(idOf(this)); }
   get namespaceURI() { return 'http://www.w3.org/1999/xhtml'; }
-  getAttribute(name) { return withText('attr', idOf(this), lower(name)); }
+  getAttribute(name) { return attrOf(idOf(this), lower(name)); }
   setAttribute(name, value) {
     if (!/^[^\s"'<>/=\0]+$/.test(name)) throw new DOMException('invalid attribute name', 'InvalidCharacterError');
-    withText('setAttr', idOf(this), lower(name), value);
+    name = lower(name);
+    value = `${value}`; // This can run page code, so it comes before the cached class is dropped.
+    if (name === 'class') classes[idOf(this)] = undefined;
+    call('setAttr', idOf(this), 0, NONE, name, value);
   }
-  removeAttribute(name) { withText('removeAttr', idOf(this), lower(name)); }
+  removeAttribute(name) {
+    name = lower(name);
+    if (name === 'class') classes[idOf(this)] = undefined;
+    call('removeAttr', idOf(this), 0, NONE, name);
+  }
   hasAttribute(name) { return this.getAttribute(name) !== null; }
   toggleAttribute(name, force = !this.hasAttribute(name)) {
     if (!force) this.removeAttribute(name); else if (!this.hasAttribute(name)) this.setAttribute(name, '');
@@ -433,8 +499,18 @@ class Element extends Node {
     if (!move) throw new DOMException('unknown position', 'SyntaxError');
     this[move](node);
   }
-  matches(selector) { return parseSelector(selector).some(s => matchesFrom(this, s, s.length - 1, null)); }
-  closest(selector) { for (let e = this; e; e = e.parentElement) if (e.matches(selector)) return e; return null; }
+  matches(selector) {
+    const list = parseSelector(selector);
+    siblings.clear();
+    return matchesAny(idOf(this), list);
+  }
+  closest(selector) {
+    const list = parseSelector(selector);
+    siblings.clear();
+    let id = idOf(this);
+    while (id !== null && !matchesAny(id, list)) id = parentElementOf(id);
+    return wrap(id);
+  }
   click() { this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true })); }
 }
 class HTMLElement extends Element {
@@ -462,13 +538,15 @@ reflect(HTMLElement, ['hidden', 'disabled', 'required', 'readOnly', 'multiple', 
   (e, name) => e.hasAttribute(name), (e, name, value) => e.toggleAttribute(name, !!value));
 
 // As in browsers, a value or checked state set by a script does not change the HTML.
+let inputChecked, optionSelected; // For :checked, whatever a page does to the properties.
 class HTMLInputElement extends HTMLElement {
   #value = null; #checked = null;
+  static { inputChecked = e => e.#checked ?? e.hasAttribute('checked'); }
   get value() { return this.#value ?? this.getAttribute('value') ?? (/^(checkbox|radio)$/i.test(this.type) ? 'on' : ''); }
   set value(v) { this.#value = `${v ?? ''}`; }
   get defaultValue() { return asText(this, 'value'); }
   set defaultValue(v) { this.setAttribute('value', v); }
-  get checked() { return this.#checked ?? this.hasAttribute('checked'); }
+  get checked() { return inputChecked(this); }
   set checked(v) { this.#checked = !!v; }
 }
 class HTMLTextAreaElement extends HTMLElement {
@@ -478,10 +556,11 @@ class HTMLTextAreaElement extends HTMLElement {
 }
 class HTMLOptionElement extends HTMLElement {
   #selected = null;
+  static { optionSelected = e => e.#selected ?? e.hasAttribute('selected'); }
   get text() { return words(this.textContent).join(' '); }
   get value() { return this.getAttribute('value') ?? this.text; }
   set value(v) { this.setAttribute('value', v); }
-  get selected() { return this.#selected ?? this.hasAttribute('selected'); }
+  get selected() { return optionSelected(this); }
   set selected(v) { this.#selected = !!v; }
 }
 class HTMLSelectElement extends HTMLElement {
@@ -544,11 +623,12 @@ class Document extends Node {
   getElementsByName(name) { return listOf(elementsIn(0).filter(e => e.getAttribute('name') === `${name}`)); }
   createElement(tag) {
     if (!/^[A-Za-z][^\s/>\0]*$/.test(tag)) throw new DOMException('invalid tag name', 'InvalidCharacterError');
-    return wrap(withText('element', 0, lower(tag)));
+    tag = lower(tag);
+    return wrap(learnTag(withText('element', 0, tag), tag));
   }
-  createTextNode(text) { return wrap(withText('text', 0, text)); }
-  createComment(text) { return wrap(withText('comment', 0, text)); }
-  createDocumentFragment() { return wrap(call('fragment')); }
+  createTextNode(text) { return wrapAs(withText('text', 0, text), Text); }
+  createComment(text) { return wrapAs(withText('comment', 0, text), Comment); }
+  createDocumentFragment() { return wrapAs(call('fragment'), DocumentFragment); }
   importNode(node, deep) { return node.cloneNode(deep); }
   createEvent() { throw new DOMException('use the Event constructor', 'NotSupportedError'); }
 }
@@ -564,48 +644,63 @@ const nth = formula => {
   const b = m[2] ? 1 : m[6] ? +m[6] : m[5] ? +(m[4] + m[5]) : 0;
   return i => a === 0 ? i === b : (i - b) % a === 0 && (i - b) / a >= 0;
 };
-const position = (e, step, same) => {
-  let i = 1;
-  for (let n = e[step]; n; n = n[step]) if (!same || n.localName === e.localName) i++;
-  return i;
+// Places among siblings by parent, for the query that is running. Queries run no page code, so
+// nothing can move while one uses this. Each public query starts by clearing it.
+const siblings = new Map();
+const placeOf = id => {
+  const parent = call('parent', id);
+  if (parent === null) return { first: 1, last: 1, firstOfType: 1, lastOfType: 1 };
+  let places = siblings.get(parent);
+  if (!places) {
+    siblings.set(parent, places = new Map());
+    const ids = childElementsOf(parent);
+    const seen = new Map(), after = new Map();
+    const count = (counts, tag) => { const n = (counts.get(tag) ?? 0) + 1; counts.set(tag, n); return n; };
+    ids.forEach((n, i) => places.set(n, { first: i + 1, last: ids.length - i, firstOfType: count(seen, tagOf(n)), lastOfType: 0 }));
+    for (let i = ids.length - 1; i >= 0; i--) places.get(ids[i]).lastOfType = count(after, tagOf(ids[i]));
+  }
+  return places.get(id);
 };
-const BEFORE = 'previousElementSibling', AFTER = 'nextElementSibling';
 const PSEUDO = {
   __proto__: null,
-  'first-child': e => !e[BEFORE],
-  'last-child': e => !e[AFTER],
-  'only-child': e => !e[BEFORE] && !e[AFTER],
-  'first-of-type': e => position(e, BEFORE, true) === 1,
-  'last-of-type': e => position(e, AFTER, true) === 1,
-  empty: e => e.childNodes.every(n => n instanceof Comment),
-  root: e => e === document.documentElement,
-  checked: e => e.checked === true || e.selected === true,
-  disabled: e => e.disabled,
-  enabled: e => /^(button|input|select|textarea|option)$/.test(e.localName) && !e.disabled,
+  'first-child': id => besideOf(id, 'prev') === null,
+  'last-child': id => besideOf(id, 'next') === null,
+  'only-child': id => besideOf(id, 'prev') === null && besideOf(id, 'next') === null,
+  'first-of-type': id => placeOf(id).firstOfType === 1,
+  'last-of-type': id => placeOf(id).lastOfType === 1,
+  empty: id => { for (let n = call('first', id); n !== null; n = call('next', n)) if (typeOf(n) !== 8) return false; return true; },
+  root: id => call('parent', id) === 0 && besideOf(id, 'prev') === null,
+  checked: id => tagOf(id) === 'input' ? inputChecked(wrap(id)) : tagOf(id) === 'option' && optionSelected(wrap(id)),
+  disabled: id => attrOf(id, 'disabled') !== null,
+  enabled: id => /^(button|input|select|textarea|option)$/.test(tagOf(id)) && attrOf(id, 'disabled') === null,
 };
+const nthTest = (formula, place) => { const f = nth(formula); return f && (id => f(placeOf(id)[place])); };
 const PSEUDO_CALL = {
   __proto__: null,
-  not: s => { const list = parseSelector(s); return e => !list.some(c => matchesFrom(e, c, c.length - 1, null)); },
-  is: s => { const list = parseSelector(s); return e => list.some(c => matchesFrom(e, c, c.length - 1, null)); },
-  has: s => { const list = parseSelector(s, true); return e => elementsIn(idOf(/^\s*[+~]/.test(s) ? e.parentNode ?? e : e))
-    .some(d => list.some(c => matchesFrom(d, c, c.length - 1, e))); },
-  'nth-child': s => { const f = nth(s); return f && (e => f(position(e, BEFORE))); },
-  'nth-last-child': s => { const f = nth(s); return f && (e => f(position(e, AFTER))); },
-  'nth-of-type': s => { const f = nth(s); return f && (e => f(position(e, BEFORE, true))); },
+  not: s => { const list = parseSelector(s); return id => !matchesAny(id, list); },
+  is: s => { const list = parseSelector(s); return id => matchesAny(id, list); },
+  has: s => {
+    const list = parseSelector(s, true);
+    return id => idsIn(/^\s*[+~]/.test(s) ? call('parent', id) ?? id : id).some(d => matchesAny(d, list, id));
+  },
+  'nth-child': s => nthTest(s, 'first'),
+  'nth-last-child': s => nthTest(s, 'last'),
+  'nth-of-type': s => nthTest(s, 'firstOfType'),
+  'nth-last-of-type': s => nthTest(s, 'lastOfType'),
 };
 PSEUDO_CALL.where = PSEUDO_CALL.is;
 const attributeTest = (name, op, value, flag) => {
   const fold = s => flag && lower(flag) === 'i' ? lower(s) : s;
   const want = fold(value ?? '');
   const test = {
-    '=': v => v === want, '~=': v => want !== '' && words(v).includes(want), '|=': v => v === want || v.startsWith(want + '-'),
+    '=': v => v === want, '~=': v => hasWord(v, want), '|=': v => v === want || v.startsWith(want + '-'),
     '^=': v => want !== '' && v.startsWith(want), '$=': v => want !== '' && v.endsWith(want), '*=': v => want !== '' && v.includes(want),
   }[op] ?? (() => true);
-  return e => { const v = e.getAttribute(name); return v !== null && test(fold(v)); };
+  return id => { const v = attrOf(id, name); return v !== null && test(fold(v)); };
 };
 const selectors = new Map();
-// Returns a list of selectors. Each is a list of { tag, tests, link }, where link is the
-// combinator before that step. `relative` allows a leading combinator, as :has() does.
+// Returns a list of selectors. Each is a list of { tag, name, tests, link, id }. `name` is a class
+// Blood can look for, `link` the combinator before that step, and `id` is set when it is only `#id`. `relative` allows a leading combinator, as :has() does.
 function parseSelector(source, relative = false) {
   source = `${source}`;
   const cacheKey = relative + source;
@@ -623,7 +718,7 @@ function parseSelector(source, relative = false) {
   };
   leading();
   for (;;) {
-    const step = { tag: null, tests: [], link };
+    const step = { tag: null, name: '', tests: [], link, id: null };
     const from = at;
     for (;;) {
       TOKEN.lastIndex = at;
@@ -634,8 +729,12 @@ function parseSelector(source, relative = false) {
       at += all.length;
       if (star) step.tag = '*';
       else if (mark === '') step.tag = lower(plain(name));
-      else if (mark === '#') { const id = plain(name); step.tests.push(e => e.id === id); }
-      else if (mark === '.') { const c = plain(name); step.tests.push(e => e.classList.contains(c)); }
+      else if (mark === '#') { const id = plain(name); step.tests.push(e => attrOf(e, 'id') === id); if (all.length === at - from) step.id = id; }
+      else if (mark === '.') {
+        const c = plain(name);
+        if (!step.name && CAN_ASK.test(c)) step.name = c;
+        else step.tests.push(e => hasWord(attrOf(e, 'class') ?? '', c));
+      }
       else if (attr) step.tests.push(attributeTest(lower(plain(attr)), op, dq ?? sq ?? (bare && plain(bare)), flag));
       else if (open) {
         const start = at;
@@ -652,6 +751,7 @@ function parseSelector(source, relative = false) {
       } else step.tests.push(PSEUDO[lower(pseudo)] ?? bad());
     }
     if (at === from) bad();
+    if (step.tests.length !== 1 || step.name) step.id = null;
     steps.push(step);
     const gap = /\s*([>+~,])\s*|\s+/y;
     gap.lastIndex = at;
@@ -665,29 +765,42 @@ function parseSelector(source, relative = false) {
   selectors.set(cacheKey, list);
   return list;
 }
-// Matches steps right to left. `scope` is the element a relative selector starts from.
-function matchesFrom(element, steps, i, scope) {
-  const { tag, tests, link } = steps[i];
-  if (tag && tag !== '*' && element.localName !== tag) return false;
-  if (!tests.every(test => test(element))) return false;
-  if (i === 0 && !scope) return true;
-  const before = e => i === 0 ? e === scope : matchesFrom(e, steps, i - 1, scope);
-  const next = link === ' ' || link === '>' ? 'parentElement' : BEFORE;
+// Matches steps right to left. `scope` is the element a relative selector starts from, or null.
+// `named` says that Blood has already found the last step's class.
+function matchesFrom(id, steps, i, scope, named = false) {
+  const { tag, name, tests, link } = steps[i];
+  if (tag && tag !== '*' && tagOf(id) !== tag) return false;
+  if (name && !named && !hasWord(attrOf(id, 'class') ?? '', name)) return false;
+  for (const test of tests) if (!test(id)) return false;
+  if (i === 0 && scope === null) return true;
+  const up = link === ' ' || link === '>';
   const once = link === '>' || link === '+';
-  for (let e = element[next]; e; e = e[next]) {
-    if (before(e)) return true;
+  for (let n = id; (n = up ? parentElementOf(n) : besideOf(n, 'prev')) !== null;) {
+    if (i === 0 ? n === scope : matchesFrom(n, steps, i - 1, scope)) return true;
     if (once) return false;
   }
   return false;
 }
+function matchesAny(id, list, scope = null) {
+  for (const steps of list) if (matchesFrom(id, steps, steps.length - 1, scope)) return true;
+  return false;
+}
 function select(root, selector, first) {
   const list = parseSelector(selector);
-  // Only elements with the last step's tag can match, so ask Blood for just those.
-  const tag = list.length === 1 ? list[0].at(-1).tag ?? '*' : '*';
+  siblings.clear();
   const found = new NodeList();
-  for (const e of elementsIn(idOf(root), tag)) {
-    if (!list.some(s => matchesFrom(e, s, s.length - 1, null))) continue;
-    found.push(e);
+  const last = list[0].at(-1);
+  if (first && list.length === 1 && list[0].length === 1 && last.id !== null) {
+    const id = withText('byId', idOf(root), last.id);
+    if (id !== null) found.push(wrap(id));
+    return found;
+  }
+  // Only elements with the last step's tag and class can match, so ask Blood for just those.
+  const one = list.length === 1 ? list[0] : null;
+  const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name) : idsIn(idOf(root));
+  for (const id of ids) {
+    if (!(one ? matchesFrom(id, one, one.length - 1, null, true) : matchesAny(id, list))) continue;
+    found.push(wrap(id));
     if (first) break;
   }
   return found;
@@ -697,10 +810,16 @@ function select(root, selector, first) {
 // because a trusted page loads nothing over the network.
 const CLASSIC = /^\s*(|(?:text|application)\/(?:x-)?(?:java|ecma)script)\s*$/i;
 let scriptNumber = 0;
+let loadScript = null; // How live/session.js loads an external script. Without it none are loaded.
 function startScript(element) {
   const id = idOf(element);
   if (started.has(id) || !element.isConnected) return;
   const type = element.getAttribute('type') ?? '';
+  if (loadScript && element.hasAttribute('src') && CLASSIC.test(type)) {
+    started.add(id);
+    loadScript(element);
+    return;
+  }
   const external = element.hasAttribute('src') || lower(type.trim()) === 'module';
   if (!external && (!CLASSIC.test(type) || element.text === '')) return;
   started.add(id);
@@ -708,10 +827,13 @@ function startScript(element) {
     element.dispatchEvent(new Event('error'));
     return;
   }
+  runElement(element, element.text, `inline-script-${++scriptNumber}`);
+}
+function runElement(element, source, name) {
   const outer = currentScript;
   currentScript = element;
   try {
-    runScript(element.text, `inline-script-${++scriptNumber}`);
+    runScript(source, name);
   } catch (e) {
     report(e);
   } finally {
@@ -721,7 +843,7 @@ function startScript(element) {
 function runInserted(node) {
   if (!(node instanceof Element)) return;
   if (node.localName === 'script') startScript(node);
-  else elementsIn(idOf(node), 'script').forEach(startScript);
+  else if (call('first', idOf(node)) !== null) elementsIn(idOf(node), 'script').forEach(startScript);
 }
 
 // Timers run in due order on a virtual clock, so a page never waits for real time.
@@ -798,6 +920,10 @@ const asResult = value => {
   if (typeof value === 'bigint') return `${value}`;
   return JSON.stringify(value) ?? 'null';
 };
+
+// scripts/build-live puts live/session.js here. When there is no expression it returns the function
+// that performs commands, and the code below never runs.
+//! live/session.js
 
 for (const script of elementsIn(0, 'script')) {
   startScript(script);

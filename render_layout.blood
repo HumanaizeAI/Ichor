@@ -13,9 +13,12 @@ priv enum Item.Kind {
     Text,
     Picture(u64), // Node id of an <img> or <svg>.
     Dot(Marker),
+    // Never painted. These two record geometry, which clipping leaves alone.
+    Edge, // Border box of an element.
+    Slot, // Width that hidden text or an inline-level box takes up on its line.
 }
 
-/// `y` is the top edge, except for Text, where it is the baseline.
+/// `y` is the top edge, except for Text and Slot, where it is the baseline.
 priv struct Item {
     kind: Item.Kind,
     x: f64,
@@ -39,7 +42,7 @@ priv struct Extent { min: f64, max: f64 }
 @derive(Copy)
 priv struct Space { x: f64, y: f64, w: f64, h: f64 = NO_SIZE, fixed_w: f64 = NO_SIZE, fixed_h: f64 = NO_SIZE }
 
-/// Border-box size, the margin that escapes at the bottom, and the item to resize when the box stretches.
+/// Border-box size, the margin that escapes at the bottom, and the element's Edge item, or NO_ITEM for text.
 @derive(Copy)
 priv struct Placed { w: f64, h: f64, trailing: f64 = 0.0, frame: u64 = NO_ITEM }
 
@@ -78,8 +81,10 @@ fn Style.is_isolated(s: Style) -> bool {
     s.clip || !(s.inside is .Flow) || s.level is .Atom || !(s.float is .None) || s.out_of_flow()
 }
 
-fn Style.edges_x(s: Style, base: f64) -> f64 { s.border[1] + s.border[3] + s.padding[1].of(base) + s.padding[3].of(base) }
-fn Style.edges_y(s: Style, base: f64) -> f64 { s.border[0] + s.border[2] + s.padding[0].of(base) + s.padding[2].of(base) }
+/// Padding on one side. A calc() can come out negative, which CSS treats as zero.
+fn Style.pad(s: Style, side: u64, base: f64) -> f64 { std.f64.max(s.padding[side].of(base), 0.0) }
+fn Style.edges_x(s: Style, base: f64) -> f64 { s.border[1] + s.border[3] + s.pad(1, base) + s.pad(3, base) }
+fn Style.edges_y(s: Style, base: f64) -> f64 { s.border[0] + s.border[2] + s.pad(0, base) + s.pad(2, base) }
 
 /// Turns a CSS width or height into a border-box size.
 fn Style.outer(s: Style, size: Len, base: f64, edges: f64) -> f64 {
@@ -111,6 +116,17 @@ fn Layout.shift(mut l: Layout, from: u64, to: u64, dx: f64, dy: f64) {
     if dx == 0.0 && dy == 0.0 { return }
     l.steps += (to - from) / 16
     for i in from..to { l.items[i].x += dx; l.items[i].y += dy }
+}
+
+/// The first item after a box's own Edge and background.
+fn Layout.inside(l: Layout, edge: u64) -> u64 {
+    let next = edge + 1
+    if next < l.items.len() && l.items[next].kind is .Box && l.items[next].node == l.items[edge].node { next + 1 } else { next }
+}
+
+/// Gives a placed box its final height, along with its background.
+fn Layout.resize(mut l: Layout, edge: u64, h: f64) {
+    for i in edge..l.inside(edge) { l.items[i].h = h }
 }
 
 fn Layout.control_text(l: Layout, id: u64) -> str {
@@ -236,8 +252,8 @@ fn Layout.run_node(mut l: Layout, mut r: Run, id: u64) {
     if s.out_of_flow() { return }
     if l.d.tree.nodes()[id].tag == "br" { r.end(); return }
     if s.level is .Inline {
-        let left = s.margin[3].px + s.border[3] + s.padding[3].px
-        let right = s.margin[1].px + s.border[1] + s.padding[1].px
+        let left = s.margin[3].px + s.border[3] + s.pad(3, 0.0)
+        let right = s.margin[1].px + s.border[1] + s.pad(1, 0.0)
         r.line += left
         for child in l.d.tree.children(id).to_vec() { l.run_node(mut r, child) }
         r.line += right
@@ -354,7 +370,7 @@ fn Layout.top_margin(l: Layout, id: u64, base: f64) -> f64 {
 
 fn Layout.collapses_top(l: Layout, id: u64, base: f64) -> bool {
     let s = l.styles[id]
-    !s.is_isolated() && s.border[0] == 0.0 && s.padding[0].of(base) == 0.0 && !l.is_replaced(id) && !l.is_control(id) && l.d.tree.nodes()[id].tag != "html"
+    !s.is_isolated() && s.border[0] == 0.0 && s.pad(0, base) == 0.0 && !l.is_replaced(id) && !l.is_control(id) && l.d.tree.nodes()[id].tag != "html"
 }
 
 /// Horizontal space left between floats for a strip at `y`.
@@ -425,13 +441,12 @@ fn Layout.place(mut l: Layout, id: u64, at: Space) -> Placed {
         w = std.f64.max(w, e.min - s.margin[1].px - s.margin[3].px)
     }
     let start = l.items.len()
-    let frame = NO_ITEM
+    l.items.push(Item { kind: .Edge, x: at.x, y: at.y, w, h: 0.0, node: id })
     if s.background.a > 0 || s.border[0] > 0.0 || s.border[1] > 0.0 || s.border[2] > 0.0 || s.border[3] > 0.0 {
-        frame = start
         l.items.push(Item { kind: .Box, x: at.x, y: at.y, w, h: 0.0, node: id })
     }
-    let x = at.x + s.border[3] + s.padding[3].of(at.w)
-    let y = at.y + s.border[0] + s.padding[0].of(at.w)
+    let x = at.x + s.border[3] + s.pad(3, at.w)
+    let y = at.y + s.border[0] + s.pad(0, at.w)
     let inner = std.f64.max(w - edges_x, 0.0)
     let known = if at.fixed_h >= 0.0 { at.fixed_h } else { s.known_height(at.h, edges_y) }
     if known >= 0.0 { known = s.limit_height(known, at.h, edges_y) }
@@ -466,7 +481,7 @@ fn Layout.place(mut l: Layout, id: u64, at: Space) -> Placed {
                 let skip = l.collapses_top(id, at.w)
                 let (h, after) = l.flow(id, x, y, inner, room, skip)
                 content = h
-                let open_bottom = !isolated && s.border[2] == 0.0 && s.padding[2].of(at.w) == 0.0 && known < 0.0
+                let open_bottom = !isolated && s.border[2] == 0.0 && s.pad(2, at.w) == 0.0 && known < 0.0
                 if open_bottom { trailing = after } else { content += after }
             },
         }
@@ -475,12 +490,12 @@ fn Layout.place(mut l: Layout, id: u64, at: Space) -> Placed {
         for f in l.floats { content = std.f64.max(content, f.y1 - y) }
         l.floats = outside
     }
-    let h = if known >= 0.0 && !replaced { known } else { s.limit_height(content + edges_y, at.h, edges_y) }
+    let h = if known >= 0.0 && !replaced { known } else { s.limit_height(std.f64.max(content, 0.0) + edges_y, at.h, edges_y) }
     // Buttons center their label when they are taller than it.
     if l.d.tree.nodes()[id].tag == "button" && h > content + edges_y {
-        l.shift(if frame == NO_ITEM { start } else { start + 1 }, l.items.len(), 0.0, (h - content - edges_y) / 2.0)
+        l.shift(l.inside(start), l.items.len(), 0.0, (h - content - edges_y) / 2.0)
     }
-    if frame != NO_ITEM { l.items[frame].h = h }
+    l.resize(start, h)
     if !(s.position is .Static) { l.place_pending(waiting, at.x + s.border[3], at.y + s.border[0], w - s.border[1] - s.border[3], h - s.border[0] - s.border[2]) }
     if s.clip { l.cull(start, at.x, at.y, w, h) }
     if s.position is .Relative {
@@ -488,7 +503,7 @@ fn Layout.place(mut l: Layout, id: u64, at: Space) -> Placed {
         let dy = if !s.inset[0].auto { s.inset[0].px } else if !s.inset[2].auto { -s.inset[2].px } else { 0.0 }
         l.shift(start, l.items.len(), dx, dy)
     }
-    Placed { w, h, trailing, frame }
+    Placed { w, h, trailing, frame: start }
 }
 
 /// Drops items that an overflow-clipping box hides and trims boxes to it.
@@ -496,9 +511,13 @@ fn Layout.place(mut l: Layout, id: u64, at: Space) -> Placed {
 fn Layout.cull(mut l: Layout, from: u64, x: f64, y: f64, w: f64, h: f64) {
     l.steps += (l.items.len() - from) / 16
     for i in from..l.items.len() {
+        if l.items[i].kind is .Edge | .Slot { continue }
         let (ix, iy, iw, ih) = (l.items[i].x, l.items[i].y, l.items[i].w, l.items[i].h)
         if l.items[i].kind is .Text {
-            if iy <= y || iy > y + h + 1.0 || ix >= x + w || ix + iw <= x { l.items[i].kind = .Box; l.items[i].w = 0.0 }
+            if iy <= y || iy > y + h + 1.0 || ix >= x + w || ix + iw <= x {
+                // A control's own text is not part of the line around it.
+                if l.d.is_element(l.items[i].node) { l.items[i].kind = .Box; l.items[i].w = 0.0 } else { l.items[i].kind = .Slot }
+            }
         } else {
             let x0 = std.f64.max(ix, x)
             let y0 = std.f64.max(iy, y)
@@ -807,8 +826,8 @@ fn Layout.inline_node(mut l: Layout, mut line: Line, id: u64, depth: u64) {
         return
     }
     if s.level is .Inline {
-        let before = s.border[3] + s.padding[3].of(line.w)
-        let after = s.border[1] + s.padding[1].of(line.w)
+        let before = s.border[3] + s.pad(3, line.w)
+        let after = s.border[1] + s.pad(1, line.w)
         line.cursor += s.margin[3].of(line.w) + before
         let from = l.items.len()
         if before > 0.0 || after > 0.0 { line.last = NO_ITEM }
@@ -831,6 +850,7 @@ fn Layout.inline_node(mut l: Layout, mut line: Line, id: u64, depth: u64) {
     }
     if s.middle { base = p.h / 2.0 + s.size * 0.25 }
     l.shift(from, l.items.len(), 0.0, -base - s.raise)
+    l.items.push(Item { kind: .Slot, x, y: -s.raise, w: width + margins, node: id })
     line.parts.push(Part { from, to: l.items.len(), up: base + s.margin[0].of(line.w) + s.raise, down: p.h + s.margin[2].of(line.w) - base - s.raise })
     line.last = NO_ITEM
     line.space = 0.0
@@ -875,8 +895,8 @@ fn Layout.inline_frames(mut l: Layout, mut line: Line, id: u64, from: u64, befor
             y = iy
             // Side padding belongs to the first and last line only.
             let lead = if frames.is_empty() { before } else { 0.0 }
-            let top = iy - ascent - s.padding[0].px - s.border[0]
-            frames.push(Item { kind: .Box, x: ix - lead, y: top, w: iw + lead, h: ascent + descent + s.padding[0].px + s.padding[2].px + s.border[0] + s.border[2], node: id })
+            let top = iy - ascent - s.pad(0, 0.0) - s.border[0]
+            frames.push(Item { kind: .Box, x: ix - lead, y: top, w: iw + lead, h: ascent + descent + s.pad(0, 0.0) + s.pad(2, 0.0) + s.border[0] + s.border[2], node: id })
         }
     }
     let added = frames.len()
@@ -1032,7 +1052,7 @@ fn Layout.flex_row(mut l: Layout, id: u64, x: f64, y: f64, w: f64, least: f64, r
             else if how_cross is .Center { l.shift(f.start, f.end, 0.0, spare / 2.0) }
             else if how_cross is .End { l.shift(f.start, f.end, 0.0, spare) }
             else if how_cross is .Stretch && f.p.frame != NO_ITEM && cs.height.auto && !l.is_replaced(f.id) {
-                l.items[f.p.frame].h = cs.limit_height(height - mt.of(w) - mb.of(w), room, cs.edges_y(w))
+                l.resize(f.p.frame, cs.limit_height(height - mt.of(w) - mb.of(w), room, cs.edges_y(w)))
             }
         }
         top += height
@@ -1086,7 +1106,7 @@ fn Layout.flex_column(mut l: Layout, id: u64, x: f64, y: f64, w: f64, least: f64
         l.shift(f.start, f.end, 0.0, cursor)
         let extra = if grow > 0.0 { free * f.grow / std.f64.max(grow, 1.0) } else { 0.0 }
         // ponytail: a grown child stretches its frame but keeps its content at the top; a second layout pass would recenter it.
-        if extra > 0.0 && f.p.frame != NO_ITEM { l.items[f.p.frame].h += extra }
+        if extra > 0.0 && f.p.frame != NO_ITEM { l.resize(f.p.frame, f.p.h + extra) }
         cursor += f.size + f.margins + extra + gap + between
         if element && cs.margin[2].auto { cursor += share }
     }
@@ -1180,7 +1200,7 @@ fn Layout.grid(mut l: Layout, id: u64, x: f64, y: f64, w: f64) -> f64 {
             let how = if l.d.is_element(f.id) { cs.self_align ?? s.items } else { s.items }
             if how is .Center { l.shift(f.start, f.end, 0.0, (height - f.size) / 2.0) }
             else if how is .End { l.shift(f.start, f.end, 0.0, height - f.size) }
-            else if how is .Stretch && f.p.frame != NO_ITEM && cs.height.auto && !l.is_replaced(f.id) { l.items[f.p.frame].h = height - f.margins }
+            else if how is .Stretch && f.p.frame != NO_ITEM && cs.height.auto && !l.is_replaced(f.id) { l.resize(f.p.frame, height - f.margins) }
         }
         top += height
         if at < kids.len() { top += s.row_gap.of(w) }
@@ -1319,8 +1339,10 @@ fn Layout.table(mut l: Layout, id: u64, x: f64, y: f64, w: f64) -> f64 {
         let rs = l.styles[row_id]
         let group = l.d.parent[row_id]
         let painted = if rs.background.a > 0 || rs.border[0] + rs.border[2] > 0.0 { row_id } else if group != id { group } else { row_id }
+        let row_w = w - 2.0 * std.f64.max(t.gap_x, 0.0)
+        l.items.push(Item { kind: .Edge, x: left, y: top, w: row_w, h: 0.0, node: row_id })
         row_frames.push(l.items.len())
-        l.items.push(Item { kind: .Box, x: left, y: top, w: w - 2.0 * std.f64.max(t.gap_x, 0.0), h: 0.0, node: painted })
+        l.items.push(Item { kind: .Box, x: left, y: top, w: row_w, h: 0.0, node: painted })
         tops.push(top)
         let height = std.f64.max(if rs.height.auto { 0.0 } else { rs.height.px }, 0.0)
         for cell in t.rows[r] {
@@ -1335,6 +1357,7 @@ fn Layout.table(mut l: Layout, id: u64, x: f64, y: f64, w: f64) -> f64 {
             if cell.rows == 1 { height = std.f64.max(height, p.h) }
         }
         l.items[row_frames[r]].h = height
+        l.items[row_frames[r] - 1].h = height
         top += height + t.gap_y
     }
     tops.push(top)
@@ -1347,10 +1370,10 @@ fn Layout.table(mut l: Layout, id: u64, x: f64, y: f64, w: f64) -> f64 {
         let (cell, p, start, end) = entry
         let last = std.num.min(r + cell.rows, tops.len() - 1)
         let full = tops[last] - tops[r] - t.gap_y
-        let from = if p.frame == NO_ITEM { start } else { start + 1 }
+        let from = l.inside(start)
         let cs = l.styles[cell.id]
         if full > p.h && !cs.top_aligned { l.shift(from, end, 0.0, (full - p.h) / 2.0) }
-        if p.frame != NO_ITEM { l.items[p.frame].h = std.f64.max(full, p.h) }
+        if p.frame != NO_ITEM { l.resize(p.frame, std.f64.max(full, p.h)) }
     }
     if t.gap_y < 0.0 { top = top - t.gap_y }
     top - y

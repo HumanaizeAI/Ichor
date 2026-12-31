@@ -10,8 +10,10 @@ Commit that file with the fix. From then on the test must exist and pass, and it
 permanent: the gate compares the list with HEAD, and with GATE_BASE in CI, and rejects
 dropped names. The same holds for "verified" in tests/obscura.json.
 
-Python entries look like Cli.test_gzip. The live and platform suites need the V8
-build, so make lint checks that their required tests exist and make check-live runs them.
+Python entries look like Cli.test_gzip. The live, platform and session suites need
+the V8 build, so make lint checks that their required tests exist and make check-live runs them.
+The same goes for Blood tests in live/, whose entries look like "live/geometry numbers are plain
+JSON". scripts/build-live --test runs those.
 """
 import ast
 import importlib.util
@@ -27,8 +29,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLOOD = ROOT / ".tools/blood/blood"
 REGRESSIONS = ROOT / "tests/regressions.json"
 SUITES = ("cli", "mcp", "server", "features", "worker", "identity",
-          "live", "platform")  # The last two run in make check-live.
+          "live", "platform", "session")  # These three run in make check-live.
 ORACLE_CASES = {"Parity"}  # Run by make parity, which needs Obscura.
+LIVE = "live/"  # Starts the entry of a Blood test in live/.
 METHOD_NAME = re.compile(r"[A-Z]\w*\.test_\w+")
 
 # Add a rule here for a static mistake the compiler accepts, and a case that
@@ -76,7 +79,9 @@ def load_required(text):
 
 def judge(report, exit_code, required, package):
     """Return (names to record, problems). Anything not proven passed is a problem."""
-    passed, failed, problems = set(), set(), []
+    passed, failed = set(), set()
+    # Why nothing ran, such as a compile error outside the tests.
+    problems = [f"refused: {refusal['name']}: {refusal['why']}" for refusal in report.get("refusals", ())]
     for choice in report["choices"]:
         # Unqualified, so renaming the package keeps the record valid.
         name = choice["name"].removeprefix(package + ".")
@@ -95,6 +100,54 @@ def judge(report, exit_code, required, package):
     if not problems and (exit_code != 0 or report["ok"] is not True):
         problems.append(f"blood test exited {exit_code} without naming a failure")
     return failed, problems
+
+
+def live_tests(folder):
+    """Entries for the Blood tests written in each file of live/."""
+    return {path.name: [LIVE + re.sub(r'\\(["\\])', r"\1", name) for name in
+                        re.findall(r'^test "((?:\\.|[^"\\\n])*)"', path.read_text(encoding="utf-8"), re.M)]
+            for path in sorted(folder.glob("*.blood"))}
+
+
+def check_live(folder, required):
+    """Return problems with the Blood tests in live/ that show without running them."""
+    names = [name for tests in live_tests(folder).values() for name in tests]
+    problems = [f"required live Blood test missing: {name}" for name in sorted(required - set(names))]
+    problems += [f"two Blood tests are called {name}, rename one" for name in sorted(set(names)) if names.count(name) > 1]
+    return problems if names else problems + ["no Blood test in live/"]
+
+
+def run_live(package_folder, flags):
+    """Run the Blood tests of live/ in the package scripts/build-live assembled, with the usual ratchet."""
+    required = {name for name in load_required(REGRESSIONS.read_text(encoding="utf-8")) if name.startswith(LIVE)}
+    problems = check_live(ROOT / "live", required)
+    written = live_tests(ROOT / "live")
+    # Taken from the repository, so a file that was not assembled counts as not run.
+    names = {name for tests in written.values() for name in tests}
+    targets = [LIVE + file for file, tests in written.items() if tests and (package_folder / "live" / file).is_file()]
+    failed = set()
+    if targets:  # With no target Blood would test the whole package.
+        run = subprocess.run([BLOOD, "--frozen", "--json", "test", "--offline", *flags, *targets],
+                             cwd=package_folder, capture_output=True, text=True, timeout=600)
+        try:
+            bad, found = judge(json.loads(run.stdout), run.returncode, {name.removeprefix(LIVE) for name in names},
+                               package_name(package_folder))
+        except (ValueError, KeyError, TypeError) as error:
+            sys.exit("\n".join(problems + [f"gate: unreadable blood test report (exit {run.returncode}): {error!r}",
+                                           run.stderr or run.stdout[:2000]]))
+        failed = {LIVE + name for name in bad}
+        problems += found
+    elif names:
+        problems.append("no file with a Blood test in live/ was assembled")
+    if message := remember(REGRESSIONS, failed):
+        problems.append(message)
+    if problems:
+        sys.exit("\n".join(problems))
+    print(f"gate: {len(names)} Blood tests passed in {', '.join(targets)}")
+
+
+def package_name(folder):
+    return re.search(r'^\s*name:\s*"([^"]+)"', (folder / "package.blood").read_text(encoding="utf-8"), re.M)[1]
 
 
 def suite_methods(source):
@@ -225,19 +278,19 @@ def main():
     except (OSError, ValueError) as error:
         sys.exit(f"gate: {REGRESSIONS.relative_to(ROOT)}: {error}")
     required_methods = {name for name in required if METHOD_NAME.fullmatch(name)}
+    required_live = {name for name in required if name.startswith(LIVE)}
     problems += check_suites(ROOT / "tests", required_methods)
+    problems += check_live(ROOT / "live", required_live)
     problems += dropped(ROOT, "HEAD") or []  # A copy without git has no HEAD.
     base = os.environ.get("GATE_BASE", "")
     if base.strip("0"):  # All zeros when a push creates the branch.
         lost = dropped(ROOT, base)
         problems += [f"GATE_BASE is not a commit here: {base}"] if lost is None else lost
-    manifest = (ROOT / "package.blood").read_text(encoding="utf-8")
-    package = re.search(r'^\s*name:\s*"([^"]+)"', manifest, re.M)[1]
     run = subprocess.run([BLOOD, "--frozen", "--json", "test", "--offline"],
                          cwd=ROOT, capture_output=True, text=True, timeout=600)
     try:
         report = json.loads(run.stdout)
-        failed, found = judge(report, run.returncode, required - required_methods, package)
+        failed, found = judge(report, run.returncode, required - required_methods - required_live, package_name(ROOT))
     except (ValueError, KeyError, TypeError) as error:
         sys.exit("\n".join(problems + [f"gate: unreadable blood test report (exit {run.returncode}): {error!r}",
                                        run.stderr or run.stdout[:2000]]))

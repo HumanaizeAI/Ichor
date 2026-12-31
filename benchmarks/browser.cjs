@@ -4,6 +4,7 @@
 // Needs Node 22 or newer and nothing else. Pages come from a loopback server.
 //
 //   node benchmarks/browser.cjs --runs 7 --json out.json
+//   node benchmarks/browser.cjs --live --json live.json   (Ichor's V8 build, page scripts on)
 //   node benchmarks/browser.cjs --self-test      (no browser needed)
 //
 // Only one browser runs at a time. A sample counts only when its result is right, and one failure
@@ -273,6 +274,7 @@ async function startSite() {
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   return {
     server,
+    origin: `http://127.0.0.1:${server.address().port}`,
     token() {
       const id = crypto.randomBytes(8).toString("hex");
       const token = { id, secret: crypto.randomBytes(8).toString("hex"), color: [200 + crypto.randomInt(50), crypto.randomInt(100), crypto.randomInt(100)], seen: [] };
@@ -485,29 +487,37 @@ const NOTES = [
 ];
 
 function parseArgs(argv) {
-  const options = { runs: 7, json: null, selfTest: false, ichor: ".tools/bench", obscura: ".tools/obscura/obscura" };
+  const options = { runs: 7, json: null, selfTest: false, live: false, ichor: null, obscura: ".tools/obscura/obscura" };
   for (let i = 0; i < argv.length; i++) {
     const key = { "--runs": "runs", "--json": "json", "--ichor": "ichor", "--obscura": "obscura" }[argv[i]];
     if (argv[i] === "--self-test") options.selfTest = true;
+    else if (argv[i] === "--live") options.live = true;
     else if (key && argv[i + 1] !== undefined) options[key] = argv[++i];
     else throw new Failure(`unknown or incomplete option ${argv[i]}`);
   }
+  options.ichor ??= options.live ? ".tools/ichor-live" : ".tools/bench";
   options.runs = Number(options.runs);
   check(Number.isInteger(options.runs) && options.runs > 0 && options.runs <= 1000, "--runs must be 1 to 1000");
   return options;
 }
 
+/** Only `--live` changes how a browser starts, and only for Ichor. Tasks, checks and limits stay the same. */
+const commandsFor = (binaries, live, origin) => ({
+  Obscura: [binaries.Obscura, "serve", "--allow-private-network", "--quiet"],
+  Ichor: [binaries.Ichor, "serve", "--allow-private-network", ...(live ? ["--trusted-origin", origin] : [])],
+});
+
 async function main(options) {
   const binaries = { Obscura: path.resolve(options.obscura), Ichor: path.resolve(options.ichor) };
-  const commands = {
-    Obscura: [binaries.Obscura, "serve", "--allow-private-network", "--quiet"],
-    Ichor: [binaries.Ichor, "serve", "--allow-private-network"],
-  };
   const versions = {
     Obscura: describe(binaries.Obscura), Ichor: describe(binaries.Ichor), node: process.version,
     system: `${os.platform()} ${os.release()} ${os.arch()}`, cpu: `${os.cpus()[0].model} x${os.cpus().length}`,
   };
+  const notes = [...NOTES, options.live
+    ? "Ichor is the opt-in V8 build with --trusted-origin set to the fixture's exact origin, so it runs page scripts there and nowhere else."
+    : "Ichor is the static build, which runs no page scripts."];
   const site = await startSite();
+  const commands = commandsFor(binaries, options.live, site.origin);
   let rows;
   try {
     rows = await measure(TASKS, ENGINES, async (task, engine) => {
@@ -520,7 +530,7 @@ async function main(options) {
     site.server.closeAllConnections();
     site.server.close();
   }
-  if (options.json) fs.writeFileSync(options.json, `${JSON.stringify({ versions, notes: NOTES, runs: options.runs, rows }, null, 2)}\n`);
+  if (options.json) fs.writeFileSync(options.json, `${JSON.stringify({ versions, notes, runs: options.runs, rows }, null, 2)}\n`);
 }
 
 /** Answers protocol commands from a table, in place of a browser. */
@@ -643,6 +653,16 @@ async function selfTest() {
   }
   for (const bad of [["--runs", "0"], ["--runs", "x"], ["--runs"], ["--nope"]]) assert.throws(() => parseArgs(bad), Failure);
   assert.equal(parseArgs(["--runs", "2", "--json", "f"]).runs, 2);
+
+  // Live mode adds one flag to Ichor and nothing to Obscura.
+  const picked = (argv) => { const { live, ichor } = parseArgs(argv); return [live, ichor]; };
+  assert.deepEqual(picked([]), [false, ".tools/bench"]);
+  assert.deepEqual(picked(["--live"]), [true, ".tools/ichor-live"]);
+  assert.deepEqual(picked(["--live", "--ichor", "x"]), [true, "x"]);
+  const names = { Obscura: "o", Ichor: "i" }, fixed = commandsFor(names, false, "http://x:1"), live = commandsFor(names, true, "http://x:1");
+  assert.deepEqual(live.Obscura, fixed.Obscura);
+  assert.deepEqual(fixed.Ichor, ["i", "serve", "--allow-private-network"]);
+  assert.deepEqual(live.Ichor, [...fixed.Ichor, "--trusted-origin", "http://x:1"]);
   console.log("browser.cjs self-test passed");
 }
 

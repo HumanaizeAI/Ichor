@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Persistent page scripts over CDP, for the opt-in V8 build. Run: CLI_BIN=.tools/ichor-live python3 tests/session.py
+
+Scripts may run only on the exact --trusted-origin. A second loopback server stands for every other origin and records
+each request, so a test can prove that it was never contacted. A failed method is added to tests/regressions.json, see
+scripts/gate.py.
+"""
+import base64
+import json
+import os
+import pathlib
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+os.environ.setdefault("CLI_BIN", str(ROOT / ".tools/ichor-live"))
+import server
+
+# New for every run, so no expected answer can be built into the program.
+SECRET = secrets.token_hex(8)
+MARK = "<p id=mark>static</p><script>document.getElementById('mark').textContent = 'ran'</script>"
+PAGES = {
+    "/count": "<title>Count</title><p id=n>0</p><script>let hidden = 0; globalThis.count = 0;"
+              "globalThis.bump = () => { hidden += 2; document.getElementById('n').textContent = String(hidden); return hidden; };</script>",
+    "/mark": MARK,
+    "/app/order": "<script>globalThis.order = []; document.addEventListener('DOMContentLoaded', () => order.push('ready'));"
+                  "window.addEventListener('load', () => order.push('load'));</script><script defer src='late.js'></script>"
+                  "<script src='now.js'></script><script>order.push('inline')</script>",
+    "/foreign-script": "<p id=mark>static</p><script src='FOREIGN/evil.js'></script><script src='/to-foreign.js'></script>"
+                       "<script>globalThis.after = true</script>",
+    "/form": "<form id=form><input id=name><input id=other><button id=go>Go</button></form><button id=second type=button>Two</button><p id=result></p>"
+             "<script>globalThis.log = []; const get = (id) => document.getElementById(id);"
+             "for (const type of ['mousedown', 'mouseup', 'click']) for (const id of ['go', 'second']) get(id).addEventListener(type, () => log.push(id + ' ' + type));"
+             "get('name').addEventListener('input', () => log.push('input'));"
+             "get('form').addEventListener('submit', (event) => { event.preventDefault(); get('result').textContent = 'Hello ' + get('name').value; });</script>",
+    "/placed": "<style>body{margin:0}#panel{position:absolute;left:300px;top:200px;width:200px;height:100px}"
+               "#go{position:absolute;left:40px;top:30px;width:90px;height:36px;border:0;border-radius:0;background:#ff0000}</style>"
+               "<div id=bar style='height:50px'></div><p id=flow style='margin:0;height:20px'></p>"
+               "<div id=panel><button id=go></button></div><p id=gone style='display:none'>x</p>"
+               "<script>globalThis.hits = []; document.addEventListener('click', (event) => hits.push(event.target.id));"
+               "globalThis.rect = (id) => { const r = document.getElementById(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };</script>",
+    "/paint": "<body style='margin:0;background:#0000ff'><div id=box style='width:50px;height:40px;background:#ff0000'></div>"
+              "<script>const made = document.createElement('div'); made.setAttribute('style', 'width:50px;height:40px;background:#ffff00'); document.body.append(made);</script></body>",
+}
+FILES = {
+    "/app/now.js": ("text/javascript", "order.push('now')"),
+    "/app/late.js": ("text/javascript", "order.push('late')"),
+    "/evil.js": ("text/javascript", "document.getElementById('mark').textContent = 'evil'"),
+    "/app/data.json": ("application/json", json.dumps({"secret": SECRET, "word": "é✓"}, ensure_ascii=False)),
+    "/app/other.txt": ("text/plain", "other " + SECRET),
+}
+REDIRECTS = {"/to-mark": "/mark", "/to-foreign.js": "/evil.js", "/to-foreign.json": "/app/data.json"}
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def do_GET(self):
+        site = self.server
+        site.seen.append((self.command, self.path))
+        kind, body, status = "text/html", PAGES.get(self.path), 200
+        if self.path in FILES:
+            kind, body = FILES[self.path]
+        if self.path in REDIRECTS:
+            status, body = 302, ""
+        elif body is None:
+            status, body = 404, "missing"
+        data = body.replace("FOREIGN", site.foreign).encode()
+        self.send_response(status)
+        if status == 302:
+            self.send_header("Location", site.foreign + REDIRECTS[self.path])
+        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_POST = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+class SessionCase(unittest.TestCase):
+    """Two fixture servers. `site` is the trusted origin and `other` differs from it only by port."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.other, cls.site = cls.serve(""), cls.serve("")
+        cls.site.foreign = cls.other.base
+
+    @classmethod
+    def serve(cls, foreign):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        site.daemon_threads, site.seen, site.foreign = True, [], foreign
+        site.base = f"http://127.0.0.1:{site.server_port}"
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        cls.addClassCleanup(site.server_close)
+        cls.addClassCleanup(site.shutdown)
+        return site
+
+    def open(self, browser, url):
+        """A tab on `url` with its own connection."""
+        client = server.Socket(browser.port, "/devtools/browser")
+        self.addCleanup(client.close)
+        self.assertIn(" 101 ", client.head.splitlines()[0])
+        target = client.ok("Target.createTarget", {"url": "about:blank"})["targetId"]
+        self.addCleanup(browser.request, "GET", f"/json/close/{target}")
+        tab = Tab(client, target, client.ok("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"])
+        tab.goto(url)
+        return tab
+
+    def eventually(self, tab, expression, want):
+        """Fetches and timers may finish after the command that started them."""
+        end = time.monotonic() + 5
+        while (got := tab.value(expression)) != want and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(got, want, expression)
+
+    def refuses_scripts(self, tab):
+        """The page was loaded, but its script did not run and commands cannot run one either."""
+        self.assertEqual(tab.markup("#mark"), '<p id="mark">static</p>')
+        self.assertTrue(tab.fails("Runtime.evaluate", {"expression": "document.getElementById('mark').textContent = 'eval'", "returnByValue": True}))
+        self.assertEqual(tab.markup("#mark"), '<p id="mark">static</p>')
+
+
+class Tab:
+    def __init__(self, client, target, session):
+        self.client, self.target, self.session = client, target, session
+
+    def ok(self, method, params=None):
+        return self.client.ok(method, params, self.session)
+
+    def fails(self, method, params=None):
+        reply = self.client.call(method, params, self.session)
+        return "error" in reply or "exceptionDetails" in reply["result"]
+
+    def goto(self, url):
+        done = self.ok("Page.navigate", {"url": url})
+        if done.get("errorText"):
+            raise AssertionError(f"navigation failed: {done['errorText']}")
+
+    def value(self, expression):
+        done = self.ok("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        if "exceptionDetails" in done:
+            raise AssertionError(f"{expression} threw: {done['exceptionDetails']}")
+        return done["result"].get("value")
+
+    def markup(self, selector):
+        """Read through the DOM domain, which must agree with the page's scripts."""
+        root = self.ok("DOM.getDocument")["root"]["nodeId"]
+        node = self.ok("DOM.querySelector", {"nodeId": root, "selector": selector})["nodeId"]
+        return self.ok("DOM.getOuterHTML", {"nodeId": node})["outerHTML"] if node else None
+
+    def click(self, selector):
+        x, y, width, height = self.value(f"(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }})()")
+        if width <= 0 or height <= 0:
+            raise AssertionError(f"{selector} has no size")
+        self.mouse(x + width / 2, y + height / 2)
+
+    def mouse(self, x, y):
+        for kind, button, buttons in (("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 0)):
+            self.ok("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": int(kind != "mouseMoved")})
+
+    def pixels(self):
+        data = self.ok("Page.captureScreenshot", {"format": "png"})["data"]
+        return server.decode_png(base64.b64decode(data, validate=True))[2]
+
+
+class SessionTests(SessionCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.browser = server.Running("serve", "--allow-private-network", "--trusted-origin", cls.site.base)
+        cls.addClassCleanup(cls.browser.stop)
+
+    def tab(self, path):
+        return self.open(self.browser, self.site.base + path)
+
+    def test_values(self):
+        tab = self.tab("/count")
+        for expression, want in (("1 + 1", 2), ("'a\"é✓'", 'a"é✓'), ("null", None), ("!1", False), ("[1, 'x', null]", [1, "x", None]),
+                                 ("({a: {b: 1.5}})", {"a": {"b": 1.5}}), (f"'{SECRET}'.split('').reverse().join('')", SECRET[::-1])):
+            with self.subTest(expression=expression):
+                self.assertEqual(tab.value(expression), want)
+
+    def test_state_persists_between_commands(self):
+        tab = self.tab("/count")
+        self.assertEqual([tab.value("count += 1") for _ in range(3)], [1, 2, 3])
+        self.assertEqual([tab.value("bump()"), tab.value("bump()")], [2, 4])  # A closure of the page's own script.
+        self.assertEqual(tab.markup("#n"), '<p id="n">4</p>')
+        tab.value("globalThis.kept = document.getElementById('n'); 1")
+        self.assertTrue(tab.value("kept === document.getElementById('n') && kept.isConnected"))
+        tab.value("document.title = 'Changed'; kept.remove(); 1")
+        self.assertEqual(tab.value("document.title"), "Changed")
+        self.assertIsNone(tab.markup("#n"))
+
+    def test_an_exception_does_not_end_the_session(self):
+        tab = self.tab("/count")
+        tab.value("count = 7")
+        for expression in ("throw new Error('x')", "missing.name", "1 +"):
+            with self.subTest(expression=expression):
+                self.assertTrue(tab.fails("Runtime.evaluate", {"expression": expression, "returnByValue": True}))
+        self.assertEqual(tab.value("count"), 7)
+
+    def test_a_runaway_script_is_stopped(self):
+        tab, bystander = self.tab("/count"), self.tab("/count")
+        tab.client.raw.settimeout(45)
+        self.assertTrue(tab.fails("Runtime.evaluate", {"expression": "while (true) {}", "returnByValue": True}))
+        self.assertEqual(bystander.value("bump()"), 2)
+        tab.goto(self.site.base + "/count")
+        self.assertEqual(tab.value("bump()"), 2)
+
+    def test_navigation_and_reload_start_over(self):
+        tab = self.tab("/count")
+        tab.value("count = 5; globalThis.extra = 1")
+        self.assertTrue(tab.ok("Page.navigate", {"url": self.site.base + "/missing"})["errorText"])
+        self.assertEqual(tab.value("[count, extra]"), [5, 1])  # A failed navigation keeps the page.
+        tab.ok("Page.reload")
+        self.assertEqual(tab.value("[count, typeof extra, bump()]"), [0, "undefined", 2])
+        tab.goto(self.site.base + "/mark")
+        self.assertEqual(tab.value("[typeof count, document.getElementById('mark').textContent]"), ["undefined", "ran"])
+        first = tab.ok("Page.getNavigationHistory")["entries"]
+        first = next(entry["id"] for entry in first if entry["url"].endswith("/count"))
+        tab.ok("Page.navigateToHistoryEntry", {"entryId": first})
+        self.assertEqual(tab.value("[count, bump()]"), [0, 2])
+
+    def test_tabs_are_separate_and_close_alone(self):
+        one, two = self.tab("/count"), self.tab("/count")
+        one.value("count = 1")
+        two.value("count = 2")
+        self.assertEqual([one.value("count"), two.value("count")], [1, 2])
+        self.assertTrue(one.client.ok("Target.closeTarget", {"targetId": one.target})["success"])
+        self.assertTrue(one.fails("Runtime.evaluate", {"expression": "count", "returnByValue": True}))
+        self.assertEqual([two.value("count"), two.value("bump()")], [2, 2])
+
+    def test_closed_tabs_give_their_scripts_back(self):
+        client = self.tab("/count").client
+        for number in range(70):  # More than the 64 tabs that may be open at once.
+            target = client.ok("Target.createTarget", {"url": "about:blank"})["targetId"]
+            tab = Tab(client, target, client.ok("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"])
+            tab.goto(self.site.base + "/count")
+            self.assertEqual(tab.value("bump()"), 2, number)
+            client.ok("Target.closeTarget", {"targetId": target})
+
+    def test_external_scripts_run_in_order(self):
+        tab = self.tab("/app/order")
+        self.eventually(tab, "order", ["now", "inline", "late", "ready", "load"])
+
+    def test_fetch(self):
+        tab = self.tab("/app/order")
+        tab.value("globalThis.got = null; Promise.all([fetch('data.json').then((r) => r.json()), fetch('/app/other.txt').then((r) => r.text())])"
+                  ".then((all) => { got = all; document.body.setAttribute('data-got', all[0].word); }); 1")
+        self.eventually(tab, "got", [{"secret": SECRET, "word": "é✓"}, "other " + SECRET])
+        self.assertIn('data-got="é✓"', tab.markup("body"))
+        tab.value("globalThis.lost = null; fetch('/missing').then((r) => { lost = r.ok; }, () => { lost = false; }); 1")
+        self.eventually(tab, "lost", False)
+
+    def test_other_origins_are_never_contacted(self):
+        self.other.seen.clear()
+        tab = self.tab("/foreign-script")
+        self.eventually(tab, "globalThis.after", True)
+        self.assertEqual(tab.value("document.getElementById('mark').textContent"), "static")
+        # The second address is on the trusted origin and redirects away from it.
+        for url in (self.other.base + "/app/data.json", self.site.base + "/to-foreign.json"):
+            with self.subTest(url=url):
+                tab.value(f"globalThis.state = null; fetch('{url}').then((r) => {{ state = r.ok ? 'read' : 'failed'; }}, () => {{ state = 'failed'; }}); 1")
+                self.eventually(tab, "state", "failed")
+        self.assertEqual(self.other.seen, [])
+
+    def test_a_post_is_not_sent_as_a_get(self):
+        tab = self.tab("/app/order")
+        self.site.seen.clear()
+        tab.value("globalThis.state = null; Promise.resolve().then(() => fetch('/app/data.json', {method: 'POST', body: 'x'}))"
+                  ".then(() => { state = 'done'; }, () => { state = 'refused'; }); 1")
+        self.eventually(tab, "state !== null", True)
+        self.assertNotIn(("GET", "/app/data.json"), self.site.seen)
+
+    def test_untrusted_pages_stay_static(self):
+        for url in (self.other.base + "/mark", self.site.base + "/to-mark"):  # The second is redirected to the other origin.
+            with self.subTest(url=url):
+                tab = self.tab("/count")
+                tab.goto(url)
+                self.refuses_scripts(tab)
+                tab.goto(self.site.base + "/mark")
+                self.assertEqual(tab.markup("#mark"), '<p id="mark">ran</p>')
+
+    def test_typing(self):
+        tab = self.tab("/form")
+        tab.value("document.getElementById('name').focus(); 1")
+        self.assertEqual(tab.value("document.activeElement.id"), "name")
+        tab.ok("Input.insertText", {"text": "a\"<é"})
+        tab.ok("Input.insertText", {"text": SECRET})
+        self.assertEqual(tab.value("[document.getElementById('name').value, document.getElementById('other').value, log]"),
+                         ["a\"<é" + SECRET, "", ["input", "input"]])
+
+    def test_clicks_reach_the_element_at_the_point(self):
+        tab = self.tab("/form")
+        tab.value("document.getElementById('name').focus(); 1")
+        tab.ok("Input.insertText", {"text": SECRET})
+        tab.value("log.length = 0; 1")
+        tab.click("#second")
+        self.assertEqual(tab.value("[log, document.getElementById('result').textContent]"), [["second mousedown", "second mouseup", "second click"], ""])
+        tab.value("log.length = 0; 1")
+        tab.mouse(1200, 700)  # Nothing is there.
+        self.assertEqual(tab.value("log"), [])
+        tab.click("#go")
+        self.assertEqual(tab.value("log"), ["go mousedown", "go mouseup", "go click"])
+        self.assertEqual(tab.markup("#result"), f'<p id="result">Hello {SECRET}</p>')
+
+    def test_screenshots_show_script_changes(self):
+        tab = self.tab("/paint")
+        red, yellow, green, blue = (255, 0, 0), (255, 255, 0), (0, 255, 0), (0, 0, 255)
+        pixel = tab.pixels()
+        self.assertEqual([pixel(10, 10), pixel(10, 50), pixel(10, 90), pixel(60, 10)], [red, yellow, blue, blue])
+        tab.value("document.getElementById('box').setAttribute('style', 'width:80px;height:40px;background:#00ff00'); 1")
+        pixel = tab.pixels()
+        self.assertEqual([pixel(10, 10), pixel(70, 10), pixel(10, 50), pixel(90, 10)], [green, green, yellow, blue])
+
+    def test_boxes_clicks_and_screenshots_agree_as_the_page_changes(self):
+        tab, red, white = self.tab("/placed"), (255, 0, 0), (255, 255, 255)
+        self.assertEqual(tab.value("['go', 'panel', 'flow', 'gone'].map(rect)"),
+                         [[340, 230, 90, 36], [300, 200, 200, 100], [0, 50, tab.value("innerWidth"), 20], [0, 0, 0, 0]])
+        pixel = tab.pixels()
+        self.assertEqual([pixel(340, 230), pixel(429, 265), pixel(339, 230), pixel(430, 265)], [red, red, white, white])
+        tab.click("#go")
+        tab.mouse(335, 240)  # Beside the button, on its panel.
+        self.assertEqual(tab.value("hits"), ["go", "panel"])
+        # A style sheet, an attribute and a new element each move something.
+        tab.value("document.querySelector('style').textContent += '#panel{left:500px}';"
+                  "document.getElementById('bar').setAttribute('style', 'height:80px');"
+                  "const added = document.createElement('div'); added.id = 'added'; added.setAttribute('style', 'height:15px');"
+                  "document.getElementById('flow').before(added); hits.length = 0; 1")
+        self.assertEqual(tab.value("['go', 'added', 'flow'].map((id) => rect(id).slice(0, 2))"), [[540, 230], [0, 80], [0, 95]])
+        pixel = tab.pixels()
+        self.assertEqual([pixel(540, 230), pixel(385, 248)], [red, white])
+        tab.mouse(385, 248)  # Where the button was.
+        self.assertNotIn("go", tab.value("hits"))
+        tab.click("#go")
+        self.assertEqual(tab.value("hits.at(-1)"), "go")
+        tab.value("document.getElementById('go').remove(); 1")
+        self.assertEqual(tab.value("document.elementFromPoint(585, 248).id"), "panel")
+
+
+PAGES["/links"] = "<a id=in href='/mark'>in</a><br><a id=out href='FOREIGN/mark'>out</a><form action='/count'><input name=q value=1><button id=go>go</button></form>"
+PAGES["/count?q=1"] = PAGES["/count"]
+
+
+class SessionRuntimeTests(SessionCase):
+    """Navigation from inside a page, failed downloads, memory limits, and what pages must not share."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.browser = server.Running("serve", "--allow-private-network", "--trusted-origin", cls.site.base)
+        cls.addClassCleanup(cls.browser.stop)
+
+    def click(self, tab, selector):
+        """Returns the reply to the mouse release, which is when a click acts."""
+        x, y = tab.value(f"(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()")
+        for kind in ("mousePressed", "mouseReleased"):
+            reply = tab.client.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}, tab.session)
+        return reply
+
+    def test_a_clicked_link_navigates(self):
+        tab = self.open(self.browser, self.site.base + "/links")
+        self.click(tab, "#in")
+        self.eventually(tab, "document.getElementById('mark')?.textContent", "ran")
+
+    def test_a_get_form_navigates(self):
+        tab = self.open(self.browser, self.site.base + "/links")
+        self.click(tab, "#go")
+        self.eventually(tab, "location.search", "?q=1")
+
+    def test_a_link_to_another_origin_is_blocked(self):
+        tab = self.open(self.browser, self.site.base + "/links")
+        seen = len(self.other.seen)
+        self.assertIn("error", self.click(tab, "#out"))
+        self.assertEqual(len(self.other.seen), seen)
+        self.assertEqual(tab.value("location.pathname"), "/links")
+
+    def test_fetch_resolves_for_a_missing_file(self):
+        tab = self.open(self.browser, self.site.base + "/count")
+        tab.value("fetch('/nothing').then(r => { globalThis.got = [r.status, r.ok]; }); 0")
+        self.eventually(tab, "globalThis.got", [404, False])
+
+    def test_running_out_of_memory_ends_only_that_page(self):
+        tab, other = (self.open(self.browser, self.site.base + "/count") for _ in range(2))
+        self.assertTrue(tab.fails("Runtime.evaluate", {"expression": "const a = []; while (true) a.push(new Array(1e5).fill(1.5))", "returnByValue": True}))
+        self.assertEqual(other.value("bump()"), 2)
+        tab.goto(self.site.base + "/count")
+        self.assertEqual(tab.value("bump()"), 2)
+
+    def test_pages_share_no_script_state(self):
+        """Pages share the compiled library, so nothing that one page does to it may reach another."""
+        dirty = ("Array.prototype.leak = Object.prototype.leak = Element.prototype.leak = document.leak = globalThis.leak = 'leaked';"
+                 "Element.prototype.getAttribute = document.querySelector = globalThis.fetch = () => 'leaked';"
+                 "localStorage.setItem('leak', 'leaked'); 0")
+        clean = ("[typeof leak, typeof ({}).leak, typeof [].leak, typeof document.leak, [1].map(x => x + 1)[0], localStorage.getItem('leak'),"
+                 " document.getElementById('n').getAttribute('id'), document.querySelector('#n').textContent, JSON.stringify([1]), typeof fetch('/mark').then]")
+        want = ["undefined", "undefined", "undefined", "undefined", 2, None, "n", "0", "[1]", "function"]
+        # Its own browser, because the library is compiled once per process.
+        browser = server.Running("serve", "--allow-private-network", "--trusted-origin", self.site.base)
+        self.addCleanup(browser.stop)
+        url = self.site.base + "/count"
+        beside = self.open(browser, url)
+        tab = self.open(browser, url)
+        # The first page to go leaves the library behind for the pages after it.
+        for _ in range(3):
+            self.assertEqual(tab.value(clean), want)
+            tab.client.call("Runtime.evaluate", {"expression": dirty, "returnByValue": True}, tab.session)
+            self.assertEqual(tab.value("[leak, ({}).leak, document.leak, document.querySelector('#n')].join()"), "leaked,leaked,leaked,leaked")
+            tab.goto(url)
+        self.assertEqual(tab.value(clean), want)
+        self.assertEqual(beside.value(clean), want)
+        self.assertEqual(self.open(browser, url).value(clean), want)
+
+
+class TrustedOriginTests(SessionCase):
+    """How a browser is started decides what may run, so each case starts its own, one at a time."""
+
+    def test_only_the_exact_origin_is_trusted(self):
+        # Both sites are on 127.0.0.1, so only the port tells them apart.
+        for trusted in (None, self.other):
+            with self.subTest(trusted=trusted and trusted.base):
+                browser = server.Running("serve", "--allow-private-network", *(["--trusted-origin", trusted.base] if trusted else []))
+                try:
+                    tab = self.open(browser, self.site.base + "/mark")
+                    self.refuses_scripts(tab)
+                    if trusted:  # The flag did work, for its own origin.
+                        tab.goto(trusted.base + "/mark")
+                        self.assertEqual(tab.markup("#mark"), '<p id="mark">ran</p>')
+                finally:
+                    self.doCleanups()  # Closes the tab while the browser still answers.
+                    browser.stop()
+
+    def test_values_that_are_not_one_origin_are_usage_errors(self):
+        site = self.site.server_port
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            port = probe.getsockname()[1]
+        for value in (f"http://localhost:{site}", f"https://127.0.0.1:{site}", "http://127.0.0.1", f"http://[::1]:{site}", f"http://127.0.0.1:{site}/",
+                      f"http://127.0.0.1:{site}/mark", f"http://user:pw@127.0.0.1:{site}", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                      "http://*:80", "file:///", "null", "nonsense", "*", ""):
+            with self.subTest(value=value):
+                done = subprocess.run([server.BINARY, "serve", "--port", str(port), "--allow-private-network", "--trusted-origin", value],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (2, "", "ichor: --trusted-origin must be http://127.0.0.1:PORT. See --help.\n"))
+                with self.assertRaises(ConnectionRefusedError):
+                    socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+
+def main():
+    if not os.access(server.BINARY, os.X_OK):
+        sys.exit(f"not an executable: {server.BINARY}")
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    failed = set()
+    for test, _ in result.failures + result.errors:
+        test = getattr(test, "test_case", test)  # A subTest failure belongs to its method.
+        if isinstance(test, unittest.TestCase):
+            failed.add(f"{type(test).__name__}.{test._testMethodName}")
+    if message := server.gate.remember(server.gate.REGRESSIONS, failed):
+        print(message, file=sys.stderr)
+    return not result.wasSuccessful()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

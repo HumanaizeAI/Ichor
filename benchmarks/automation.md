@@ -5,35 +5,65 @@ built-in modules, so there is nothing to install with npm.
 
 | Script | Ichor build it times |
 | --- | --- |
-| `browser.cjs`, `load.cjs`, `http.cjs` | `.tools/bench`, a release build |
-| `runtime.cjs` | `.tools/ichor-live`, the opt-in V8 version, built with `--release` |
+| `browser.cjs`, `http.cjs`, `queries.cjs`, `load.cjs` | `.tools/bench`, a release build |
+| `browser.cjs --live`, `runtime.cjs` | `.tools/ichor-live`, the opt-in V8 version, built with `--release` |
 
 ## Run
 
-From the repository root, build everything first.
+On an idle machine, from the repository root:
 
 ```sh
 make setup setup-oracle
-.tools/blood/blood --frozen build --release --offline -o .tools/bench
-make check-live
-./scripts/build-live --release -o .tools/ichor-live
+make bench-browser
 ```
 
-`make check-live` leaves a build that is not a release, so run the last command after it every time.
+`make bench-browser` builds both release binaries. It then runs `browser`, `browser --live`,
+`runtime`, `http`, `queries` and `load`, each with `--runs 7`, and rebuilds the chart. The live run is saved
+as `livebrowser.json`. Only one runs at a time, even with `make -j`, and
+`load` goes last because it is the heaviest. Do not run other builds, tests or benchmarks alongside it.
 
-Then run the benchmarks one at a time on the same idle machine. Running two at once distorts both.
-The load test goes last because it is the heaviest.
+Results in `benchmarks/results/` are replaced only after every script has saved its data and the chart is
+built. If a script reports failed rows, the rest still run, the chart shows the reasons and the command
+exits with an error. `browser` is the exception: its failed rows, such as pages that need JavaScript,
+appear only in its output and the chart.
+
+### Static V8 on Apple Silicon
+
+By default the V8 build links the shared library from Homebrew's `node`. On a Mac with Apple Silicon you can
+link a pinned, prebuilt V8 15.8 instead, which starts much faster:
 
 ```sh
-node benchmarks/browser.cjs --runs 7 --json benchmarks/results/browser.json
-node benchmarks/runtime.cjs --runs 7 --json benchmarks/results/runtime.json
-node benchmarks/http.cjs --runs 7 --json benchmarks/results/http.json
-node benchmarks/load.cjs --runs 7 --json benchmarks/results/load.json
-node benchmarks/report.cjs benchmarks/results/{browser,load,runtime,http}.json \
-  > benchmarks/results/browser.html
+make bench-browser LIVE_FLAGS=--static-v8
 ```
 
-Compare results only when all four files come from the same machine and the same commit.
+This needs `cargo`, which compiles the library V8 uses for Temporal, and a network connection for the first
+build. Downloads are checked against pinned hashes and kept in `.tools/`. `make live` and `make check-live`
+accept `LIVE_FLAGS` too. Results published for the current optimization work use this option, so use it when
+comparing with them.
+
+### Run one script
+
+With both binaries already built:
+
+```sh
+node benchmarks/queries.cjs --runs 7 --json benchmarks/results/queries.json
+```
+
+### Scripts in the live server
+
+`browser.cjs --live` uses the V8 build's server, which runs page JavaScript only for an origin you name:
+
+```sh
+.tools/ichor-live serve --trusted-origin http://127.0.0.1:PORT
+```
+
+The origin must be on loopback, and scripts from any other origin do not run. The benchmark authorizes only
+its own local test site. Page scripts are not sandboxed, so authorize only pages you wrote or trust. Never use
+this to run scripts from the public web.
+
+`make check-live` replaces `.tools/ichor-live` with a build that is not a release. `make bench-browser`
+rebuilds it. Before running `runtime.cjs` or `browser.cjs --live` on its own, use
+`./scripts/build-live --release -o .tools/ichor-live`, and add `--static-v8` if you are comparing static builds.
 
 ## Results
 
@@ -54,20 +84,22 @@ python3 benchmarks/run.py --candidate .tools/ichor-live --reference .tools/obscu
 ```
 
 In [live-startup.json](results/live-startup.json), `candidate` is the release V8 build
-(`.tools/ichor-live`), not the regular release build (`.tools/bench`). The runtime results used the same
-binary.
+(`.tools/ichor-live`), not the regular release build (`.tools/bench`). The runtime results below used
+the same binary, which linked Homebrew's shared library. They are the starting point for `--static-v8`.
 
 | Median on an Apple M2 Max | Ichor V8 build | Obscura 0.3.0 |
 | --- | ---: | ---: |
-| `--version` only | 49.2 ms | 7.3 ms |
-| Runtime: `dom-mutation` | 60.0 ms | 15.1 ms |
-| Runtime: `click-app` | 56.2 ms | 13.0 ms |
-| Runtime: `timers-promises` | 55.7 ms | 23.4 ms |
-| Runtime: `local-storage` | 54.6 ms | 12.0 ms |
-| Runtime: `large-filter` | 175.3 ms | 53.6 ms |
+| `--version` only | 52.9 ms | 9.0 ms |
+| Runtime: `dom-mutation` | 55.5 ms | 13.0 ms |
+| Runtime: `click-app` | 52.1 ms | 11.7 ms |
+| Runtime: `timers-promises` | 51.8 ms | 21.8 ms |
+| Runtime: `local-storage` | 51.1 ms | 10.1 ms |
+| Runtime: `large-filter` | 160.1 ms | 50.5 ms |
 
 On this Mac, startup is most of Ichor's time in the first four tasks. It does not explain
-`large-filter`, where Ichor is also slower at the work itself. We have not traced what makes startup slow.
+`large-filter`, where Ichor is also slower at the work itself.
+The shared `libnode` loads more than 30 other libraries, and `scripts/build-live` puts the saving from
+`--static-v8` at about 40 ms per start.
 The `--version` row runs until the process exits, while the runtime rows stop at the last byte of output,
 so subtracting one from the other gives only a rough figure.
 

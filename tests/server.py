@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -25,7 +26,10 @@ import gate
 BINARY = pathlib.Path(os.environ.get("CLI_BIN") or ROOT / "ichor").resolve()
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 DATA_URL = "data:text/html,<title>Ichor</title><h1>Ready</h1>"
+LARGE_ROWS = 40_000
+SLOW_SELECTOR = ",".join(["ul li:nth-child(n)"] * 80)  # Takes tens of milliseconds on the large page.
 PAGES = {
+    "/large": "<!DOCTYPE html><title>Large</title><ul>" + "<li>row</li>" * LARGE_ROWS + "</ul>",
     "/one": '<!DOCTYPE html><html><head><title>One &amp; 1</title></head><body><h1 id="top" class="a b">First</h1>'
             '<p>Some <b>bold</b> text</p><a href="/two">Go two</a><input disabled value="v"><script>document.title = "ran"</script></body></html>',
     "/paint": '<body style="margin:0;background:#00ff00"><div style="width:50px;height:40px;background:#ff0000"></div></body>',
@@ -435,6 +439,48 @@ class CdpServerTests(ServerCase):
         self.site.release.set()
         self.assertNotIn("errorText", slow.receive()["result"])
 
+    def test_slow_read_does_not_block_other_pages(self):
+        slow, target, session = self.page(self.base + "/large")
+        other, _, view = self.page(self.base + "/one")
+        root = slow.ok("DOM.getDocument", {"depth": 0}, session)["root"]["nodeId"]
+        params = {"nodeId": root, "selector": SLOW_SELECTOR}
+        slow.raw.sendall(encode(1, json.dumps({"id": 900, "method": "DOM.querySelectorAll", "params": params, "sessionId": session}).encode()))
+        replies = 0
+        while not select.select([slow.raw], [], [], 0)[0]:
+            self.assertEqual(other.ok("DOM.getDocument", session=view)["root"]["documentURL"], self.base + "/one")
+            self.assertIn(target, {row["id"] for row in self.server.json("GET", "/json/list")[1]})
+            replies += 1
+        self.assertGreater(replies, 5, "other pages waited for the slow read")
+        self.assertEqual(len(slow.receive()["result"]["nodeIds"]), LARGE_ROWS)
+        self.assertEqual(slow.ok("DOM.getDocument", session=session)["root"]["nodeId"], root)
+
+    def test_navigation_during_a_read_keeps_the_new_page(self):
+        slow, target, session = self.page(self.base + "/large")
+        root = slow.ok("DOM.getDocument", {"depth": 0}, session)["root"]["nodeId"]
+        params = {"nodeId": root, "selector": SLOW_SELECTOR}
+        other = self.connect()
+        other_session = other.ok("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        slow.raw.sendall(encode(1, json.dumps({"id": 902, "method": "DOM.querySelectorAll", "params": params, "sessionId": session}).encode()))
+        other.ok("Page.navigate", {"url": self.base + "/two"}, other_session)
+        reply = slow.receive()
+        if "error" not in reply:  # On a busy machine the read can start after the navigation, when its node is gone.
+            self.assertEqual(len(reply["result"]["nodeIds"]), LARGE_ROWS)
+        self.assertEqual(slow.ok("DOM.getDocument", session=session)["root"]["documentURL"], self.base + "/two")
+        self.assertIn("error", slow.call("DOM.querySelector", params, session))
+
+    def test_clients_can_read_one_page_at_once(self):
+        first, target, session = self.page(self.base + "/large")
+        clients = [(first, session)]
+        for _ in range(5):
+            client = self.connect()
+            clients.append((client, client.ok("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]))
+        for client, session in clients:
+            client.events.clear()
+            client.raw.sendall(encode(1, json.dumps({"id": 901, "method": "DOM.getDocument", "params": {"depth": -1}, "sessionId": session}).encode()))
+        replies = [client.receive()["result"] for client, _ in clients]
+        self.assertEqual(json.dumps(replies[0]).count('"localName": "li"'), LARGE_ROWS)
+        self.assertTrue(all(reply == replies[0] for reply in replies))
+
     def test_websocket_framing(self):
         client = self.connect()
         client.raw.sendall(encode(1, b'{"id":1,"method":', fin=False) + encode(9, b"hi") + encode(0, b'"Browser.getVersion"}'))
@@ -461,6 +507,12 @@ class PrivateNetworkServerTests(ServerCase):
         status, reply = self.server.json("PUT", f"/json/new?{self.base}/one")
         self.assertEqual(status, 500)
         self.assertIn("private network blocked", reply["error"])
+
+    def test_trusted_origin_needs_the_v8_build(self):
+        args = ["serve", "--port", "0", "--allow-private-network", "--trusted-origin", "http://127.0.0.1:8080"]
+        done = subprocess.run([BINARY, *args], capture_output=True, text=True, timeout=15)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertIn("V8 build", done.stderr)
 
     def test_a_taken_port_is_an_error(self):
         done = subprocess.run([BINARY, "serve", "--port", str(self.server.port)], capture_output=True, text=True, timeout=15)

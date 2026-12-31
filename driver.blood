@@ -82,7 +82,7 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
     match parts[2] {
         "timeouts" => if method == "GET" { driver_timeouts(session) } else { driver_set_timeouts(store, session, params) },
         "url" => {
-            if method == "GET" { return driver_read(store, session, |t| cdp_json(t.doc.url)) }
+            if method == "GET" { return driver_read(store, session, |doc| driver_ok(cdp_json(doc.url))) }
             let url = cdp_text(params, "url")
             let parsed = std.url.parse(url) catch { std.Malformed { .. } => return driver_error("invalid argument", "url must be an absolute URL") }
             if parsed.scheme.is_empty() { return driver_error("invalid argument", "url must be an absolute URL") }
@@ -97,11 +97,11 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
             driver_go(store, config, session, url, how)
         },
         "refresh" => {
-            let url = store.with(|mut s: BrowserState| -> str { if browser_find(s, session.tab) is .Some(i) { s.tabs[i].doc.url.clone() } else { "" } })
+            let url = store.with(|mut s: BrowserState| -> str { if browser_find(s, session.tab) is .Some(i) { s.tabs[i].view.url.clone() } else { "" } })
             driver_go(store, config, session, url, .Reload)
         },
-        "title" => driver_read(store, session, |t| cdp_json(t.doc.title)),
-        "source" => driver_read(store, session, |t| cdp_json(t.doc.html)),
+        "title" => driver_read(store, session, |doc| driver_ok(cdp_json(doc.title))),
+        "source" => driver_read(store, session, |doc| driver_ok(cdp_json(doc.html))),
         "screenshot" => match browser_shot(store, session.tab, BROWSER_WIDTH, BROWSER_HEIGHT) {
             .Ok(data) => driver_ok("\"$data\""),
             .Err(reason) => driver_error("unable to capture screen", reason),
@@ -113,10 +113,7 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
             if cdp_text(params, "handle") != session.tab { return driver_error("no such window", "no such window") }
             driver_ok("null")
         },
-        _ => store.with(|mut s: BrowserState| -> ServeReply {
-            let .Some(i) = browser_find(s, session.tab) else { return driver_error("no such window", BROWSER_NO_PAGE) }
-            driver_element(s.tabs[i].doc, parts, params)
-        }),
+        _ => driver_read(store, session, |doc| driver_element(doc, parts, params)),
     }
 }
 
@@ -169,7 +166,7 @@ priv fn driver_new(store: view std.sync.Mutex<BrowserState>, params: std.json.Va
             if driver_parse_timeouts(session, value) is .Ok(next) { session = next.clone() }
         }
     }
-    session.tab = match browser_open(store, "about:blank", "", false, CDP_TIMEOUT) {
+    session.tab = match browser_open(store, "about:blank", "", BrowserPolicy { allow_private: false, trusted: "" }, CDP_TIMEOUT) {
         .Ok(tab) => tab.clone(),
         .Err(reason) => return driver_error("session not created", reason),
     }
@@ -178,25 +175,20 @@ priv fn driver_new(store: view std.sync.Mutex<BrowserState>, params: std.json.Va
 }
 
 priv fn driver_end(store: view std.sync.Mutex<BrowserState>, session: DriverSession, value: str) -> ServeReply {
-    store.with(|mut s: BrowserState| -> () {
-        s.drivers.retain(|d| d.id != session.id)
-        s.tabs.retain(|t| t.id != session.tab)
-    })
+    store.with(|mut s: BrowserState| -> () { s.drivers.retain(|d| d.id != session.id) })
+    let _ = browser_remove(store, |t| t.view.id == session.tab)
     driver_ok(value)
 }
 
-priv fn driver_read(store: view std.sync.Mutex<BrowserState>, session: DriverSession, read: BrowserTab -> str) -> ServeReply {
-    let value = store.with(|mut s: BrowserState| -> Option<str> { if browser_find(s, session.tab) is .Some(i) { .Some(read(s.tabs[i])) } else { .None } })
-    match value {
-        .Some(text) => driver_ok(text),
-        .None => driver_error("no such window", BROWSER_NO_PAGE),
-    }
+priv fn driver_read(store: view std.sync.Mutex<BrowserState>, session: DriverSession, read: BrowserDoc -> ServeReply) -> ServeReply needs { std.sys.Clock } {
+    let reply: Option<ServeReply> = browser_read(store, session.tab, |mut doc| read(doc))
+    reply ?? driver_error("no such window", BROWSER_NO_PAGE)
 }
 
 priv fn driver_go(store: view std.sync.Mutex<BrowserState>, config: ServeConfig, session: DriverSession, url: str, how: BrowserMove) -> ServeReply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let seconds = std.num.clamp((session.load_ms + 999) / 1000, 1, 86_400)
-    match browser_go(store, session.tab, url, how, config.allow_private, seconds) {
+    match browser_go(store, session.tab, url, how, config.policy, seconds) {
         .Ok(_) => driver_ok("null"),
         .Err(reason) => driver_error(if reason == "request timed out" { "timeout" } else { "unknown error" }, reason),
     }

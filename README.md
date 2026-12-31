@@ -11,8 +11,9 @@ Ichor is the blood of the gods. In [*Iliad* 5](https://www.theoi.com/Text/HomerI
 it flows when Diomedes wounds Aphrodite. The mark is a drop of it, cut into a Greek helmet.
 
 > [!WARNING]
-> **Ichor does not replace [Obscura](https://github.com/h4ckf0r0day/obscura) yet.** It works on static
-> pages and does not run JavaScript from the web. The [plan](PLAN.md) lists what is missing.
+> **Ichor does not replace [Obscura](https://github.com/h4ckf0r0day/obscura) yet.** The default build works
+> on static pages and has no JavaScript engine. An [opt-in build](#run-trusted-scripts) runs scripts you trust,
+> but not scripts from the public web. The [plan](PLAN.md) lists what is missing.
 
 [AdarshJ173's Ichor](https://github.com/AdarshJ173/ichor) is a separate project with the same
 name. It is a desktop browser for Linux, written in Blood, that draws pages with WebKitGTK. The
@@ -112,7 +113,7 @@ printf '%s\n' '{"cmd":"navigate","url":"https://example.com"}' '{"cmd":"title"}'
 
 MCP over HTTP is at `http://127.0.0.1:3000/mcp`. All of these commands work on static pages. The CDP
 and WebDriver servers can load pages, read their elements and take PNG screenshots. They cannot run
-page scripts or send input.
+page scripts or send input, except on [trusted pages in the opt-in build](#keep-a-page-live-over-cdp).
 
 Playwright can connect with `connectOverCDP`, open a page and go to `http:` and `data:` URLs.
 `page.title()` and other calls that run scripts in the page do not work.
@@ -122,29 +123,90 @@ machine can reach them.
 
 ### Run trusted scripts
 
-An opt-in build uses V8 to run inline scripts in HTML that you supply on stdin.
+An opt-in build, `.tools/ichor-live`, adds the V8 JavaScript engine. It runs scripts only in HTML you pass
+on stdin, or on pages from one local address that you name.
+
+> [!CAUTION]
+> Use it only with pages you wrote or trust. Scripts run inside the Ichor process with no operating system
+> sandbox, and the time and memory limits do not contain a hostile script.
+
+#### Build it
 
 ```sh
 make live
+```
+
+This needs Homebrew's `node` on macOS (`brew install node`). The build script also accepts `libnode-dev` on
+Linux, but that is untested.
+
+On a Mac with Apple Silicon, you can link a pinned V8 into an optimized build instead:
+
+```sh
+make live LIVE_FLAGS="--release --static-v8"
+```
+
+This needs `cargo` (`brew install rust`) and, for the first build, a network connection. It does not need
+`node`. The script downloads V8 15.8 from the Deno project's
+[rusty_v8 158.1.0](https://github.com/denoland/rusty_v8/releases/tag/v158.1.0) and compiles `temporal_capi`
+0.2.3, which V8 uses for dates and times. It checks both against pinned SHA-256 hashes and keeps the
+result in `.tools/`.
+
+#### Run scripts in HTML from stdin
+
+```sh
 .tools/ichor-live fetch --trusted-scripts --eval "document.title" - < page.html
 ```
 
-It needs Homebrew's `node` on macOS. The build script also accepts `libnode-dev` on Linux, but that is
-untested. Without `--eval`, it prints the changed page. External scripts and modules do not run.
+Without `--eval`, it prints the changed page. Only inline scripts run here, and nothing is loaded over the
+network. The heap limit is 512 MiB.
 
-V8's heap is limited to 512 MiB. Its TurboFan compiler is off so that time limits stop endless loops,
-which can make long scripts slower.
+#### Keep a page live over CDP
 
-> [!CAUTION]
-> Use this only with HTML you trust. The scripts run inside the Ichor process with no sandbox.
-> Ichor refuses to run scripts from pages it fetches.
+Serve your page on `127.0.0.1`, then name that exact address:
+
+```sh
+python3 -m http.server 8000 --bind 127.0.0.1 --directory site
+```
+
+```sh
+# In another terminal
+.tools/ichor-live serve --port 9222 --allow-private-network --trusted-origin http://127.0.0.1:8000
+```
+
+Connect a CDP client to port 9222 and open `http://127.0.0.1:8000/`. The page keeps its scripts, variables and
+DOM between commands until it navigates, reloads or closes. You can:
+
+- run code with `Runtime.evaluate`, and see its changes in later DOM reads and screenshots
+- send mouse moves and clicks with `Input.dispatchMouseEvent`
+- type into the focused field with `Input.insertText`
+
+**What is trusted.** `--trusted-origin` accepts only `http://127.0.0.1:PORT`, and it needs
+`--allow-private-network`. `localhost`, HTTPS and other addresses are rejected. Pages from any other origin,
+including one reached by a redirect, still load as static pages. While the server runs, any program on your
+machine can connect and run code in a trusted page.
+
+**What a page can load.** Classic external scripts and `fetch()` use GET, on the page's own origin only.
+Redirects, other methods and cookies are not supported. Each file must be UTF-8 text of at most 8 MiB.
+
+**What does not work yet:**
+
+- Module scripts, `XMLHttpRequest`, and form submission with POST
+- Key events, the mouse wheel, `awaitPromise`, and running functions with `Runtime.callFunctionOn`
+- Objects and arrays from `Runtime.evaluate`, unless you set `returnByValue`
+- Timers between commands. Those that are due run with the next command, so poll for delayed changes.
+
+Each command, including its downloads, has 10 seconds. A page's heap limit is 128 MiB, and up to 64 pages can
+be open. When a script changes the page, DOM node IDs change, so look elements up again.
+
+Both modes turn off V8's TurboFan compiler so that time limits can stop endless loops. This can make long
+scripts slower.
 
 ## Limits
 
 Keep using Obscura when you need any of these:
 
-- JavaScript on web pages, or waiting for content that a script adds.
-- Clicking, typing or submitting forms.
+- JavaScript on public web pages, or waiting for content that a script adds.
+- Clicking, typing or submitting forms on any page other than a [trusted local one](#keep-a-page-live-over-cdp).
 - Screenshots that match a browser, or PDF.
 - Proxies, saved cookies or logged-in sessions.
 - Puppeteer, or Playwright beyond the basic navigation described above.
@@ -166,7 +228,7 @@ Other limits:
 | Command | What it does |
 | --- | --- |
 | `make check` or `make lint` | Compiles, lints and runs every offline test. Both names run the same gate. Needs Node 22 or later. |
-| `make check-live` | Builds and tests the opt-in V8 version. Needs `node`. |
+| `make check-live` | Builds and tests the opt-in V8 version, including its native Blood tests and live pages over CDP. Needs `node`, even with `LIVE_FLAGS=--static-v8`. |
 | `make setup-oracle` | Downloads the pinned Obscura 0.3.0 binary, used only for comparison |
 | `make parity` | Compares output with Obscura |
 | `make bench` | Times static pages against Obscura |
@@ -174,14 +236,31 @@ Other limits:
 When a test fails, the gate adds it to [tests/regressions.json](tests/regressions.json). From then on it
 must exist and pass, and hosted CI rejects a change that removes it from the list.
 
-**Test status:** commit `896b47e` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on
-Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53044714075).
+**Test status:** commit `b3815a0` passed `make check` on Ubuntu 24.04 and macOS 15, `make parity` on
+Ubuntu and `make check-live` on macOS, all in [hosted CI](https://github.com/HumanaizeAI/Ichor/actions/runs/53046977801).
+That run came before live pages over CDP and the static V8 build, so it covers neither. The tests for live pages
+are in [tests/session.py](tests/session.py).
 
 All 37 recorded outputs for badly formed HTML match Obscura 0.3.0. They are in
 [tests/html_mismatches.py](tests/html_mismatches.py) and cover chosen cases, not all of HTML5.
 `python3 tests/coverage.py` lists which Obscura features are still missing.
 
-**Benchmarks:** see the [static page chart](benchmarks/results/integrated.html) and the
+**Speed goal:** a median at least 100 times faster than Obscura 0.3.0 on every comparable workload, with
+results checked to be equivalent. Cold and warm times are reported separately, each with its p95.
+**Ichor does not meet this goal yet.** The [plan](PLAN.md#speed-goal) has the rules.
+
+To time repeated questions about pages of 1,000, 6,000 and 24,000 records, run these one at a time on an
+idle machine. They need Node 22 or later. There are no current published numbers for them yet.
+
+```sh
+make setup setup-oracle
+.tools/blood/blood --frozen build --release --offline -o .tools/bench
+node benchmarks/queries.cjs --runs 7 --records 1000 --json benchmarks/results/queries-1000.json
+node benchmarks/queries.cjs --runs 7 --records 6000 --json benchmarks/results/queries-6000.json
+node benchmarks/queries.cjs --runs 7 --records 24000 --json benchmarks/results/queries-24000.json
+```
+
+**Existing benchmarks:** see the [static page chart](benchmarks/results/integrated.html) and the
 [screenshot data](benchmarks/results/render.json). Both were run on one busy Mac.
 The static cases also ran on [hosted Linux](benchmarks/results/ubuntu-96d5e1d.json). The guides for
 [static pages](benchmarks/README.md) and [screenshots](benchmarks/render.md) explain the limits. The

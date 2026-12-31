@@ -2,21 +2,53 @@
 """Build .tools/ichor-live, the opt-in CLI that can run scripts of trusted pages in V8.
 
 The build happens in a temporary copy of the root package with live/ added, so the normal
-package never links V8. Usage: scripts/build-live [--release] [-o PATH]
+package never links V8. Usage: scripts/build-live [--release] [--static-v8] [-o PATH]
 
-macOS on Apple Silicon needs Homebrew's node. Linux needs libnode-dev.
+The default links Homebrew's node on macOS or libnode-dev on Linux. --static-v8 (macOS on
+Apple Silicon) links a pinned V8 instead, which starts about 40 ms faster because libnode
+loads more than 30 other libraries. It needs cargo for V8's own Temporal library. Downloads
+are checked against pinned hashes and kept in .tools.
+
+--test runs the Blood tests written in live/ instead of saving a binary. make static cannot
+see them, because live/ is not part of the normal package.
 """
 import argparse
+import gzip
+import hashlib
+import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+
+import gate  # In this folder, which Python searches first.
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLOOD = ROOT / ".tools/blood/blood"
 NODE = pathlib.Path("/opt/homebrew/include/node" if sys.platform == "darwin" else "/usr/include/node")
+
+# V8 15.8 as published by the Deno project: a static library, and the headers it was built
+# with from the matching source package.
+V8_VERSION = "158.1.0"
+V8_LIBRARY = (f"https://github.com/denoland/rusty_v8/releases/download/v{V8_VERSION}/librusty_v8_release_aarch64-apple-darwin.a.gz",
+              "f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985")
+V8_SOURCE = (f"https://static.crates.io/crates/v8/v8-{V8_VERSION}.crate",
+             "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f")
+V8_HEADERS = ("v8/include/", "third_party/libc++/src/include/", "third_party/libc++abi/src/include/",
+              "buildtools/third_party/libc++/", "LICENSE", "v8/LICENSE")
+# V8 implements Temporal in this upstream library, which the published archive leaves out.
+# The version and the zoneinfo64 feature are the ones the V8 package asks for. The crate has
+# no allocator of its own, so num-traits/std links the standard one.
+TEMPORAL_SOURCE = ("https://static.crates.io/crates/temporal_capi/temporal_capi-0.2.3.crate",
+                   "8a2a1f001e756a9f5f2d175a9965c4c0b3a054f09f30de3a75ab49765f2deb36")
+TEMPORAL_FEATURES = "zoneinfo64,num-traits/std"
+
+# Persistent page sessions, added once the root package declares live_step in js.blood.
+SESSION_PARTS = ("session.blood", "session.inc", "session.js")
 
 
 def replace_once(text, old, new, where):
@@ -25,7 +57,93 @@ def replace_once(text, old, new, where):
     return text.replace(old, new)
 
 
-def ffi():
+def download(source, target):
+    url, expected = source
+    # curl uses the system's certificates and proxy settings.
+    subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", target, url], check=True)
+    with open(target, "rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != expected:
+            sys.exit(f"build-live: {url} does not match its pinned SHA-256")
+
+
+def build_temporal(folder):
+    """Compile the unmodified upstream library with the package versions and hashes it ships."""
+    folder.mkdir()
+    download(TEMPORAL_SOURCE, folder / "source.tgz")
+    with tarfile.open(folder / "source.tgz") as source:
+        source.extractall(folder, filter="data")
+    crate = folder / "temporal_capi-0.2.3"
+    # A private CARGO_HOME leaves the user's cargo cache and settings alone.
+    settings = {"CARGO_HOME": str(folder / "home"), "CARGO_PROFILE_RELEASE_PANIC": "abort",
+                "CARGO_PROFILE_RELEASE_LTO": "true", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1"}
+    subprocess.run(["cargo", "rustc", "--quiet", "--lib", "--release", "--locked", "--features", TEMPORAL_FEATURES,
+                    "--crate-type", "staticlib", "--target-dir", "target"],
+                   cwd=crate, check=True, env={**os.environ, **settings})
+    return crate / "target/release/libtemporal_capi.a"
+
+
+def static_v8():
+    """The folder with the pinned V8, downloaded and built on first use."""
+    if (sys.platform, platform.machine()) != ("darwin", "arm64"):
+        sys.exit("build-live: --static-v8 is pinned for macOS on Apple Silicon only")
+    # The name covers every pin, so a changed pin never reuses an old folder.
+    pins = repr((V8_LIBRARY, V8_SOURCE, V8_HEADERS, TEMPORAL_SOURCE, TEMPORAL_FEATURES))
+    home = ROOT / f".tools/v8-{V8_VERSION}-{hashlib.sha256(pins.encode()).hexdigest()[:8]}"
+    if home.is_dir():
+        return home
+    if not shutil.which("cargo"):
+        sys.exit("build-live: --static-v8 needs cargo to build V8's Temporal library (brew install rust)")
+    print(f"downloading V8 {V8_VERSION}", file=sys.stderr)
+    home.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="v8-", dir=home.parent) as name:
+        folder = pathlib.Path(name)
+        ready = folder / "ready"
+        ready.mkdir()
+        try:
+            download(V8_LIBRARY, folder / "library.gz")
+            download(V8_SOURCE, folder / "source.tgz")
+            with gzip.open(folder / "library.gz") as packed, open(ready / "libichor_v8.a", "wb") as library:
+                shutil.copyfileobj(packed, library)
+            with tarfile.open(folder / "source.tgz") as source:
+                source.extractall(ready, filter="data", members=[
+                    m for m in source if m.name.partition("/")[2].startswith(V8_HEADERS)])
+            (ready / f"v8-{V8_VERSION}").rename(ready / "src")
+            shutil.copy(build_temporal(folder / "temporal"), ready)
+        except (OSError, subprocess.CalledProcessError) as error:
+            sys.exit(f"build-live: could not prepare the static V8: {error}")
+        try:
+            ready.rename(home)  # Last, so a partial folder is never used.
+        except OSError:
+            if not home.is_dir():  # Otherwise another build finished first.
+                raise
+    return home
+
+
+def static_ffi(home, target):
+    """Compile the glue with the library's own C++ headers and return the manifest block."""
+    vendor = target / "vendor/lib"
+    vendor.mkdir(parents=True)
+    source, libcxx = home / "src", home / "src/third_party/libc++/src/include"
+    flags = ["-std=c++20", "-O2", "-mmacosx-version-min=15.0", "-nostdinc++",
+             '-DICHOR_V8_BUILD="static"', "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
+             "-isystem", source / "buildtools/third_party/libc++", "-isystem", libcxx,
+             "-isystem", source / "third_party/libc++abi/src/include", f"-I{source / 'v8/include'}"]
+    subprocess.run(["c++", *flags, "-c", target / "live/v8.cc", "-o", vendor / "v8.o"], check=True)
+    subprocess.run(["ar", "-rcs", vendor / "libichor_glue.a", vendor / "v8.o"], check=True)
+    # -c clones the files where the disk allows it. Blood does not follow links out of a package.
+    subprocess.run(["cp", "-c", home / "libichor_v8.a", home / "libtemporal_capi.a", vendor], check=True)
+    return """    ffi: Ffi {
+        symbols: ["ichor_v8_*", "ichor_live_*"]
+        macos: Link {
+            libs: ["ichor_glue", "ichor_v8", "temporal_capi"]
+            lib_dirs: ["vendor/lib"]
+            frameworks: ["CoreFoundation"]
+        }
+    }
+"""
+
+
+def shared_ffi():
     """The manifest block that links live/v8.cc to the platform's shared libnode."""
     try:
         version = (NODE / "node_version.h").read_text()
@@ -54,8 +172,8 @@ FUNCTION = re.compile(r"^(?:pub |priv )?fn ([\w.]+)[^\n]*(?:\n(?!\}|(?:pub |priv
 
 
 def grant_v8(sources):
-    """Give `main` the V8 service and declare it on every function between main and run_live."""
-    reached, grew = {"run_live"}, True
+    """Give `main` the V8 service and declare it on every function between main and live/."""
+    reached, grew = {"run_live", "live_step", "live_close"}, True
     while grew:
         grew = False
         for path, text in sources.items():
@@ -78,40 +196,59 @@ def grant_v8(sources):
         sys.exit("build-live: main does not reach run_live, so the CLI cannot run scripts")
 
 
-def assemble(target):
+def assemble(target, home, tests=False):
     sources = {p.name: p.read_text(encoding="utf-8") for p in ROOT.glob("*.blood")
                if not p.name.endswith("_tests.blood")}
     manifest = sources.pop("package.blood")
     if re.search(r"^\s*ffi:", manifest, re.M) or not manifest.endswith("}\n"):
         sys.exit("build-live: package.blood changed shape, update scripts/build-live")
-    del sources["js.blood"]
+    # live/ replaces this file, so every function it declares must exist there.
+    sessions = "fn live_step(" in sources.pop("js.blood")
     grant_v8(sources)
-    sources["package.blood"] = manifest[:-2] + ffi() + "}\n"
-    for name, text in sources.items():
-        (target / name).write_text(text, encoding="utf-8")
     shutil.copy(ROOT / "package.lock", target)
     live = target / "live"
     live.mkdir()
-    for name in ("js.blood", "dom.blood", "v8.cc"):
-        shutil.copy(ROOT / "live" / name, live)
-    platform = (ROOT / "live/platform.js").read_text(encoding="utf-8")
+    present = {p.name for p in (ROOT / "live").iterdir()}
+    if not sessions:
+        print("build-live: building without page sessions, js.blood does not declare live_step", file=sys.stderr)
+        present -= set(SESSION_PARTS)
+    elif missing := sorted(set(SESSION_PARTS) - present):
+        sys.exit(f"build-live: js.blood declares live_step, but live/ lacks {', '.join(missing)}")
+    for name in present:
+        # live/package.blood is for checking live/ on its own.
+        if name.endswith((".blood", ".cc", ".inc")) and name != "package.blood" and (tests or not name.endswith("_tests.blood")):
+            shutil.copy(ROOT / "live" / name, live)
+    if sessions:
+        with open(live / "v8.cc", "a", encoding="utf-8") as glue:
+            glue.write('\n#include "session.inc"\n')
+    apis = (ROOT / "live/platform.js").read_text(encoding="utf-8")
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
-                       platform, "live/web.js")
+                       apis, "live/web.js")
+    if sessions:
+        web = replace_once(web, "//! live/session.js", (ROOT / "live/session.js").read_text(encoding="utf-8"), "live/web.js")
     if '"#' in web:
         sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")
     (live / "web.blood").write_text(f'namespace ichor\n\nconst LIVE_WEB_JS: str = r#"{web}"#\n', encoding="utf-8")
+    ffi = static_ffi(home, target) if home else shared_ffi()
+    sources["package.blood"] = manifest[:-2] + ffi + "}\n"
+    for name, text in sources.items():
+        (target / name).write_text(text, encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("-o", "--output", type=pathlib.Path, default=ROOT / ".tools/ichor-live")
     parser.add_argument("--release", action="store_true", help="optimize the build, as for benchmarks")
+    parser.add_argument("--static-v8", action="store_true", help="link the pinned static V8 for a faster start")
+    parser.add_argument("--test", action="store_true", help="run the Blood tests in live/ and save no binary")
     options = parser.parse_args()
     output = options.output.resolve()
     with tempfile.TemporaryDirectory(prefix="ichor-live-") as folder:
-        assemble(pathlib.Path(folder))
-        command = [BLOOD, "--frozen", "build", "--offline", *(["--release"] if options.release else []), "-o", "built"]
-        if subprocess.run(command, cwd=folder).returncode:
+        assemble(pathlib.Path(folder), static_v8() if options.static_v8 else None, options.test)
+        flags = ["--release"] if options.release else []
+        if options.test:
+            return gate.run_live(pathlib.Path(folder), flags)
+        if subprocess.run([BLOOD, "--frozen", "build", "--offline", *flags, "-o", "built"], cwd=folder).returncode:
             sys.exit("build-live: the build failed")
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(pathlib.Path(folder) / "built", output)

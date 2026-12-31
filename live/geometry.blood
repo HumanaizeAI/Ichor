@@ -1,0 +1,254 @@
+namespace ichor
+
+@derive(Copy)
+priv struct Bounds { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+fn Bounds.join(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1) }
+}
+
+/// Border boxes as a JSON object from node id to [x, y, width, height], in CSS pixels from the
+/// top left of a `width` by `height` viewport. These are the boxes that `screenshot` paints for
+/// d.html(0, false). Elements without a box are left out, and a page that cannot be laid out gives {}.
+pub fn LiveDom.geometry(d: LiveDom, width: u64, height: u64) -> str {
+    let source = d.html(0, false)
+    let .Some(mark) = unused_name(source) else { return "{}" }
+    // The renderer parses the page again, so each element carries its id there. Only this copy has the attribute.
+    let copy = LiveDom { nodes: d.nodes.clone() }
+    for id in 0..copy.nodes.len() {
+        if copy.nodes[id].kind == .Element { copy.nodes[id].attrs.push(HtmlAttr { name: mark.clone(), value: "$id" }) }
+    }
+    let l = match page_layout(copy.html(0, false), width, height) { .Ok(done) => done.l, .Err(_) => return "{}" }
+    let boxes = l.boxes()
+    let out = "{"
+    for id in 0..boxes.len() {
+        let .Some(b) = boxes[id] else { continue }
+        let .Some(node) = l.d.tree.attr(id, mark) else { continue }
+        let numbers = "${tidy(b.x0)},${tidy(b.y0)},${tidy(b.x1 - b.x0)},${tidy(b.y1 - b.y0)}"
+        if numbers.contains("?") { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$node\":[$numbers]")
+    }
+    out.push("}")
+    out
+}
+
+/// An attribute name that appears nowhere in the page, so neither its markup nor its selectors can meet it.
+priv fn unused_name(source: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(source)
+    for i in 0..64u64 {
+        let name = "ichor-node-$i-"
+        if !lower.contains(name) { return .Some(name) }
+    }
+    .None
+}
+
+/// A JSON number with at most two decimals, or "?" for one too large to be a real position.
+priv fn tidy(v: f64) -> str {
+    if !(std.f64.abs(v) < 1_000_000_000.0) { return "?" }
+    let cents = std.f64.floor(std.f64.abs(v) * 100.0 + 0.5).to_u64()
+    let sign = if v < 0.0 && cents > 0 { "-" } else { "" }
+    let rest = cents % 100
+    if rest == 0 { return "$sign${cents / 100}" }
+    "$sign${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// The border box of every laid-out element, by renderer node id. Blocks record their own. An inline
+/// element covers the text and boxes inside it plus its own padding and border, like getBoundingClientRect.
+fn Layout.boxes(l: Layout) -> Vec<Option<Bounds>> {
+    let count = l.d.tree.nodes().len()
+    let boxes: Vec<Option<Bounds>> = Vec.filled(count, .None)
+    let blocks: Vec<bool> = Vec.filled(count, false)
+    for item in l.items {
+        if !(item.kind is .Edge) { continue }
+        boxes[item.node] = .Some(Bounds { x0: item.x, y0: item.y, x1: item.x + item.w, y1: item.y + item.h })
+        blocks[item.node] = true
+    }
+    // Row groups have no item of their own.
+    for id in 0..count {
+        let up = l.d.parent[id]
+        if blocks[id] && !blocks[up] && l.styles[id].inside is .Row && boxes[id] is .Some(row) {
+            boxes[up] = .Some(if boxes[up] is .Some(have) { have.join(row) } else { row })
+        }
+    }
+    // Side padding belongs to the first and last piece of an inline element only.
+    let first: Vec<u64> = Vec.filled(count, NO_ITEM)
+    let last: Vec<u64> = Vec.filled(count, NO_ITEM)
+    for i in 0..l.items.len() {
+        if !l.on_line(l.items[i]) { continue }
+        let at = l.inline_parent(l.items[i].node, blocks)
+        while at != NO_ITEM {
+            if first[at] == NO_ITEM { first[at] = i }
+            last[at] = i
+            at = l.inline_parent(at, blocks)
+        }
+    }
+    for i in 0..l.items.len() {
+        let item: view Item = l.items[i]
+        if !l.on_line(item) { continue }
+        let (x0, x1) = (item.x, item.x + item.w)
+        let line = item.y + l.styles[item.node].raise
+        let at = l.inline_parent(item.node, blocks)
+        if at == NO_ITEM { continue }
+        // Percentages refer to the content width of the block around the line.
+        let block = l.d.parent[at]
+        while block != 0 && !blocks[block] { block = l.d.parent[block] }
+        let outer = l.d.parent[block]
+        let around = if boxes[outer] is .Some(b) { b.x1 - b.x0 } else { l.view.width }
+        let base = if boxes[block] is .Some(b) { b.x1 - b.x0 - l.styles[block].edges_x(around) } else { l.view.width }
+        while at != NO_ITEM {
+            let s = l.styles[at]
+            let (ascent, descent) = l.faces.extent(s)
+            if first[at] == i { x0 -= s.border[3] + s.pad(3, base) }
+            if last[at] == i { x1 += s.border[1] + s.pad(1, base) }
+            // Strongly negative letter spacing draws text backwards.
+            let piece = Bounds {
+                x0: std.f64.min(x0, x1), y0: line - s.raise - ascent - s.pad(0, 0.0) - s.border[0],
+                x1: std.f64.max(x0, x1), y1: line - s.raise + descent + s.pad(2, 0.0) + s.border[2],
+            }
+            boxes[at] = .Some(if boxes[at] is .Some(have) { have.join(piece) } else { piece })
+            if first[at] == i { x0 -= s.margin[3].of(base) }
+            if last[at] == i { x1 += s.margin[1].of(base) }
+            at = l.inline_parent(at, blocks)
+        }
+    }
+    boxes
+}
+
+/// Whether an item takes up space on a line of text. Text drawn by an element itself, such as the
+/// value of a control or a list number, lies inside that element's own box instead.
+fn Layout.on_line(l: Layout, item: Item) -> bool {
+    item.kind is .Slot || (item.kind is .Text && !l.d.is_element(item.node))
+}
+
+/// The inline element directly around `id`, or NO_ITEM at the edge of its block.
+fn Layout.inline_parent(l: Layout, id: u64, blocks: [bool]) -> u64 {
+    let up = l.d.parent[id]
+    if up == 0 || blocks[up] || !(l.styles[up].level is .Inline) { NO_ITEM } else { up }
+}
+
+/// The geometry of a page, and the live id of the element that carries each `id` attribute.
+priv fn measured(source: str, w: u64, h: u64) -> (LiveDom, str) {
+    let tree = parse_html(source) catch { e => return (LiveDom {}, "parse failed: $e") }
+    let d = LiveDom.from_page(move tree)
+    let found = d.geometry(w, h)
+    (d, found)
+}
+
+/// "x,y,w,h" for the element with this id attribute, or "" when it has no box.
+priv fn box_of(page: (LiveDom, str), name: str) -> str {
+    for id in 0..page.0.nodes.len() {
+        for attr in page.0.nodes[id].attrs {
+            if attr.name != "id" || attr.value != name { continue }
+            let key = "\"$id\":["
+            let at = page.1.find(key) catch { NotFound { .. } => return "" }
+            let end = page.1.find_from("]", at) catch { NotFound { .. } => return "" }
+            return page.1[at + key.len()..end].clone()
+        }
+    }
+    "no such element"
+}
+
+priv fn number(text: str, i: u64) -> f64 {
+    let parts = css_split(text, ",")
+    if i < parts.len() { css_number(parts[i]) ?? -1.0 } else { -1.0 }
+}
+
+priv const FLUSH: str = "<style>body{margin:0}</style>"
+
+test "geometry reports border boxes of blocks" {
+    let p = measured("$FLUSH<div id=a style='margin:10px 20px;padding:5px;border:2px solid;width:100px;height:30px'></div><div id=b style='height:40px'><p id=c style='margin:0;height:7px'></p></div>", 400, 300)
+    assert box_of(p, "a") == "20,10,114,44"
+    assert box_of(p, "b") == "0,64,400,40"
+    assert box_of(p, "c") == "0,64,400,7"
+}
+
+test "geometry follows positioned, floated and clipped boxes" {
+    let p = measured("$FLUSH<div id=r style='position:relative;left:30px;top:20px;width:200px;height:100px;overflow:hidden'><b id=a style='position:absolute;right:10px;bottom:5px;width:40px;height:20px'></b><i id=c style='position:absolute;left:190px;top:0;width:50px;height:9px;background:red'></i></div><div id=f style='position:fixed;right:0;bottom:0;width:50px;height:60px'></div><div id=g style='float:right;width:80px;height:10px'></div>", 400, 300)
+    assert box_of(p, "r") == "30,20,200,100"
+    assert box_of(p, "a") == "180,95,40,20"
+    // Clipping hides part of a box but does not change its size.
+    assert box_of(p, "c") == "220,20,50,9"
+    assert box_of(p, "f") == "350,240,50,60"
+    assert box_of(p, "g") == "320,100,80,10"
+}
+
+test "geometry follows flex, grid and table layout" {
+    let p = measured("$FLUSH<div style='display:flex;height:50px;justify-content:center;align-items:center'><button id=a style='width:60px;height:20px;border:0;padding:0'>x</button></div><div style='display:flex'><p id=s style='margin:0;width:10px'></p><p style='margin:0;height:33px;width:10px'></p></div><div style='display:grid;grid-template-columns:100px 100px;gap:10px'><p id=g style='margin:0;height:5px'></p><p id=h style='margin:0;height:9px'></p></div><table id=t style='border-spacing:0'><tbody id=o><tr id=u><td id=v style='padding:0;width:50px;height:20px'></td></tr><tr id=w><td style='padding:0;height:30px'></td></tr></tbody></table>", 400, 300)
+    assert box_of(p, "a") == "170,15,60,20"
+    assert box_of(p, "s") == "0,50,10,33"
+    assert box_of(p, "g") == "0,83,100,5"
+    assert box_of(p, "h") == "110,83,100,9"
+    assert number(box_of(p, "u"), 1) == 92.0 && number(box_of(p, "u"), 3) == 20.0
+    assert number(box_of(p, "w"), 1) == 112.0 && number(box_of(p, "w"), 3) == 30.0
+    assert number(box_of(p, "o"), 1) == 92.0 && number(box_of(p, "o"), 3) == 50.0
+}
+
+test "geometry covers inline elements, their padding and what they hold" {
+    let p = measured("$FLUSH<div style='font:16px/20px sans-serif'><span id=l style='display:inline-block;width:30px;height:20px'></span><a id=a style='padding:0 6px;border:1px solid'>go</a><a id=b>go</a><a id=c><span id=d style='padding:0 5px'><img id=i style='width:40px;height:10px'></span></a><label id=e><input id=n style='width:50px'> x</label><a id=z></a></div>", 600, 300)
+    assert box_of(p, "l") == "0,0,30,20" || number(box_of(p, "l"), 2) == 30.0
+    let (a, b, c, d, i) = (box_of(p, "a"), box_of(p, "b"), box_of(p, "c"), box_of(p, "d"), box_of(p, "i"))
+    assert number(a, 0) == 30.0
+    assert std.f64.abs(number(a, 2) - number(b, 2) - 14.0) < 0.02
+    assert std.f64.abs(number(b, 0) - number(a, 0) - number(a, 2)) < 0.02
+    assert number(a, 3) - number(b, 3) == 2.0
+    assert number(i, 2) == 40.0 && number(i, 3) == 10.0
+    assert c == d && std.f64.abs(number(d, 2) - 50.0) < 0.02 && std.f64.abs(number(d, 0) + 5.0 - number(i, 0)) < 0.02
+    assert number(box_of(p, "e"), 2) > number(box_of(p, "n"), 2) && number(box_of(p, "e"), 3) == number(b, 3)
+    assert box_of(p, "z") == ""
+}
+
+test "an inline element that wraps covers every line" {
+    let p = measured("$FLUSH<div style='width:60px;font:16px/20px monospace'><a id=a>aaaa bbbb cccc</a></div><div style='width:60px;height:20px;overflow:hidden;font:16px/20px monospace'>aaaa <a id=h>bbbb</a></div>", 600, 300)
+    assert number(box_of(p, "a"), 3) > 50.0 && number(box_of(p, "a"), 2) < 60.0
+    assert number(box_of(p, "h"), 1) > 79.0
+}
+
+test "text squeezed past zero width still has a real box" {
+    let p = measured("$FLUSH<div style='margin-left:300px'><a id=a style='letter-spacing:-50px'>abc</a></div>", 600, 100)
+    assert number(box_of(p, "a"), 0) < 300.0 && number(box_of(p, "a"), 2) > 0.0
+}
+
+test "geometry leaves out what has no box and keeps what is only invisible" {
+    let p = measured("$FLUSH<title id=t>t</title><p id=a style='display:none'><b id=b>x</b></p><p id=c hidden>x</p><template><p id=d>x</p></template><script id=s>1</script><p id=v style='visibility:hidden;margin:0;height:12px'>x</p>", 100, 100)
+    for name in ["t", "a", "b", "c", "d", "s"] { assert box_of(p, name) == "" }
+    assert box_of(p, "v") == "0,0,100,12"
+}
+
+test "geometry follows changes scripts make and leaves the page alone" {
+    let (d, _) = measured("$FLUSH<div id=a style='height:10px'></div><div id=b style='height:10px'></div>", 100, 100)
+    let a = match d.call("byId", 0, 0, 0, "a", "") { .Node(id) => id, _ => 0 }
+    let b = match d.call("byId", 0, 0, 0, "b", "") { .Node(id) => id, _ => 0 }
+    let _ = d.call("setAttr", a, 0, 0, "style", "height:25px")
+    let made = match d.call("element", 0, 0, 0, "section", "") { .Node(id) => id, _ => 0 }
+    let before = d.html(0, false)
+    let found = d.geometry(100, 100)
+    assert found.contains("\"$b\":[0,25,100,10]")
+    assert !found.contains("\"$made\":")
+    assert d.html(0, false) == before && !before.contains("ichor-node")
+    let _ = d.call("remove", a, 0, 0, "", "")
+    assert d.geometry(100, 100).contains("\"$b\":[0,0,100,10]") && !d.geometry(100, 100).contains("\"$a\":")
+}
+
+test "a page cannot forge the ids that geometry uses" {
+    let p = measured("$FLUSH<style>[ichor-node-0-]{height:90px}</style><div id=a ichor-node-0-=1 ICHOR-NODE-1-=2 style='height:10px'></div>", 100, 100)
+    assert box_of(p, "a") == "0,0,100,10"
+}
+
+test "geometry is empty when the page cannot be laid out" {
+    let (d, _) = measured("<p>x</p>", 100, 100)
+    assert d.geometry(0, 100) == "{}"
+    assert d.geometry(100, 1_000_000) == "{}"
+    let at: u64 = 0
+    for _ in 0..200u64 {
+        let id = d.add(.Element, "div", "")
+        let _ = d.call("insert", at, id, 0xffff_ffff, "", "")
+        at = id
+    }
+    assert d.geometry(100, 100) == "{}"
+}
+
+test "geometry numbers are plain JSON" {
+    assert tidy(0.0) == "0" && tidy(-0.001) == "0" && tidy(1.5) == "1.50" && tidy(-2.074) == "-2.07" && tidy(3.0) == "3"
+    assert tidy(std.f64.MAX) == "?" && tidy(0.0 / 0.0) == "?"
+}

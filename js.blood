@@ -1,13 +1,29 @@
 namespace ichor
 
+const LIVE_REFUSED: str = "page scripts need the opt-in V8 build, see scripts/build-live"
+
+// This build has no JavaScript engine. scripts/build-live swaps this file for live/js.blood and
+// live/session.blood, which define the same functions.
+
 /// Runs the inline scripts of a trusted page, then `expression` when it is not empty.
 /// Returns the updated HTML, or the expression's result as text.
-/// This build has no JavaScript engine. scripts/build-live swaps this file for live/js.blood.
-pub fn run_live(_source: str, _url: str, _expression: str, _timeout_ms: u64) -> Result<str, str> {
-    .Err("page scripts need the opt-in V8 build, see scripts/build-live")
+pub fn run_live(_source: str, _url: str, _expression: str, _timeout_ms: u64) -> Result<str, str> { .Err(LIVE_REFUSED.clone()) }
+
+/// Whether this build can keep page sessions.
+pub fn live_available() -> bool { false }
+
+/// Sends one JSON command to a page session, or starts one when the handle is 0.
+pub fn live_step(_handle: u64, _source: str, _url: str, _command: str, _allow_private: bool) -> Result<LiveUpdate, str> {
+    .Err(LIVE_REFUSED.clone())
 }
+
+/// Ends a page session. An unknown handle is ignored.
+pub fn live_close(_handle: u64) {}
 
 test "the default build refuses page scripts" {
     assert run_live("<script>1</script>", "", "", 1000) is .Err(_)
     assert run_live("", "", "1 + 1", 1000) is .Err(_)
+    assert !live_available()
+    assert live_step(0, "<p>x</p>", "http://127.0.0.1:1/", "{\"op\":\"open\"}", true) is .Err(_)
+    live_close(1)
 }

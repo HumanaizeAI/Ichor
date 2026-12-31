@@ -1,0 +1,141 @@
+namespace ichor
+
+// Scripts and downloads of one command share this time.
+priv const LIVE_STEP_MS: u64 = 10_000
+priv const LIVE_STEP_REQUESTS: u64 = 256
+
+/// This build runs the scripts of trusted pages.
+pub fn live_available() -> bool { true }
+
+/// Sends one JSON command to a page session. Handle 0 starts a session from `source` at `url`,
+/// and an error then leaves no session behind. Later errors keep the session, for example when an
+/// expression throws. `value` is raw JSON, or empty for undefined.
+/// Calls for one handle must not overlap, but they may come from different threads.
+pub fn live_step(handle: u64, source: str, url: str, command: str, allow_private: bool) -> Result<LiveUpdate, str>
+    needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let end = std.sys.Clock.now() + LIVE_STEP_MS * 1_000_000
+    if handle != 0 { return live_drive(handle, command, allow_private, end) }
+    let page = live_start(source, url)?
+    let done = live_drive(page, command, allow_private, end)
+    if done is .Err(_) { live_close(page) }
+    done
+}
+
+/// Ends a session. An unknown handle is ignored.
+pub fn live_close(handle: u64) needs { V8 } {
+    V8.session_close(handle)
+    let _ = std.hot.try_box_drop<LiveDom>(handle)
+}
+
+/// The DOM's handle also names the session in live/session.inc.
+priv fn live_start(source: str, url: str) -> Result<u64, str> needs { V8 } {
+    let tree = parse_html(source) catch { e => return .Err("HTML parse failed: $e") }
+    let dom = LiveDom.from_page(move tree)
+    dom.url = url.clone()
+    let page = std.hot.box_new_shared<LiveDom>(move dom)
+    let status = V8.session_open(std.bytes.of_str(LIVE_WEB_JS), std.bytes.of_str(url), page, LIVE_STEP_MS)
+    if status == 0 { return .Ok(page) }
+    let reason = live_error(status, live_text(page), LIVE_STEP_MS)
+    live_close(page)
+    .Err(reason)
+}
+
+/// Takes the text of the last reply.
+priv fn live_text(page: u64) -> str {
+    std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| std.mem.take(mut d.result)) ?? ""
+}
+
+/// Runs a command, then answers the page's requests until it makes no more.
+priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64) -> Result<LiveUpdate, str>
+    needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? ""
+    let waiting: Vec<LiveRequest> = []
+    let next = command.clone()
+    let answered = 0u64
+    let failed = ""
+    let navigate = ""
+    loop {
+        let reply = live_call(page, next, end)?
+        if !reply.error.is_empty() { failed = reply.error.clone() }
+        if !reply.navigate.is_empty() { navigate = reply.navigate.clone() }
+        for request in reply.requests { waiting.push(request.clone()) }
+        if answered == waiting.len() {
+            if !failed.is_empty() { return .Err(failed) }
+            return .Ok(LiveUpdate { handle: page, html: reply.html, value: reply.value, navigate })
+        }
+        let request = waiting[answered].clone()
+        answered += 1
+        let loaded: Result<str, str> = if answered > LIVE_STEP_REQUESTS {
+            .Err("too many requests")
+        } else if std.sys.Clock.now() >= end {
+            .Err("out of time")
+        } else {
+            live_resource(base, request.url, allow_private)
+        }
+        let result = match move loaded {
+            .Ok(text) => "\"ok\":true,\"body\":${std.json.encode(text)}",
+            // fetch() resolves for an answer such as 404 and rejects without a status.
+            .Err(reason) => if reason.starts_with("HTTP status ") {
+                "\"ok\":false,\"body\":\"\",\"status\":${reason[12..reason.len()]}"
+            } else {
+                "\"ok\":false,\"body\":\"\""
+            },
+        }
+        next = "{\"op\":\"response\",\"id\":${request.id},$result}"
+    }
+}
+
+priv struct LiveRequest { id: str, url: str }
+
+priv struct LiveAnswer {
+    value: str
+    error: str = ""
+    html: str = ""
+    navigate: str = ""
+    requests: Vec<LiveRequest> = []
+}
+
+/// One call into the page. The reply leaves `html` out while the document is unchanged.
+priv fn live_call(page: u64, command: str, end: u64) -> Result<LiveAnswer, str> needs { V8, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let left = if now < end { (end - now) / 1_000_000 + 1 } else { 1 }
+    let known = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.version.clone()) ?? "null"
+    let status = V8.session_call(page, std.bytes.of_str("{\"known\":$known,${command[1..command.len()]}"), left)
+    let text = live_text(page)
+    if status != 0 { return .Err(live_error(status, text, LIVE_STEP_MS)) }
+    let (answer, version) = live_answer(text) catch { std.json.Bad => return .Err("the page session sent a bad reply") }
+    if answer.html.is_empty() {
+        answer.html = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.sent.clone()) ?? ""
+    } else {
+        let _ = std.hot.try_with_box_mut<LiveDom, ()>(page, |mut d| {
+            d.sent = answer.html.clone()
+            d.version = version.clone()
+        })
+    }
+    .Ok(answer)
+}
+
+priv fn live_answer(text: str) -> (LiveAnswer, str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let answer = LiveAnswer {
+        value: if root.str_or("type", "")? == "undefined" { "" } else { live_raw(root, "value")? },
+        error: root.opt_str("error")? ?? "",
+        html: root.opt_str("html")? ?? "",
+        navigate: root.opt_str("navigate")? ?? "",
+    }
+    if root.opt_field("requests")? is .Some(list) {
+        let requests = list
+        while requests.next_elem()? is .Some(one) {
+            answer.requests.push(LiveRequest { id: "${one.field("id")?.as_u64()?}", url: one.field("url")?.as_str()? })
+        }
+    }
+    (answer, live_raw(root, "version")?)
+}
+
+/// The JSON text of one field, "null" when it is absent.
+priv fn live_raw(root: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match root.get_field(key)? {
+        .Some(field) => std.text.from_utf8_lossy(field.raw()?),
+        .None => "null",
+    }
+}

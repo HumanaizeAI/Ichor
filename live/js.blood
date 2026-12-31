@@ -1,29 +1,35 @@
 namespace ichor
 
-pub extern service V8 {
+/// `page` is a std.hot handle. live/session.inc locks each session, so any thread may call it.
+pub shareable extern service V8 {
     fn run(web: [u8], url: [u8], expression: [u8], page: u64, timeout_ms: u64) -> i32 = "ichor_v8_run"
+    fn session_open(web: [u8], url: [u8], page: u64, timeout_ms: u64) -> i32 = "ichor_v8_session_open"
+    fn session_call(page: u64, command: [u8], timeout_ms: u64) -> i32 = "ichor_v8_session_call"
+    fn session_close(page: u64) = "ichor_v8_session_close"
 }
 
 /// Runs the inline scripts of a trusted page, then `expression` when it is not empty.
 /// Returns the updated HTML, or the expression's result as text.
 pub fn run_live(source: str, url: str, expression: str, timeout_ms: u64) -> Result<str, str> needs { V8 } {
-    // One serializer pass gives every page an <html>, <head> and <body>.
-    let full = render(source, url, "html") catch { e => return .Err("HTML parse failed: $e") }
-    let tree = html.parse(full) catch { e => return .Err("HTML parse failed: $e") }
-    let dom = LiveDom {}
-    dom.add(.Document, "", "")
-    dom.import(tree, 0)
-    let page = std.hot.box_new<LiveDom>(move dom)
+    let tree = parse_html(source) catch { e => return .Err("HTML parse failed: $e") }
+    let page = std.hot.box_new<LiveDom>(LiveDom.from_page(move tree))
     let status = V8.run(
         std.bytes.of_str(LIVE_WEB_JS), std.bytes.of_str(url), std.bytes.of_str(expression), page, timeout_ms,
     )
     let after = std.hot.box_into_inner<LiveDom>(page)
+    if status != 0 { return .Err(live_error(status, after.result, timeout_ms)) }
+    .Ok(if expression.is_empty() { "<!DOCTYPE html>\n${after.html(0, false)}" } else { after.result })
+}
+
+/// Explains a nonzero status from V8. `reason` is the text of what a script threw.
+priv fn live_error(status: i32, reason: str, timeout_ms: u64) -> str {
     match status {
-        0 => .Ok(if expression.is_empty() { "<!DOCTYPE html>\n${after.html(0, false)}" } else { after.result }),
-        1 => .Err("page script failed: ${after.result}"),
-        2 => .Err("page scripts exceeded the $timeout_ms ms limit"),
-        3 => .Err("page scripts ran out of memory"),
-        _ => .Err("could not start the JavaScript engine"),
+        1 => "page script failed: $reason",
+        2 => "page scripts exceeded the $timeout_ms ms limit",
+        3 => "page scripts ran out of memory",
+        5 => "the page session is closed",
+        6 => "too many pages with scripts are open",
+        _ => "could not start the JavaScript engine",
     }
 }
 
@@ -38,16 +44,16 @@ pub fn live_dom(page: u64, op: [u8], a: u32, b: u32, c: u32, s: [u8], t: [u8], m
     let first = s.to_str() catch { std.Malformed { .. } => return 0 }
     let second = t.to_str() catch { std.Malformed { .. } => return 0 }
     let (kind, number) = std.hot.try_with_box_mut<LiveDom, (i32, i64)>(page, |mut d| {
-        match d.call(name, a.to_u64(), b.to_u64(), c.to_u64(), first, second) {
+        match move d.call(name, a.to_u64(), b.to_u64(), c.to_u64(), first, second) {
             .Null => (0, 0),
             .Node(id) => (1, id.to_i64()),
             .Text(text) => {
-                d.reply = text.clone()
-                (2, text.len().to_i64())
+                d.reply = text
+                (2, d.reply.len().to_i64())
             },
             .Fail(reason) => {
-                d.reply = reason.clone()
-                (3, reason.len().to_i64())
+                d.reply = reason
+                (3, d.reply.len().to_i64())
             },
         }
     }) ?? (0, 0)
@@ -57,11 +63,8 @@ pub fn live_dom(page: u64, op: [u8], a: u32, b: u32, c: u32, s: [u8], t: [u8], m
 
 @export("ichor_live_reply")
 pub fn live_reply(page: u64, mut out: [u8]) {
-    let _ = std.hot.try_with_box<LiveDom, bool>(page, |d| {
-        let bytes = std.bytes.of_str(d.reply)
-        for i in 0..std.num.min(bytes.len(), out.len()) { out[i] = bytes[i] }
-        true
-    })
+    let text = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| std.mem.take(mut d.reply)) ?? ""
+    let _ = std.slice.copy_bytes(mut out, text)
 }
 
 @export("ichor_live_result")

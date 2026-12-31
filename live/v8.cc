@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -20,6 +21,15 @@ int32_t ichor_live_dom(uint64_t page, const uint8_t* op, size_t op_len, uint32_t
 void ichor_live_reply(uint64_t page, uint8_t* out, size_t cap);
 void ichor_live_result(uint64_t page, const uint8_t* text, size_t len);
 }
+
+#ifndef ICHOR_V8_BUILD
+#define ICHOR_V8_BUILD "shared"
+#endif
+#define ICHOR_TEXT_(x) #x
+#define ICHOR_TEXT(x) ICHOR_TEXT_(x)
+// Lets tests/live.py tell which V8 a binary was built with.
+extern "C" __attribute__((used)) const char ichor_v8_build[] =
+    "ichor-v8-build: " ICHOR_V8_BUILD " " ICHOR_TEXT(V8_MAJOR_VERSION) "." ICHOR_TEXT(V8_MINOR_VERSION);
 
 namespace {
 
@@ -47,10 +57,43 @@ v8::MaybeLocal<v8::String> Str(v8::Isolate* iso, const char* s, size_t len) {
   return v8::String::NewFromUtf8(iso, s, v8::NewStringType::kNormal, static_cast<int>(len));
 }
 
+// A JavaScript value as UTF-8. Scripts make over 100,000 DOM calls on a large page, and
+// most pass short or empty strings, so those are written to the stack.
+class Utf8 {
+ public:
+  Utf8(v8::Isolate* iso, v8::Local<v8::Value> value) {
+#if V8_MAJOR_VERSION >= 14
+    if (value->IsString()) {
+      auto text = value.As<v8::String>();
+      size_t units = static_cast<size_t>(text->Length());
+      if (units * 3 <= sizeof small_) {  // UTF-8 needs at most 3 bytes per UTF-16 unit.
+        data_ = small_;
+        if (units != 0) {
+          len_ = text->WriteUtf8V2(iso, small_, sizeof small_, v8::String::WriteFlags::kReplaceInvalidUtf8);
+        }
+        return;
+      }
+    }
+#endif
+    large_.emplace(iso, value);
+    data_ = **large_;
+    len_ = static_cast<size_t>(large_->length());
+  }
+  bool ok() const { return data_ != nullptr; }  // False if conversion threw or was terminated.
+  const uint8_t* data() const { return Bytes(data_); }
+  size_t len() const { return len_; }
+
+ private:
+  char small_[192];
+  const char* data_ = nullptr;
+  size_t len_ = 0;
+  std::optional<v8::String::Utf8Value> large_;
+};
+
 void StartV8() {
   // V8 allows one initialization per process, so the platform lives until exit.
   static v8::Platform* platform = [] {
-    // TurboFan in V8 14.6 drops the interrupt check from loops that call some C++ built-ins,
+    // TurboFan in V8 14.6 and 15.8 drops the interrupt check from loops that call some C++ built-ins,
     // such as `while (true) new Array(1000).fill(1)`. Such a loop would ignore its deadline.
     v8::V8::SetFlagsFromString("--no-turbofan");
     v8::Platform* p = v8::platform::NewDefaultPlatform(1).release();
@@ -69,18 +112,27 @@ void Dom(const Args& info) {
   for (int i = 0; i < 3; i++) {
     if (!info[i + 1]->Uint32Value(context).To(&id[i])) return;
   }
-  v8::String::Utf8Value op(iso, info[0]), s(iso, info[4]), t(iso, info[5]);
-  if (!*op || !*s || !*t) return;  // Conversion threw or was terminated.
+  Utf8 op(iso, info[0]), s(iso, info[4]), t(iso, info[5]);
+  if (!op.ok() || !s.ok() || !t.ok()) return;
   uint64_t page = HostOf(iso)->page;
   int64_t value = 0;
-  int32_t kind = ichor_live_dom(page, Bytes(*op), op.length(), id[0], id[1], id[2], Bytes(*s),
-                                s.length(), Bytes(*t), t.length(), &value);
+  int32_t kind = ichor_live_dom(page, op.data(), op.len(), id[0], id[1], id[2], s.data(), s.len(),
+                                t.data(), t.len(), &value);
   if (kind == 0) return info.GetReturnValue().SetNull();
-  if (kind == 1) return info.GetReturnValue().Set(static_cast<double>(value));
-  std::string reply(static_cast<size_t>(value), '\0');
-  ichor_live_reply(page, reinterpret_cast<uint8_t*>(reply.data()), reply.size());
+  if (kind == 1) {
+    // A small integer needs no allocation.
+    if (value >= 0 && value <= INT32_MAX) return info.GetReturnValue().Set(static_cast<int32_t>(value));
+    return info.GetReturnValue().Set(static_cast<double>(value));
+  }
+  size_t len = static_cast<size_t>(value);
+  if (kind == 2 && len == 0) return info.GetReturnValue().SetEmptyString();
+  char small[256];
+  std::string large;
+  if (len > sizeof small) large.resize(len);
+  char* reply = len > sizeof small ? large.data() : small;
+  ichor_live_reply(page, reinterpret_cast<uint8_t*>(reply), len);
   v8::Local<v8::String> text;
-  if (!Str(iso, reply.data(), reply.size()).ToLocal(&text)) return;
+  if (!Str(iso, reply, len).ToLocal(&text)) return;
   if (kind == 3) {
     iso->ThrowException(v8::Exception::Error(text));
   } else {

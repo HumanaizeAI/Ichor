@@ -1,0 +1,41 @@
+namespace ichor
+
+priv const RESOURCE_TIMEOUT: u64 = 10
+
+/// The absolute URL of a script or data file that `base` may load, without its fragment.
+/// Both must share one literal loopback HTTP origin. A name such as localhost is refused, because DNS decides where it goes.
+priv fn resource_url(base: str, target: str) -> Result<str, str> {
+    let page = std.url.parse(base) catch { std.Malformed { .. } => return .Err(INVALID_URL) }
+    if page.scheme != "http" || (page.host != "127.0.0.1" && page.host != "[::1]") || !page.userinfo.is_empty() {
+        return .Err("page resources need a trusted loopback HTTP origin")
+    }
+    let url = std.url.Url.resolve(page, target) catch { std.Malformed { .. } => return .Err(INVALID_URL) }
+    if url.scheme != page.scheme || url.host != page.host || url.port != page.port || !url.userinfo.is_empty() {
+        return .Err("cross-origin resource blocked")
+    }
+    let href = url.href()
+    let end = href.find("#") catch { NotFound => href.len() }
+    .Ok(href[0..end].clone())
+}
+
+/// One GET without cookies. A redirect is an error, so the checked origin is the only one contacted.
+priv fn read_resource(s: Session, url: str) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+    let response = send(s, url, .None)?
+    if http.is_redirect(response.status) { return .Err("resource redirect blocked") }
+    if !response.is_ok() { return .Err("HTTP status ${response.status}") }
+    if !is_decoded(response) { return .Err("unsupported content encoding") }
+    let text = std.text.from_utf8_slice(response.bytes()) catch { std.Malformed { .. } => return .Err("resource is not valid UTF-8") }
+    .Ok(if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text })
+}
+
+/// Loads a same-origin resource for a page whose scripts the user trusts.
+/// Only live/resource.blood calls it, so the normal build never does.
+/// `allow_private` must be the user's --allow-private-network flag. Even when set, only `base`'s loopback origin is contacted.
+priv fn load_resource(base: str, target: str, allow_private: bool) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let url = resource_url(base, target)?
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
+    provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
+        read_resource(Session { user_agent: "ichor/0.1.0", began: std.sys.Clock.now(), timeout: RESOURCE_TIMEOUT }, url)
+    }
+}

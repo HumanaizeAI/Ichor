@@ -7,9 +7,28 @@ priv const RENDER_MAX_PIXELS: u64 = 32_000_000
 /// Overlapping boxes can repaint one pixel many times, so total painted area is bounded too.
 priv const RENDER_MAX_PAINT: f64 = 4_000_000_000.0
 
+/// A laid-out page and the color behind it. Screenshots paint it, and live/geometry.blood reads its boxes.
+priv struct LaidOut { l: Layout, backdrop: svg.Rgba8 }
+
 /// Renders `source` in a `width` by `height` viewport and returns that viewport as a PNG.
 /// Inline and embedded styles apply. Scripts, linked style sheets and remote images are not loaded.
 pub fn screenshot(source: str, width: u64, height: u64) -> Result<Vec<u8>, str> {
+    let LaidOut { l, backdrop } = page_layout(source, width, height)?
+    let canvas = svg.canvas_try_new(width, height) catch { e => return .Err(svg.error_message(e)) }
+    svg.canvas_clear(mut canvas, svg.pack_premul(svg.rgba(255, 255, 255, 255), 1.0))
+    let painter = Painter { canvas, scratch: svg.raster_scratch_new(width, height), path: svg.path_buf_new(256), glyphs: text.font.Scratch.new() }
+    painter.rect(0.0, 0.0, l.view.width, l.view.height, 0.0, backdrop, 1.0)
+    for item in l.items {
+        painter.item(l, item)
+        if painter.area > RENDER_MAX_PAINT { return .Err("page is too complex to paint") }
+    }
+    let surface = svg.canvas_into_surface(move painter.canvas)
+    let shot = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move surface.pixels }
+    let png = image.png_encode(shot) catch { _ => return .Err("PNG encoding failed") }
+    .Ok(png)
+}
+
+priv fn page_layout(source: str, width: u64, height: u64) -> Result<LaidOut, str> {
     if width == 0 || height == 0 || width > RENDER_MAX_SIDE || height > RENDER_MAX_SIDE || width * height > RENDER_MAX_PIXELS {
         return .Err("screenshot size must be 1 to $RENDER_MAX_SIDE pixels per side and at most $RENDER_MAX_PIXELS pixels")
     }
@@ -50,19 +69,7 @@ pub fn screenshot(source: str, width: u64, height: u64) -> Result<Vec<u8>, str> 
     let _ = l.flow(0, inset, inset, std.f64.max(view.width - 2.0 * inset, 0.0), view.height, false)
     l.place_pending(0, 0.0, 0.0, view.width, view.height)
     if l.stopped() { return .Err("page layout is too complex to render") }
-
-    let canvas = svg.canvas_try_new(width, height) catch { e => return .Err(svg.error_message(e)) }
-    svg.canvas_clear(mut canvas, svg.pack_premul(svg.rgba(255, 255, 255, 255), 1.0))
-    let painter = Painter { canvas, scratch: svg.raster_scratch_new(width, height), path: svg.path_buf_new(256), glyphs: text.font.Scratch.new() }
-    painter.rect(0.0, 0.0, view.width, view.height, 0.0, backdrop, 1.0)
-    for item in l.items {
-        painter.item(l, item)
-        if painter.area > RENDER_MAX_PAINT { return .Err("page is too complex to paint") }
-    }
-    let surface = svg.canvas_into_surface(move painter.canvas)
-    let shot = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move surface.pixels }
-    let png = image.png_encode(shot) catch { _ => return .Err("PNG encoding failed") }
-    .Ok(png)
+    .Ok(LaidOut { l, backdrop })
 }
 
 /// Writes out the <html> and <body> tags that a page may leave to the parser.
@@ -309,6 +316,7 @@ fn Painter.item(mut p: Painter, l: Layout, item: Item) {
             p.fill(.EvenOdd, s.color, s.alpha)
         },
         .Picture(id) => p.picture(l, s, item, id),
+        .Edge | .Slot => return,
     }
 }
 
