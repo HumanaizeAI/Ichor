@@ -91,6 +91,9 @@ priv struct CdpView {
     bytes: u64
     /// Whether the page runs scripts.
     live: bool
+    /// The `news` of the page's session, and whether it has reached `load`.
+    news: u64 = 0
+    loaded: bool = true
 }
 
 priv fn cdp_fail(message: str) -> Result<str, CdpError> { .Err(CdpError { code: -32000, message: message.clone() }) }
@@ -137,7 +140,7 @@ priv fn cdp_admits(filter: std.json.Value, kind: str) -> bool {
 priv fn cdp_view(id: str, context: str, doc: BrowserDoc) -> CdpView {
     CdpView {
         id: id.clone(), context: context.clone(), url: doc.url.clone(), kind: if doc.sent.is_empty() { doc.kind.clone() } else { doc.sent.clone() },
-        title: doc.title.clone(), loader: doc.loader.clone(), status: doc.status, bytes: doc.bytes, live: doc.live != 0,
+        title: doc.title.clone(), loader: doc.loader.clone(), status: doc.status, bytes: doc.bytes, live: doc.live != 0, news: doc.news, loaded: doc.loaded,
     }
 }
 
@@ -352,15 +355,18 @@ priv fn cdp_message(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     let .Some(id) = number else { return ["{\"error\":{\"code\":-32600,\"message\":\"message needs an integer id\"}}"] }
     let session = cdp_text(message, "sessionId")
     let method = cdp_text(message, "method")
-    let params: std.json.Value = message.get("params") catch { NotFound => .Null }
     c.message = id
     c.silent = false
     let result: Result<str, CdpError> = if method.is_empty() {
         .Err(CdpError { code: -32600, message: "message needs a method" })
-    } else if !params.is_object() && !params.is_null() {
+    } else if message.get_view("params") is .Some(p) && !p.is_object() && !p.is_null() {
         cdp_invalid("params must be an object")
     } else if c.sessions.find_index(|s| s.id == session) is .Some(at) {
-        cdp_command(store, mut c, at, method, params)
+        if message.get_view("params") is .Some(params) {
+            cdp_command(store, mut c, at, method, params)
+        } else {
+            cdp_command(store, mut c, at, method, .Null)
+        }
     } else {
         .Err(CdpError { code: -32001, message: "Session with given id not found." })
     }

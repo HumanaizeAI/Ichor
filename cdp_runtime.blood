@@ -90,6 +90,11 @@ priv fn cdp_drain(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at
     let s = c.sessions[at].clone()
     if !s.runtime && !s.loading && s.bindings.is_empty() && s.pauses is .None { return true }
     let .Some(v) = cdp_look(store, tab) else { return true }
+    if v.news == 0 && v.loaded {
+        c.sessions[at].told_page = v.loader.clone()
+        c.sessions[at].told = 0
+        return true
+    }
     let context: u64 = 0
     for id in s.contexts { if !s.isolated.contains(id) { context = id } }
     let command = "{\"op\":\"events\",\"session\":\"${s.id}\",\"prefix\":\"${v.loader}.\",\"frame\":\"$tab\",\"context\":$context,\"console\":${s.runtime},\"replay\":${s.told_page.is_empty()}}"

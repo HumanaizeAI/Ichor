@@ -195,6 +195,11 @@ class Watchdog {
     if (thread_.joinable()) thread_.join();
   }
 
+  // Starts the background thread ahead of the first Arm() so opening a session never spawns a thread.
+  void Start() {
+    if (!thread_.joinable()) thread_ = std::thread([this] { Watch(); });
+  }
+
   // Starts the limits of one call. The caller has entered the isolate and calls Disarm before it leaves.
   void Arm(uint64_t ms) {
     out_of_memory_ = false;
@@ -278,14 +283,8 @@ struct Text {
 // The static build starts each isolate from a snapshot made by scripts/compile-web.cc. It holds
 // the Web APIs only: no page, native callback or clock. The caller passes the digest of the source
 // it expects, so a stale snapshot fails instead of running.
-bool LoadWeb(v8::Isolate::CreateParams& params, Text digest, bool session) {
-  static const v8::StartupData eval_blob{reinterpret_cast<const char*>(eval_code), sizeof eval_code};
-  static const v8::StartupData session_blob{reinterpret_cast<const char*>(session_code), sizeof session_code};
-  if (std::string_view(reinterpret_cast<const char*>(digest.data), digest.len) !=
-      (session ? session_code_sha : eval_code_sha)) return false;
-  params.snapshot_blob = session ? &session_blob : &eval_blob;
-  return true;
-}
+const v8::StartupData eval_blob{reinterpret_cast<const char*>(eval_code), sizeof eval_code};
+const v8::StartupData session_blob{reinterpret_cast<const char*>(session_code), sizeof session_code};
 #endif
 
 }  // namespace
@@ -352,7 +351,8 @@ extern "C" int32_t ichor_v8_run(const uint8_t* web, size_t web_len, const uint8_
   params.array_buffer_allocator = buffers.get();
   params.constraints.ConfigureDefaultsFromHeapSize(0, kHeapBytes);
 #ifdef ICHOR_WEB_CODE
-  if (!LoadWeb(params, {web, web_len}, false)) return kFailed;
+  if (std::string_view(reinterpret_cast<const char*>(web), web_len) != eval_code_sha) return kFailed;
+  params.snapshot_blob = &eval_blob;
 #endif
   v8::Isolate* iso = v8::Isolate::New(params);
   if (iso == nullptr) return kFailed;

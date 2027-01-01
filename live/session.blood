@@ -75,7 +75,7 @@ priv fn live_text(page: u64) -> str {
 /// Runs a command, then answers the page's requests until it makes no more.
 priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit: u64) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? ""
+    let base = ""
     let waiting: Vec<LiveRequest> = []
     let next = command.clone()
     let answered = 0u64
@@ -90,20 +90,18 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
             if !failed.is_empty() { return .Err(failed) }
             // The DOM already lives in Blood. Serialize only the final version,
             // without copying it to JavaScript and parsing it back out of JSON.
-            let html = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| {
+            let (html, cookies) = std.hot.try_with_box_mut<LiveDom, (str, Vec<str>)>(page, |mut d| {
                 if d.version != reply.version {
                     d.sent = "<!DOCTYPE html>\n${d.html(0, false)}"
                     d.version = reply.version.clone()
                 }
-                d.sent.clone()
-            }) ?? ""
-            let cookies = std.hot.try_with_box_mut<LiveDom, Vec<str>>(page, |mut d| {
                 let texts: Vec<str> = []
                 for write in std.mem.take(mut d.wrote) { texts.push(write.1.clone()) }
-                texts
-            }) ?? []
-            return .Ok(LiveUpdate { handle: page, cookies, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news, scroll: reply.scroll })
+                (d.sent.clone(), texts)
+            }) ?? ("", [])
+            return .Ok(LiveUpdate { handle: page, cookies, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news, loaded: reply.loaded, scroll: reply.scroll })
         }
+        if answered == 0 { base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? "" }
         let request = waiting[answered].clone()
         answered += 1
         let loaded: Result<str, str> = if answered > LIVE_STEP_REQUESTS {
@@ -143,6 +141,7 @@ priv struct LiveAnswer {
     waiting: bool = false
     timer: Option<u64> = .None
     news: u64 = 0
+    loaded: bool = true
     scroll: ScrollOffset = ScrollOffset {}
     requests: Vec<LiveRequest> = []
 }
@@ -168,6 +167,7 @@ priv fn live_answer(text: str) -> LiveAnswer fails { std.json.Bad } {
         waiting: live_raw(root, "waiting")? == "true",
     }
     answer.news = std.num.parse_u64(live_raw(root, "news")?) ?? 0
+    answer.loaded = live_raw(root, "loaded")? != "false"
     if root.opt_field("scrolled")? is .Some(pos) {
         answer.scroll = ScrollOffset { x: pos.field("x")?.as_u64()?, y: pos.field("y")?.as_u64()? }
     }

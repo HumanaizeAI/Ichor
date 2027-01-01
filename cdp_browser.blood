@@ -42,6 +42,7 @@ pub struct LiveUpdate {
     waiting: bool = false
     timer: Option<u64> = .None
     news: u64 = 0
+    loaded: bool = true
     scroll: ScrollOffset = ScrollOffset {}
     /// The `document.cookie` writes that the caller has to commit, see `script_cookies`.
     cookies: Vec<str> = []
@@ -79,6 +80,8 @@ priv struct BrowserDoc {
     live: u64 = 0
     /// The `news` of the session's last reply.
     news: u64 = 0
+    /// Whether the session has already reached its `load` event.
+    loaded: bool = true
     scroll: ScrollOffset = ScrollOffset {}
     /// The HTML that the session last reported.
     reported: str = ""
@@ -166,11 +169,16 @@ priv fn browser_doc(page: Page, loader: str, scripted: bool = false) -> Result<B
     if !markup && !kind.starts_with("text/") && !kind.contains("json") && !kind.contains("javascript") {
         return .Err("page is not text")
     }
-    let source = if scripted && (kind.is_empty() || kind.contains("html")) { BROWSER_BLANK.clone() } else { match decode(page.body, page.content_type) {
-        .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
-        .Err(reason) => return .Err(reason.clone()),
-    } }
-    let (output, tree, title) = browser_parse(source, page.url)?
+    let (output, tree, title) = if scripted && (kind.is_empty() || kind.contains("html")) {
+        let tree = html.parse(BROWSER_BLANK) catch { e => return .Err("HTML parse failed: $e") }
+        (BROWSER_BLANK.clone(), move tree, "")
+    } else {
+        let source = match decode(page.body, page.content_type) {
+            .Ok(text) => if markup { text.clone() } else { "<pre>${escaped(text)}</pre>" },
+            .Err(reason) => return .Err(reason.clone()),
+        }
+        browser_parse(source, page.url)?
+    }
     .Ok(BrowserDoc {
         url: page.url.clone(), kind: if kind.is_empty() { "text/html" } else { kind }, sent: page.content_type.clone(), title, status: page.status, bytes: page.body.len(), body: if page.status == 0 { [] } else { page.body.clone() }, html: output, tree, loader: loader.clone(),
     })
@@ -245,8 +253,9 @@ test "scripts are trusted only on the exact origin" {
 /// Takes over the HTML that a script session reports. Changed documents get new node ids.
 priv fn browser_refresh(mut doc: BrowserDoc, reported: str) -> Result<(), str> {
     if reported == doc.reported { return .Ok(()) }
-    let (output, tree, title) = browser_parse(reported, doc.url)?
-    doc.html = output
+    let tree = html.parse(reported) catch { e => return .Err("HTML parse failed: $e") }
+    let title = std.text.join(std.text.split_whitespace((tree.title() ?? "").to_owned()), " ")
+    doc.html = reported.clone()
     doc.tree = move tree
     doc.title = title
     doc.reported = reported.clone()
@@ -267,6 +276,7 @@ priv fn browser_start(move doc: BrowserDoc, page: Page, policy: BrowserPolicy, j
     doc.wrote = update.cookies.clone()
     doc.live = update.handle
     doc.news = update.news
+    doc.loaded = update.loaded
     doc.scroll = update.scroll
     if browser_refresh(mut doc, update.html) is .Err(reason) {
         browser_forget(move doc)
@@ -297,6 +307,7 @@ priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar:
     let stepped = live_step_with(doc.live, "", doc.url, command, allow_private, jar)
     if stepped is .Ok(update) {
         doc.news = std.num.max(doc.news, update.news)
+        doc.loaded = doc.loaded || update.loaded
         doc.scroll = update.scroll
         for text in update.cookies { doc.wrote.push(text.clone()) }
     }
@@ -323,7 +334,7 @@ priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar:
 priv fn browser_run_in(store: view std.sync.Mutex<BrowserState>, mut doc: BrowserDoc, command: str, allow_private: bool) -> Option<Result<BrowserRun, str>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let ran = browser_run(mut doc, command, allow_private, browser_view(store, doc.context, doc.url))
-    browser_wrote(store, doc.context, doc.url, std.mem.take(mut doc.wrote), wall_seconds())
+    if !doc.wrote.is_empty() { browser_wrote(store, doc.context, doc.url, std.mem.take(mut doc.wrote), wall_seconds()) }
     ran
 }
 
@@ -467,6 +478,9 @@ priv fn browser_read<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read
                         s.tabs[i].view = cdp_view(tab, s.tabs[i].view.context, back)
                         let at = s.tabs[i].at
                         s.tabs[i].history[at].title = back.title.clone()
+                    } else {
+                        s.tabs[i].view.news = back.news
+                        s.tabs[i].view.loaded = back.loaded
                     }
                     s.tabs[i].doc = .Some(move back)
                 }

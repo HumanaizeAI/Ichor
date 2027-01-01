@@ -96,6 +96,7 @@ priv fn cookie_header(c: Cookies, url: std.url.Url, now: i64) -> Option<str> {
 /// A copy that holds only the cookies of the host of `url`, for the scripts of that page.
 priv fn cookie_view(c: Cookies, url: str) -> Cookies {
     let view = Cookies { key: c.key }
+    if c.hosts.is_empty() { return view }
     let parsed = std.url.parse(url) catch { std.Malformed { .. } => return view }
     if host_index(c, parsed.host) is .Some(at) { view.hosts.push(c.hosts[at].clone()) }
     view

@@ -39,6 +39,8 @@ pub struct LiveDom {
     // The cookies that scripts see, and their accepted writes as (cookie, text). See cookies.blood.
     jar: Option<Cookies> = .None
     wrote: Vec<(str, str)> = []
+    // Bit 0: svg/math, bit 1: on* attr, bit 2: script, bit 3: autofocus attr.
+    flags: u64 = 0
 }
 
 pub enum LiveReply { Null, Node(u64), Text(str), Fail(str) }
@@ -98,6 +100,7 @@ pub fn LiveDom.from_page(move tree: HtmlTree) -> LiveDom {
     for node in move nodes {
         let HtmlNode { kind, tag, text, attrs, parent, first, last, prev, next, .. } = move node
         if kind is .Svg | .MathMl {
+            d.flags = d.flags | 1
             // Scripts look names up in lowercase, and innerHTML has no other case either.
             tag = std.text.ascii_lower_str(tag)
             for i in 0..attrs.len() { attrs[i].name = std.text.ascii_lower_str(attrs[i].name) }
@@ -105,8 +108,13 @@ pub fn LiveDom.from_page(move tree: HtmlTree) -> LiveDom {
         let id = d.nodes.len()
         if kind == .Comment { comments.push(id) }
         if kind == .Html && tag == "template" && first != 0 { templates.push(id) }
+        if kind == .Html && tag == "script" { d.flags = d.flags | 4 }
         d.bytes += tag.len() + text.len()
-        for attr in attrs { d.bytes += attr.name.len() + attr.value.len() }
+        for attr in attrs {
+            d.bytes += attr.name.len() + attr.value.len()
+            if attr.name.len() >= 2 && std.text.eq_ignore_ascii_case(attr.name[0..2], "on") { d.flags = d.flags | 2 }
+            if std.text.eq_ignore_ascii_case(attr.name, "autofocus") { d.flags = d.flags | 8 }
+        }
         d.nodes.push(LiveNode {
             kind: match kind { .Document => .Document, .Text => .Text, .Comment => .Comment, _ => .Element },
             tag, text, attrs,
@@ -453,6 +461,7 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
     match op {
         "cookie" => .Text(d.cookie(std.num.parse_i64(s) ?? 0)),
         "setCookie" => { d.set_cookie(s, std.num.parse_i64(t) ?? 0); .Null },
+        "flags" => .Node(d.flags),
         "element" => .Node(d.add(.Element, s, "")),
         "text" => .Node(d.add(.Text, "", s)),
         "comment" => .Node(d.add(.Comment, "", s)),

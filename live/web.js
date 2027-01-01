@@ -11,10 +11,13 @@ const wrappers = []; // By index.
 const started = new Set(); // Scripts that ran, or that innerHTML created and so never run.
 const CHANGES = { __proto__: null, insert: true, remove: true, setText: true, setData: true, setAttr: true, removeAttr: true };
 let version = 0; // Counts changes to the page.
+let anyListeners = false, hasOnAttr = false, hasScript = true, hasAutofocus = true;
 let record = null; // live/observers.js sets this while a page observes changes.
 let onChange = null; // range.js moves live ranges: returns what to do once the change worked.
 const call = (op, a = 0, b = 0, c = NONE, s = '', t = '') => {
   let done = null;
+  if (op === 'setAttr' && /^on/i.test(s)) anyListeners = true;
+  else if (op === 'parse') anyListeners = true;
   if (CHANGES[op]) {
     version++;
     done = onChange?.(op, a, b, c);
@@ -125,6 +128,7 @@ class EventTarget {
     if (!listeners.has(this)) listeners.set(this, []);
     const list = listeners.get(this);
     if (list.some(l => l.type === `${type}` && l.callback === callback && l.capture === capture)) return;
+    anyListeners = true;
     // Wheel listeners on the window, document or body are passive unless a listener asks otherwise.
     const rootWheel = `${type}` === 'wheel' && (this === window || this === document || this === document.documentElement || this === document.body);
     const passive = o.passive === undefined ? rootWheel : !!o.passive;
@@ -148,6 +152,13 @@ class EventTarget {
   }
   dispatchEvent(event) {
     if (!(event instanceof Event)) throw new TypeError('dispatchEvent needs an Event');
+    if (!anyListeners && !hasOnAttr && (this instanceof Node || (this === window && typeof window['on' + event.type] !== 'function'))) {
+      event.target = this;
+      event.currentTarget = null;
+      event.eventPhase = 0;
+      event.cancelBubble = event.stopped = false;
+      return !event.defaultPrevented;
+    }
     const path = [this], related = event.relatedTarget;
     if (this instanceof Node) {
       const { composed } = event;
@@ -234,6 +245,7 @@ const defineHandlers = Type => {
         return handler;
       },
       set(value) {
+        if (typeof value === 'function') anyListeners = true;
         if (!handlers.has(this)) handlers.set(this, new Map());
         handlers.get(this).set(name, typeof value === 'function' ? value : null);
       },
@@ -529,6 +541,9 @@ class Node extends EventTarget {
   get firstElementChild() { return wrap(elementFrom(call('first', this.#id), 'next')); }
   get lastElementChild() { return wrap(elementFrom(call('last', this.#id), 'prev')); }
   querySelector(selector) {
+    if (typeof selector === 'string' && /^#[A-Za-z_][A-Za-z0-9_-]*$/.test(selector)) {
+      return wrap(withText('byId', this.#id, selector.slice(1)));
+    }
     const list = parseSelector(selector);
     if (list.length === 1) {
       const steps = list[0], { tag, name, tests, id } = steps.at(-1);
@@ -1458,6 +1473,19 @@ const asResult = value => {
   return JSON.stringify(value) ?? 'null';
 };
 
+let savedInstallModules;
+const bindPage = url => {
+  pageUrl = url;
+  documentUrl = url || 'about:blank';
+  born = globals.performance.timeOrigin = Date.now();
+  const flags = call('flags');
+  foreign = !!(flags & 1);
+  hasOnAttr = !!(flags & 2);
+  hasScript = !!(flags & 4);
+  hasAutofocus = !!(flags & 8);
+  for (const init of pageInitializers) init(savedInstallModules);
+};
+
 // The session build supplies the command handler here.
 let dispatch;
 //! live/session.js
@@ -1468,12 +1496,9 @@ return (nativeDom, run, drain, onReject, clone, bytes, url, expression, installM
   microtasks = drain;
   cloneValue = clone;
   cryptoBytes = bytes;
-  pageUrl = url;
-  documentUrl = url || 'about:blank';
+  savedInstallModules = installModules;
   onReject(rejectedPromise);
-  born = globals.performance.timeOrigin = Date.now();
-  foreign = firstIn(0, 'svg', '') !== null || firstIn(0, 'math', '') !== null;
-  for (const init of pageInitializers) init(installModules);
+  if (url !== '' || !dispatch) bindPage(url);
   return dispatch ?? evaluate(expression);
 };
 

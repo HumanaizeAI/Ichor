@@ -133,6 +133,7 @@ loadModule = (element, queue) => {
   prepareModule(element).then(ready, () => ready(null));
 };
 function prepare() {
+  if (!hasScript) return;
   for (const element of elementsIn(0, 'script')) {
     if (isModule(element)) {
       if (!started.has(idOf(element))) {
@@ -167,7 +168,7 @@ function advance() {
     readyState = 'complete';
     window.dispatchEvent(new Event('load'));
     settle();
-    if (active === null) document.querySelector('[autofocus]')?.focus();
+    if (active === null && hasAutofocus) document.querySelector('[autofocus]')?.focus();
   }
 }
 
@@ -306,9 +307,19 @@ function edit(text, inputType, before = 0, after = 0) {
 
 const ownerOf = e => e.hasAttribute('form') ? document.getElementById(e.getAttribute('form')) : e.closest('form');
 const isSubmit = e => e.localName === 'button' ? !/^(button|reset)$/i.test(e.type) : e.localName === 'input' && /^(submit|image)$/i.test(e.type);
+const FORM_TAGS = { __proto__: null, button: true, fieldset: true, input: true, select: true, textarea: true };
+function formControls(form) {
+  const out = [];
+  for (const id of idsIn(0)) {
+    if (!FORM_TAGS[tagOf(id)]) continue;
+    const e = wrap(id);
+    if (ownerOf(e) === form) out.push(e);
+  }
+  return out;
+}
 class HTMLFormElement extends HTMLElement {
   get elements() {
-    const list = listOf([...document.querySelectorAll('button, fieldset, input, select, textarea')].filter(e => ownerOf(e) === this));
+    const list = listOf(formControls(this));
     for (const e of list) for (const key of [e.id, e.name]) if (key && !(key in list)) Object.defineProperty(list, key, { value: e });
     return list;
   }
@@ -963,14 +974,18 @@ function runTimers() {
   const end = Date.now() + TIMER_BUDGET_MS;
   while (Date.now() < end && nextTimer(realTime()));
 }
-dispatch = text => {
+dispatch = (text, url) => {
+  if (url !== undefined) bindPage(url);
   const command = JSON.parse(text);
   if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, scrolled, requests: [], timer: null });
   if (command.op !== 'response') trimConsole();
   // A response continues the command that asked for it, so its result stays in the reply.
   if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; awaited = null; }
-  for (const side of ['width', 'height']) if (command[side] > 0) view[side] = command[side];
-  mediaChanged();
+  let resized = false;
+  for (const side of ['width', 'height']) {
+    if (command[side] > 0 && command[side] !== view[side]) { view[side] = command[side]; resized = true; }
+  }
+  if (resized) mediaChanged();
   clock = Math.max(clock, realTime());
   try {
     if (!commands[command.op]) throw new Error('unknown command');
