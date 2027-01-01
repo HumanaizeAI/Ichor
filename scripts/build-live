@@ -310,6 +310,10 @@ def assemble(target, home, tests=False):
             session = replace_once(session, "//! live/cdp.js", (ROOT / "live/cdp.js").read_text(encoding="utf-8"), "live/session.js")
         elif "cdp.js" in present:
             print("build-live: live/cdp.js is not used, live/session.js has no //! live/cdp.js line", file=sys.stderr)
+        if "//! live/resize.js" in session:
+            if "resize.js" not in present:
+                sys.exit("build-live: live/session.js includes live/resize.js, which does not exist")
+            session = replace_once(session, "//! live/resize.js", (ROOT / "live/resize.js").read_text(encoding="utf-8"), "live/session.js")
         web = replace_once(web, "//! live/session.js", session, "live/web.js")
     if '"#' in web:
         sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")

@@ -400,7 +400,7 @@ priv fn node_type(kind: LiveKind) -> u64 {
 pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: str) -> LiveReply {
     let none: u64 = 0xffff_ffff
     // Its b and c are the viewport width and height, so the node checks below do not apply.
-    if op == "layout" { return .Text(d.geometry(b, c)) }
+    if op == "layout" { return .Text(d.sized_geometry(b, c, a == 1)) }
     let size = d.nodes.len()
     if a >= size || b >= size || (c != none && c >= size) { return .Fail("Error: no such node") }
     if size >= LIVE_MAX_NODES || d.bytes + s.len() + t.len() > LIVE_MAX_BYTES {

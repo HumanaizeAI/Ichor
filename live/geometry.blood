@@ -11,6 +11,12 @@ fn Bounds.join(a: Bounds, b: Bounds) -> Bounds {
 /// top left of a `width` by `height` viewport. These are the boxes that `screenshot` paints for
 /// d.html(0, false). Elements without a box are left out, and a page that cannot be laid out gives {}.
 pub fn LiveDom.geometry(d: LiveDom, width: u64, height: u64) -> str {
+    d.sized_geometry(width, height, false)
+}
+
+/// As `geometry`. With `content`, each box also has the content box as [x, y, width, height], with x and y
+/// from the padding box's top left, so a ResizeObserver can report it.
+pub fn LiveDom.sized_geometry(d: LiveDom, width: u64, height: u64, content: bool) -> str {
     let source = d.html(0, false)
     let .Some(mark) = unused_name(source) else { return "{}" }
     // The renderer parses the page again, so each element carries its id there. Only this copy has the attribute.
@@ -25,6 +31,16 @@ pub fn LiveDom.geometry(d: LiveDom, width: u64, height: u64) -> str {
         let .Some(b) = boxes[id] else { continue }
         let .Some(node) = l.d.tree.attr(id, mark) else { continue }
         let numbers = "${tidy(b.x0)},${tidy(b.y0)},${tidy(b.x1 - b.x0)},${tidy(b.y1 - b.y0)}"
+        if content {
+            let up = l.d.parent[id]
+            let base = if boxes[up] is .Some(p) { p.x1 - p.x0 } else { l.view.width }
+            let s = l.styles[id]
+            let x = s.pad(3, base)
+            let y = s.pad(0, base)
+            let w = std.f64.max(0.0, b.x1 - b.x0 - s.edges_x(base))
+            let h = std.f64.max(0.0, b.y1 - b.y0 - y - s.pad(2, base) - s.border[0] - s.border[2])
+            numbers.push(",${tidy(x)},${tidy(y)},${tidy(w)},${tidy(h)}")
+        }
         if numbers.contains("?") { continue }
         if out.len() > 1 { out.push(",") }
         out.push("\"$node\":[$numbers]")

@@ -53,6 +53,7 @@ PAGES = {
     "/wheel": "<body style='margin:0'><div id=field style='width:4000px;height:6000px'></div>"
               "<script>globalThis.log = []; const field = document.getElementById('field');"
               "field.addEventListener('wheel', e => log.push([e.clientX, e.clientY, e.pageX, e.pageY, scrollX, scrollY]));</script>",
+    "/resize": "<style>body{margin:0}#box{width:40px;height:20px;padding:3px;border:2px solid}</style><div id=box></div>",
     "/paint": "<body style='margin:0;background:#0000ff'><div id=box style='width:50px;height:40px;background:#ff0000'></div>"
               "<script>const made = document.createElement('div'); made.setAttribute('style', 'width:50px;height:40px;background:#ffff00'); document.body.append(made);</script></body>",
 }
@@ -694,6 +695,93 @@ class SessionTests(SessionCase):
         tab.value("document.getElementById('box').setAttribute('style', 'width:80px;height:40px;background:#00ff00'); 1")
         pixel = tab.pixels()
         self.assertEqual([pixel(10, 10), pixel(70, 10), pixel(10, 50), pixel(90, 10)], [green, green, yellow, blue])
+
+    def test_resize_observer_tracks_layout_and_target_lifetime(self):
+        tab = self.tab("/placed")
+        done = tab.wait("""new Promise(resolve => {
+            const panel = document.getElementById('panel'), flow = document.getElementById('flow');
+            const seen = [], observer = new ResizeObserver(entries => {
+                seen.push(entries.map(e => [e.target.id, e.contentRect.width, e.contentRect.height]));
+                resolve(seen[0]);
+            });
+            observer.observe(flow);
+            observer.observe(panel);
+            observer.unobserve(flow);
+            Object.assign(window, {panel, seen, observer});
+        })""")
+        self.assertNotIn("exceptionDetails", done)
+        self.assertEqual(done["result"]["value"], [["panel", 200, 100]])
+        frame = "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(seen))))"
+        for change, expected in [
+            ("panel.style.left = '100px'; panel.setAttribute('title', 'x')", []),
+            ("document.querySelector('style').textContent += '#panel{width:250px}'", [250]),
+            ("panel.remove()", [250, 0]),
+            ("document.body.append(panel)", [250, 0, 250]),
+            ("observer.disconnect(); panel.style.width = '300px'", [250, 0, 250]),
+            ("observer.observe(panel)", [250, 0, 250, 300]),
+        ]:
+            answer = tab.wait(change + "; " + frame)
+            self.assertEqual(answer["result"]["value"], [[["panel", w, 100 if w else 0]] for w in [200, *expected]], change)
+
+    def test_resize_observer_reports_content_box_inside_padding_and_border(self):
+        tab = self.tab("/resize")
+        done = tab.wait("""new Promise(resolve => {
+            const box = document.getElementById('box'), seen = [];
+            const observer = new ResizeObserver(entries => {
+                for (const e of entries) seen.push([e.contentRect.x, e.contentRect.y, e.contentRect.width, e.contentRect.height,
+                    e.borderBoxSize[0].inlineSize, e.borderBoxSize[0].blockSize]);
+                if (seen.length === 2) { observer.disconnect(); resolve(seen); }
+            });
+            observer.observe(box);
+            setTimeout(() => { box.style.width = '70px'; }, 40);
+        })""")
+        self.assertNotIn("exceptionDetails", done)
+        self.assertEqual(done["result"]["value"], [[3, 3, 40, 20, 50, 30], [3, 3, 70, 20, 80, 30]])
+
+    def test_resize_observer_validates_arguments_and_cancels_pending_frames(self):
+        tab = self.tab("/resize")
+        names = tab.value("""(() => {
+            const names = [], attempt = f => { try { f(); names.push('ok'); } catch (e) { names.push(e.name); } };
+            attempt(() => new ResizeObserver(null));
+            attempt(() => new ResizeObserver(() => {}).observe(document));
+            attempt(() => new ResizeObserver(() => {}).unobserve(null));
+            attempt(() => new ResizeObserver(() => {}).observe(document.body, { box: 'margin-box' }));
+            attempt(() => ResizeObserver.prototype.disconnect.call({}));
+            return names;
+        })()""")
+        self.assertEqual(names, ["TypeError"] * 5)
+        done = tab.wait("""new Promise(resolve => {
+            let count = 0;
+            const target = document.getElementById('box'), observer = new ResizeObserver(() => count++);
+            observer.observe(target);
+            observer.unobserve(target);
+            observer.observe(document.createElement('div'));
+            observer.disconnect();
+            observer.observe(target);
+            queueMicrotask(() => observer.disconnect());
+            setTimeout(() => resolve(count), 100);
+        })""")
+        self.assertEqual(done["result"]["value"], 0)
+
+    def test_resize_observer_delivers_only_changed_boxes_once_per_frame(self):
+        tab = self.tab("/resize")
+        done = tab.wait("""new Promise(resolve => {
+            const log = [], targets = Array.from({ length: 128 }, (_, i) => {
+                const t = document.createElement('div');
+                t.style.cssText = 'width:' + (20 + i) + 'px;height:12px';
+                document.body.append(t);
+                return t;
+            });
+            const observer = new ResizeObserver(entries => {
+                log.push([entries.length, entries.reduce((sum, e) => sum + e.contentRect.width, 0)]);
+            });
+            for (const t of targets) observer.observe(t);
+            setTimeout(() => { for (const t of targets.slice(0, 64)) t.style.width = '100px'; }, 40);
+            setTimeout(() => { for (const t of targets) t.style.padding = '1px'; }, 80);
+            setTimeout(() => { observer.disconnect(); for (const t of targets) t.remove(); resolve(log); }, 120);
+        })""")
+        self.assertNotIn("exceptionDetails", done)
+        self.assertEqual(done["result"]["value"], [[128, 10688], [64, 6400]])
 
     def test_boxes_clicks_and_screenshots_agree_as_the_page_changes(self):
         tab, red, white = self.tab("/placed"), (255, 0, 0), (255, 255, 255)

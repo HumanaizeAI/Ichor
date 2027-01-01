@@ -479,8 +479,8 @@ let renders = true;
 function rendered() {
   if (!renders) return null;
   try {
-    const found = Object.entries(JSON.parse(call('layout', 0, view.width, view.height)));
-    return new Map(found.map(([id, [x, y, width, height]]) => [+id, { x, y, width, height }]));
+    const found = Object.entries(JSON.parse(call('layout', 1, view.width, view.height)));
+    return new Map(found.map(([id, [x, y, width, height, ...content]]) => [+id, { x, y, width, height, content }]));
   } catch (e) {
     if (/unknown DOM operation/.test(e?.message)) renders = false;
     return null;
@@ -604,9 +604,10 @@ for (const Type of [HTMLInputElement, HTMLTextAreaElement]) {
   });
 }
 //! live/validity.js
+//! live/resize.js
 for (const [name, value] of Object.entries({
   fetch, Headers, Response, FormData, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, InputEvent,
-  FocusEvent, SubmitEvent, HTMLFormElement, ValidityState, DOMRect, scrollTo, scroll: scrollTo, scrollBy,
+  FocusEvent, SubmitEvent, HTMLFormElement, ValidityState, DOMRect, ResizeObserver, ResizeObserverEntry, scrollTo, scroll: scrollTo, scrollBy,
 })) Object.defineProperty(window, name, { value, writable: true, configurable: true });
 for (const [name, get] of Object.entries({
   innerWidth: () => view.width, innerHeight: () => view.height, devicePixelRatio: () => 1,
