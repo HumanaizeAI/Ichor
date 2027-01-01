@@ -5,7 +5,8 @@
 const MAX_HANDLES = 10_000;
 const handles = new Map(); // Object id -> { value, group }.
 let handleCount = 0;
-class ClientError extends Error {} // Pages cannot reach this class, so they cannot forge one.
+// Pages cannot reach this class, so they cannot forge one. The private field test runs no trap of a thrown Proxy.
+class ClientError extends Error { #own; static is(e) { return e === Object(e) && #own in e; } }
 const failWith = message => { throw new ClientError(message); };
 const heldBy = id => handles.get(id) ?? failWith('Could not find object with given id');
 /** Runs one command. What goes wrong here is the client's error, sent as { failed }, and stays hidden from the page. */
@@ -15,12 +16,14 @@ const replying = work => {
     if (value !== undefined) Object.assign(answer, { type: 'object', value: JSON.stringify(value) });
   } catch (e) { Object.assign(answer, refusal(e)); }
 };
-const refusal = e => ({ type: 'object', value: JSON.stringify({ failed: e instanceof ClientError ? e.message : describe(e) }) });
+const refusal = e => ({ type: 'object', value: JSON.stringify({ failed: ClientError.is(e) ? e.message : describe(e) }) });
 
 const SUBTYPES = [[Node, 'node'], [Error, 'error'], [RegExp, 'regexp'], [Date, 'date'], [Map, 'map'], [Set, 'set'],
   [WeakMap, 'weakmap'], [WeakSet, 'weakset'], [Promise, 'promise'], [ArrayBuffer, 'arraybuffer'], [DataView, 'dataview'],
   [Object.getPrototypeOf(Uint8Array), 'typedarray']];
-const subtypeOf = value => Array.isArray(value) ? 'array' : SUBTYPES.find(([Type]) => value instanceof Type)?.[1];
+const subtypeOf = value => {
+  try { return Array.isArray(value) ? 'array' : SUBTYPES.find(([Type]) => value instanceof Type)?.[1]; } catch { /* A Proxy threw. */ }
+};
 const classOf = value => {
   try { const name = value.constructor?.name; if (typeof name === 'string' && name) return name; } catch { /* A page getter threw. */ }
   return 'Object';
@@ -93,13 +96,24 @@ const laterReply = pack => value => {
 function finish({ key: name = null, ...keep }, produce) {
   let value;
   try { value = produce(); } catch (e) {
-    if (e instanceof ClientError) throw e;
+    if (ClientError.is(e)) throw e;
     return packedError(keep)(e);
   }
   if (name === null) return packed(keep)(value);
   promises.set(awaited = name, null);
   const done = pack => result => { if (promises.has(name)) promises.set(name, laterReply(pack)(result)); };
-  Promise.resolve(value).then(done(packed(keep)), done(packedError(keep)));
+  const rejected = done(reason => {
+    const reply = packedError(keep)(reason), { exceptionDetails: details } = reply;
+    details.text += ' (in promise)';
+    if (details.exception.subtype === 'error') details.text += ` ${describe(reason)}`;
+    return reply;
+  });
+  // `await` reads a promise's own state, as V8's inspector does, so a `then` the page put on it is not asked.
+  (async () => {
+    let result;
+    try { result = await value; } catch (reason) { return rejected(reason); }
+    done(packed(keep))(result);
+  })();
 }
 const UNSERIALIZABLE = { __proto__: null, NaN, Infinity, '-Infinity': -Infinity, '-0': -0 };
 function argument(given) {

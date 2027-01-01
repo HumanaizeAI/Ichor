@@ -490,6 +490,48 @@ class SessionTests(SessionCase):
                 self.assertIn(why, tab.wait(expression)["exceptionDetails"]["exception"]["description"])
         self.assertEqual(tab.wait("Promise.resolve(bump())")["result"]["value"], 2)  # Nothing stale is left.
 
+    def test_await_reads_the_state_of_a_promise_and_not_its_then(self):
+        tab = self.tab("/count")
+        done = tab.wait("Object.assign(Promise.resolve(13), { then: (done) => done(43) })")
+        self.assertEqual(done["result"]["value"], 13)
+        reply = tab.wait("(() => { const p = Promise.reject(bump()); p.then = (done) => done(99); return p; })()")
+        self.assertEqual(reply["exceptionDetails"]["exception"]["value"], 2)
+        reply = tab.wait("({ then(done, fail) { fail(bump()); done(99); } })")
+        self.assertEqual(reply["exceptionDetails"]["exception"]["value"], 4)
+        self.assertEqual(tab.value("bump()"), 6)  # Each thenable ran once.
+
+    def test_the_text_says_whether_a_thrown_value_was_in_a_promise(self):
+        tab = self.tab("/count")
+        for expression, text in (("Promise.reject(new TypeError('x'))", "Uncaught (in promise) TypeError: x"),
+                                 ("Promise.reject(42)", "Uncaught (in promise)"), ("({ get then() { throw 'no'; } })", "Uncaught (in promise)"),
+                                 ("throw new Error('direct')", "Uncaught")):
+            with self.subTest(expression=expression):
+                self.assertEqual(tab.wait(expression)["exceptionDetails"]["text"], text)
+        page = tab.ok("Runtime.evaluate", {"expression": "globalThis"})["result"]["objectId"]
+        called = tab.ok("Runtime.callFunctionOn", {"functionDeclaration": "async () => { throw 7; }", "objectId": page,
+                        "awaitPromise": True, "returnByValue": True})
+        self.assertEqual((called["exceptionDetails"]["text"], called["exceptionDetails"]["exception"]["value"]), ("Uncaught (in promise)", 7))
+
+    def test_a_thrown_proxy_that_refuses_inspection_is_still_an_exception(self):
+        tab = self.tab("/count")
+        hostile = "new Proxy({}, { getPrototypeOf() { throw 42; } })"
+        revoked = "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy; })()"
+        for value in (hostile, revoked):
+            for expression in (f"throw {value}", f"Promise.reject({value})"):
+                with self.subTest(expression=expression):
+                    reply = tab.wait(expression)
+                    self.assertEqual(reply["exceptionDetails"]["exception"]["type"], "object")
+                    self.assertTrue(reply["exceptionDetails"]["exception"]["objectId"])
+        self.assertEqual(tab.wait("Promise.resolve(bump())")["result"]["value"], 2)  # The page still works.
+
+    def test_many_awaited_rejections_keep_their_own_reasons(self):
+        tab = self.tab("/count")
+        for number in range(200):
+            reply = tab.wait(f"new Promise((_, fail) => queueMicrotask(() => fail({number})))")
+            self.assertEqual(reply["exceptionDetails"]["exception"]["value"], number)
+        long = tab.wait("Promise.reject('r'.repeat(1 << 20))")["exceptionDetails"]["exception"]["value"]
+        self.assertEqual(long, "r" * (1 << 20))
+
     def test_a_bigint_is_a_result_and_not_an_exception(self):
         tab = self.tab("/count")
         for expression in ("Promise.resolve(1n)", "1n"):
