@@ -256,6 +256,7 @@ function edit(text, inputType, before = 0, after = 0) {
     if (limit !== null && /^\d+$/.test(limit)) text = text.slice(0, Math.max(0, +limit - (value.length - (end - start))));
     if (text === '' && start === end) return false;
     element.value = value.slice(0, start) + text + value.slice(end);
+    userEdited.add(element);
     setSelection(element, start + text.length, start + text.length);
   } else if (isEditable(element) && text !== '') {
     if (!fire(element, event('beforeinput'))) return false;
@@ -281,12 +282,12 @@ class HTMLFormElement extends HTMLElement {
   set method(value) { this.setAttribute('method', value); }
   get noValidate() { return this.hasAttribute('novalidate'); }
   set noValidate(value) { this.toggleAttribute('novalidate', !!value); }
-  checkValidity() { return this.elements.map(e => e.checkValidity?.() ?? true).every(Boolean); }
-  reportValidity() { return this.checkValidity(); }
+  checkValidity() { return validateControls(this.elements, false); }
+  reportValidity() { return validateControls(this.elements, true); }
   requestSubmit(submitter = null) {
     if (submitter !== null && (!isSubmit(need(submitter) && submitter) || ownerOf(submitter) !== this)) throw new TypeError('not a submit button of this form');
     if (!this.isConnected) return;
-    if (!this.noValidate && !submitter?.hasAttribute('formnovalidate') && !this.checkValidity()) return;
+    if (!this.noValidate && !submitter?.hasAttribute('formnovalidate') && !this.reportValidity()) return;
     if (fire(this, new SubmitEvent('submit', { ...bubbling, submitter }))) send(this, submitter);
   }
   submit() { send(this, null); }
@@ -602,24 +603,10 @@ for (const Type of [HTMLInputElement, HTMLTextAreaElement]) {
     select() { setSelection(this, 0, this.value.length); },
   });
 }
-for (const Type of [HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLButtonElement]) {
-  define(Type, {
-    get form() { return ownerOf(this); },
-    // Of the validation rules, only `required` is checked.
-    checkValidity() {
-      if (!this.required || isDisabled(this) || this.hasAttribute('readonly')) return true;
-      const kind = this instanceof HTMLInputElement ? lower(this.type) : '';
-      const filled = kind === 'checkbox' ? this.checked : kind === 'radio'
-        ? [...document.querySelectorAll('input[type=radio i]')].some(e => e.name === this.name && ownerOf(e) === ownerOf(this) && e.checked) : this.value !== '';
-      if (!filled) fire(this, new Event('invalid', { cancelable: true }));
-      return filled;
-    },
-    reportValidity() { return this.checkValidity(); },
-  });
-}
+//! live/validity.js
 for (const [name, value] of Object.entries({
   fetch, Headers, Response, FormData, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, InputEvent,
-  FocusEvent, SubmitEvent, HTMLFormElement, DOMRect, scrollTo, scroll: scrollTo, scrollBy,
+  FocusEvent, SubmitEvent, HTMLFormElement, ValidityState, DOMRect, scrollTo, scroll: scrollTo, scrollBy,
 })) Object.defineProperty(window, name, { value, writable: true, configurable: true });
 for (const [name, get] of Object.entries({
   innerWidth: () => view.width, innerHeight: () => view.height, devicePixelRatio: () => 1,
@@ -790,7 +777,7 @@ const optionFor = (element, wanted) => {
 };
 const choose = (element, option) => { if (element.multiple) option.selected = true; else element.selectedIndex = element.options.indexOf(option); };
 function putText(element, text, more) {
-  if (hasValue(element)) element.value = more ? element.value + text : text;
+  if (hasValue(element)) { element.value = more ? element.value + text : text; userEdited.add(element); }
   else if (isEditable(element)) { if (more) element.append(text); else element.textContent = text; }
   else if (element instanceof HTMLSelectElement && !more) choose(element, optionFor(element, text) ?? refuse(`Option not found: ${text}`));
   else refuse(`${element.localName} is not a form field`);

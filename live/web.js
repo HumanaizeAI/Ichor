@@ -924,12 +924,13 @@ const reflectType = (Type, names, fallback) => reflect(Type, ['type'], e => {
 }, setText);
 
 // As in browsers, a value or checked state set by a script does not change the HTML.
+const userEdited = new WeakSet();
 let inputChecked, optionSelected; // For :checked, whatever a page does to the properties.
 class HTMLInputElement extends HTMLElement {
   #value = null; #checked = null;
   static { inputChecked = e => e.#checked ?? e.hasAttribute('checked'); }
   get value() { return this.#value ?? this.getAttribute('value') ?? (/^(checkbox|radio)$/i.test(this.type) ? 'on' : ''); }
-  set value(v) { this.#value = `${v ?? ''}`; }
+  set value(v) { this.#value = `${v ?? ''}`; userEdited.delete(this); }
   get defaultValue() { return asText(this, 'value'); }
   set defaultValue(v) { this.setAttribute('value', v); }
   get checked() { return inputChecked(this); }
@@ -941,7 +942,7 @@ class HTMLTextAreaElement extends HTMLElement {
   #value = null;
   get type() { return 'textarea'; }
   get value() { return this.#value ?? this.textContent; }
-  set value(v) { this.#value = `${v ?? ''}`; }
+  set value(v) { this.#value = `${v ?? ''}`; userEdited.delete(this); }
 }
 class HTMLOptionElement extends HTMLElement {
   #selected = null;

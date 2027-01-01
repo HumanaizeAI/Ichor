@@ -337,6 +337,108 @@ class SessionTests(SessionCase):
                 tab.goto(self.site.base + "/mark")
                 self.assertEqual(tab.markup("#mark"), '<p id="mark">ran</p>')
 
+    def test_constraint_submission(self):
+        tab = self.tab("/form")
+        self.assertEqual(tab.value("""(() => {
+            const form = get('form'), a = get('name'), b = get('other');
+            a.type = 'email'; a.value = 'invalid';
+            b.setAttribute('pattern', '[0-9]{2}'); b.value = 'prefix12';
+            form.addEventListener('invalid', e => { log.push([e.target.id, e.cancelable, e.bubbles]); e.preventDefault() }, true);
+            form.addEventListener('submit', e => log.push(e.submitter?.id || 'form'));
+            form.requestSubmit();
+            return log;
+        })()"""), [["name", True, False], ["other", True, False]])
+        self.assertEqual(tab.value("""(() => {
+            log.length = 0;
+            const form = get('form'), a = get('name'), b = get('other'), go = get('go');
+            a.value = 'x@example.org'; b.value = '12';
+            b.setCustomValidity('taken');
+            go.click();
+            go.formNoValidate = true;
+            form.requestSubmit(go);
+            form.noValidate = true;
+            form.requestSubmit();
+            const ok = form.reportValidity();
+            b.setCustomValidity('');
+            form.noValidate = false;
+            form.requestSubmit();
+            return [ok, log];
+        })()"""), [False, ["go click", ["other", True, False], "go", "form", ["other", True, False], "form"]])
+
+    def test_constraint_edits(self):
+        tab = self.tab("/form")
+        tab.value("get('name').setAttribute('minlength', '3'); get('name').focus(); 1")
+        tab.ok("Input.insertText", {"text": "xy"})
+        self.assertEqual(tab.value("get('form').checkValidity()"), False)
+        self.assertTrue(tab.value("get('name').validity.tooShort"))
+        tab.ok("Input.insertText", {"text": "z"})
+        self.assertTrue(tab.value("get('form').checkValidity()"))
+        self.assertTrue(tab.value("get('name').value = 'x'; get('name').checkValidity()"))
+
+    def check_page(self, tab, markup, setup, cases):
+        """Replace the body, run `setup` as globals, then check each expression in order."""
+        tab.value(f"document.body.innerHTML = {json.dumps(markup)}; {setup}; 1")
+        for expression, want in cases:
+            with self.subTest(expression=expression):
+                self.assertEqual(tab.value(expression), want)
+
+    def test_control_validity(self):
+        tab = self.tab("/form")
+        self.check_page(tab, """<form><input type=email multiple required><input type=number min=0.1 max=1 step=0.2>
+            <input type=url><textarea required></textarea><button>send</button></form>""",
+            "var [mail, n, link, note, button] = document.querySelectorAll('input,textarea,button'); var state = mail.validity",
+            [
+            ("[typeof state, typeof mail.setCustomValidity, typeof document.forms[0].checkValidity]",
+             ["object", "function", "function"]),
+            ("[state === mail.validity, state instanceof ValidityState, state.valueMissing, state.valid]", [True, True, True, False]),
+            ("(mail.value = 'ok@example.org, bad', [state.valueMissing, state.typeMismatch, !!mail.validationMessage])", [False, True, True]),
+            ("(mail.value = 'a@b, c@d', [state.valid, mail.validationMessage])", [True, ""]),
+            ("(mail.pattern = '.+@b', state.patternMismatch)", True),
+            ("(mail.pattern = '[', state.valid)", True),
+            ("(n.value = '0.3', n.validity.valid)", True),
+            ("(n.value = '0.4', n.validity.stepMismatch)", True),
+            ("(n.step = 'any', n.validity.valid)", True),
+            ("(n.value = '-1', n.validity.rangeUnderflow)", True),
+            ("(n.value = '2', n.validity.rangeOverflow)", True),
+            ("(link.value = '/relative', link.validity.typeMismatch)", True),
+            ("(link.value = 'https://example.org/', link.checkValidity())", True),
+            ("(note.setCustomValidity('review'), [note.validationMessage, note.validity.customError, note.validity.valueMissing])",
+             ["review", True, True]),
+            ("(note.disabled = true, [note.willValidate, note.validationMessage, note.checkValidity(), note.validity.customError])",
+             [False, "", True, True]),
+            ("(note.disabled = false, note.setCustomValidity(''), note.value = 'ok', note.reportValidity())", True),
+            ("(button.setCustomValidity('wait'), [button.checkValidity(), button.validity.customError])", [False, True]),
+            ("(button.type = 'button', [button.willValidate, button.checkValidity(), button.validity.valid])", [False, True, False]),
+            ])
+
+    def test_form_constraints(self):
+        tab = self.tab("/form")
+        self.check_page(tab, """<form id=f><fieldset disabled><input required></fieldset>
+            <input required type=hidden><input required readonly><input type=checkbox required id=box>
+            <input type=radio required name=g id=a><input type=radio name=g id=b>
+            <select required id=s><option value="">choose</option><option value="">empty</option></select>
+            <select required multiple><option selected value="">empty</option></select></form>
+            <input form=f required id=outside><form><input type=radio name=g checked></form>""",
+            "var controls = [...document.querySelectorAll('input,select,textarea,button')], byId = id => document.getElementById(id); "
+            "var invalid = () => controls.filter(e => !e.checkValidity()).map(e => e.id)",
+            [
+            ("invalid()", ["box", "a", "b", "s", "outside"]),
+            ("(byId('box').checked = true, byId('b').checked = true, byId('s').selectedIndex = 1, invalid())",
+             ["outside"]),
+            ("(byId('outside').value = 'yes', [invalid().length, byId('f').checkValidity()])", [0, True]),
+            ("(byId('s').selectedIndex = -1, byId('s').validity.valueMissing)", True),
+            ])
+        self.check_page(tab, '<form>' + '<input required pattern="[a-z]+" value="ok">' * 100 + '</form>', "1", [
+            ("""(() => {
+                const form = document.forms[0], controls = form.elements, seen = [];
+                form.addEventListener('invalid', e => seen.push([...controls].indexOf(e.target)), true);
+                const before = form.checkValidity();
+                controls[0].value = '1';
+                controls[99].value = '2';
+                return [controls.length, before, form.checkValidity(), seen];
+            })()""", [100, True, False, [0, 99]]),
+        ])
+
     def test_typing(self):
         tab = self.tab("/form")
         tab.value("document.getElementById('name').focus(); 1")

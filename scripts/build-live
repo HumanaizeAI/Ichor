@@ -303,6 +303,7 @@ def assemble(target, home, tests=False):
     one_shot = web
     if sessions:
         session = (ROOT / "live/session.js").read_text(encoding="utf-8")
+        session = replace_once(session, "//! live/validity.js", (ROOT / "live/validity.js").read_text(encoding="utf-8"), "live/session.js")
         if "//! live/cdp.js" in session:
             if "cdp.js" not in present:
                 sys.exit("build-live: live/session.js includes live/cdp.js, which does not exist")
