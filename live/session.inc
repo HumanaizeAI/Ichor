@@ -13,29 +13,22 @@ constexpr size_t kSessionHeapBytes = 128u << 20;
 constexpr int32_t kClosed = 5;
 constexpr int32_t kTooMany = 6;
 
+#ifndef ICHOR_WEB_CODE
 // Compiled code of live/web.js, shared by all sessions because every page needs the same library.
 // It holds bytecode and constants, never objects or anything from a page. Page scripts are not
 // cached. V8 compiles the source as usual if it rejects the cache.
 class LibraryCode {
  public:
   v8::MaybeLocal<v8::Script> Compile(v8::Local<v8::Context> context, v8::Local<v8::String> code) {
-#ifdef ICHOR_WEB_CODE
-    return CompileWeb(context, code, true);
-#else
     using Cached = v8::ScriptCompiler::CachedData;
     const Cached* ready = ready_.load(std::memory_order_acquire);
     // The source owns this view, which does not own the bytes.
     v8::ScriptCompiler::Source source(code, ready ? new Cached(ready->data, ready->length) : nullptr);
     return v8::ScriptCompiler::Compile(context, &source,
         ready ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions);
-#endif
   }
   bool missing() const {
-#ifdef ICHOR_WEB_CODE
-    return false;
-#else
     return ready_.load(std::memory_order_acquire) == nullptr;
-#endif
   }
   // Call after a page has used `script`, so the functions it needed are compiled.
   void Save(v8::Local<v8::UnboundScript> script) {
@@ -48,6 +41,7 @@ class LibraryCode {
   std::atomic<const v8::ScriptCompiler::CachedData*> ready_{nullptr};  // Set once and never freed.
 };
 LibraryCode library_code;
+#endif
 
 // CDP workers are threads, so consecutive calls to one session come from different threads.
 // Every use of its isolate holds a v8::Locker.
@@ -61,10 +55,13 @@ struct Session {
   // One thread for each open session, from its first call until it is destroyed.
   std::optional<Watchdog> watchdog;
 
-  explicit Session(uint64_t page) {
+  Session(uint64_t page, Text web) {
     v8::Isolate::CreateParams params;
     params.array_buffer_allocator = buffers.get();
     params.constraints.ConfigureDefaultsFromHeapSize(0, kSessionHeapBytes);
+#ifdef ICHOR_WEB_CODE
+    if (!LoadWeb(params, web, true)) return;
+#endif
     v8::Isolate* iso = v8::Isolate::New(params);
     if (iso == nullptr) return;
     host.iso = iso;
@@ -96,11 +93,13 @@ struct Session {
   }
 
   void SaveLibrary() {
+#ifndef ICHOR_WEB_CODE
     if (!library_code.missing()) return;
     v8::Locker lock(host.iso);
     v8::Isolate::Scope isolate_scope(host.iso);
     v8::HandleScope handles(host.iso);
     if (!library.IsEmpty()) library_code.Save(library.Get(host.iso));
+#endif
   }
 
   Session(const Session&) = delete;
@@ -170,21 +169,27 @@ Sessions& AllSessions() {
 extern "C" int32_t ichor_v8_session_open(const uint8_t* web, size_t web_len, const uint8_t* url,
                                          size_t url_len, uint64_t page, uint64_t timeout_ms) {
   StartV8();
-  auto session = std::make_shared<Session>(page);
+  auto session = std::make_shared<Session>(page, Text{web, web_len});
   if (session->host.iso == nullptr) return kFailed;
   if (!AllSessions().Add(page, session)) return kTooMany;
   Status status = session->Enter(timeout_ms, [&](v8::Isolate* iso, v8::Local<v8::Context> context)
                                                  -> v8::MaybeLocal<v8::Value> {
-    v8::Local<v8::String> code, page_url;
-    v8::Local<v8::Script> script;
+    v8::Local<v8::String> page_url;
     v8::Local<v8::Value> main, command;
     v8::Local<v8::Function> install_modules;
-    if (!Text{web, web_len}.In(iso).ToLocal(&code) || !Text{url, url_len}.In(iso).ToLocal(&page_url) ||
-        !v8::Function::New(context, Modules::Install).ToLocal(&install_modules) ||
+    if (!Text{url, url_len}.In(iso).ToLocal(&page_url) ||
+        !v8::Function::New(context, Modules::Install).ToLocal(&install_modules)) return {};
+#ifdef ICHOR_WEB_CODE
+    if (!context->GetDataFromSnapshotOnce<v8::Value>(0).ToLocal(&main)) return {};
+#else
+    v8::Local<v8::String> code;
+    v8::Local<v8::Script> script;
+    if (!Text{web, web_len}.In(iso).ToLocal(&code) ||
         !library_code.Compile(context, code).ToLocal(&script) || !script->Run(context).ToLocal(&main)) {
       return {};
     }
     if (library_code.missing()) session->library.Reset(iso, script->GetUnboundScript());
+#endif
     if (!StartPage(iso, context, main, page_url, v8::Null(iso), install_modules).ToLocal(&command)) return {};
     if (!command->IsFunction()) {
       iso->ThrowException(v8::String::NewFromUtf8Literal(iso, "live/web.js has no session mode"));

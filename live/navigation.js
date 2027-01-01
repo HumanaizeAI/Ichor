@@ -50,7 +50,8 @@
     constructor(type, init) { super(type, init); this.oldURL = init?.oldURL ?? ''; this.newURL = init?.newURL ?? ''; }
   }
 
-  const entries = [{ url: documentUrl, state: null }];
+  const entries = [];
+  pageInitializers.push(() => entries.push({ url: documentUrl, state: null }));
   let index = 0, state = null, restoration = 'auto';
   const change = (data, url, push) => {
     const entry = { url: url === undefined || url === null || `${url}` === '' ? documentUrl : rewritten(url), state: cloneState(data) };

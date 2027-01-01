@@ -91,9 +91,6 @@ const structuredClone = {
 }.structuredClone;
 Object.defineProperty(window, 'structuredClone', { value: structuredClone, configurable: true, enumerable: true, writable: true });
 
-const { protocol, hostname } = location;
-const secure = /^(https:|file:)$/i.test(protocol) || /^http:$/i.test(protocol) &&
-  /^(?:127(?:\.[0-9]{1,3}){3}|\[::1\]|(?:.*\.)?localhost\.?)$/i.test(hostname);
 const algorithms = { __proto__: null, 'sha-1': 1, 'sha-256': 256, 'sha-384': 384, 'sha-512': 512 };
 class SubtleCrypto {
   constructor(token = undefined) {
@@ -129,13 +126,18 @@ class Crypto {
     return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
   }
 }
-const crypto = new Crypto(key), subtle = secure ? new SubtleCrypto(key) : null;
-const types = [AbortController, AbortSignal, Crypto];
-if (secure) types.push(SubtleCrypto);
-else {
-  delete Crypto.prototype.randomUUID;
-  delete Crypto.prototype.subtle;
-}
+const crypto = new Crypto(key), subtle = new SubtleCrypto(key);
+pageInitializers.push(() => {
+  const { protocol, hostname } = urlParts();
+  const secure = /^(https:|file:)$/i.test(protocol) || /^http:$/i.test(protocol) &&
+    /^(?:127(?:\.[0-9]{1,3}){3}|\[::1\]|(?:.*\.)?localhost\.?)$/i.test(hostname);
+  if (!secure) {
+    delete Crypto.prototype.randomUUID;
+    delete Crypto.prototype.subtle;
+    delete window.SubtleCrypto;
+  }
+});
+const types = [AbortController, AbortSignal, Crypto, SubtleCrypto];
 for (const name of ['abort', 'timeout', 'any']) Object.defineProperty(AbortSignal, name, { enumerable: true });
 for (const Type of types) {
   for (const name of Object.getOwnPropertyNames(Type.prototype)) {

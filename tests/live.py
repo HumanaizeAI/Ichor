@@ -60,6 +60,16 @@ class LiveTests(unittest.TestCase):
             # Every other library would add to the start of each command.
             self.assertEqual([x for x in libraries if not x.strip().startswith(("/usr/lib/", "/System/"))], [])
 
+    def test_web_api_sources_match_binary(self):
+        binary = BINARY.read_bytes()
+        if b"ichor-v8-build: static " in binary:
+            build = runpy.run_path(str(ROOT / "scripts/build-live"))
+            index = (ROOT / "shift_jis.blood").read_text(encoding="utf-8")
+            present = {p.name for p in (ROOT / "live").iterdir()}
+            for script in build["web_sources"](index, True, present):
+                digest = hashlib.sha256(script.encode()).hexdigest().encode()
+                self.assertTrue(digest in binary, "static V8 snapshot does not match the bundled Web APIs")
+
     def test_temporal_is_complete(self):
         if b"ichor-v8-build: shared 12." in BINARY.read_bytes():
             self.skipTest("V8 12 has no Temporal")

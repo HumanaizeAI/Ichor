@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "libplatform/libplatform.h"
@@ -271,22 +272,21 @@ struct Text {
   }
 };
 
-// web.js is one function expression. It runs the page and returns the result as a string.
 #ifdef ICHOR_WEB_CODE
 #include "web-code.inc"
-#endif
 
-// V8 falls back to source compilation if it rejects this build's cached data.
-v8::MaybeLocal<v8::Script> CompileWeb(v8::Local<v8::Context> context, v8::Local<v8::String> code, bool session) {
-#ifdef ICHOR_WEB_CODE
-  auto* cached = new v8::ScriptCompiler::CachedData(session ? session_code : eval_code,
-      session ? sizeof session_code : sizeof eval_code);
-  v8::ScriptCompiler::Source source(code, cached);
-  return v8::ScriptCompiler::Compile(context, &source, v8::ScriptCompiler::kConsumeCodeCache);
-#else
-  return v8::Script::Compile(context, code);
-#endif
+// The static build starts each isolate from a snapshot made by scripts/compile-web.cc. It holds
+// the Web APIs only: no page, native callback or clock. The caller passes the digest of the source
+// it expects, so a stale snapshot fails instead of running.
+bool LoadWeb(v8::Isolate::CreateParams& params, Text digest, bool session) {
+  static const v8::StartupData eval_blob{reinterpret_cast<const char*>(eval_code), sizeof eval_code};
+  static const v8::StartupData session_blob{reinterpret_cast<const char*>(session_code), sizeof session_code};
+  if (std::string_view(reinterpret_cast<const char*>(digest.data), digest.len) !=
+      (session ? session_code_sha : eval_code_sha)) return false;
+  params.snapshot_blob = session ? &session_blob : &eval_blob;
+  return true;
 }
+#endif
 
 }  // namespace
 
@@ -317,12 +317,17 @@ Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text 
   Watchdog watchdog(iso);
   watchdog.Arm(timeout_ms);
   iso->AddNearHeapLimitCallback(Watchdog::NearHeapLimit, &watchdog);
-  v8::Local<v8::String> code, page_url, wanted;
-  v8::Local<v8::Script> script;
+  v8::Local<v8::String> page_url, wanted;
   v8::Local<v8::Value> main, value;
-  bool ok = web.In(iso).ToLocal(&code) && url.In(iso).ToLocal(&page_url) &&
-            expression.In(iso).ToLocal(&wanted) &&
-            CompileWeb(context, code, false).ToLocal(&script) && script->Run(context).ToLocal(&main);
+  bool ok = url.In(iso).ToLocal(&page_url) && expression.In(iso).ToLocal(&wanted);
+#ifdef ICHOR_WEB_CODE
+  ok = ok && context->GetDataFromSnapshotOnce<v8::Value>(0).ToLocal(&main);
+#else
+  v8::Local<v8::String> code;
+  v8::Local<v8::Script> script;
+  ok = ok && web.In(iso).ToLocal(&code) && v8::Script::Compile(context, code).ToLocal(&script) &&
+       script->Run(context).ToLocal(&main);
+#endif
   if (ok) ok = StartPage(iso, context, main, page_url, wanted).ToLocal(&value);
   if (!ok) value = caught.Exception();
   // String conversion can run script code, so it stays under the watchdog.
@@ -346,6 +351,9 @@ extern "C" int32_t ichor_v8_run(const uint8_t* web, size_t web_len, const uint8_
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = buffers.get();
   params.constraints.ConfigureDefaultsFromHeapSize(0, kHeapBytes);
+#ifdef ICHOR_WEB_CODE
+  if (!LoadWeb(params, {web, web_len}, false)) return kFailed;
+#endif
   v8::Isolate* iso = v8::Isolate::New(params);
   if (iso == nullptr) return kFailed;
   Status status;

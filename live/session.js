@@ -1,8 +1,7 @@
 // A page that stays alive between commands, for trusted pages opened over CDP. web.js includes
 // this file before it runs any script. The host sends one JSON command at a time and gets one
 // JSON reply. It performs the `requests` in a reply and returns each as a `response` command.
-if (expression === null) {
-const born = Date.now();
+{
 const TIMER_BUDGET_MS = 50; // Real time one command may spend on timers that keep coming due.
 const view = { width: 1280, height: 720 };
 const scrolled = { x: 0, y: 0 }; // How far the page is scrolled. Boxes are kept in page coordinates.
@@ -115,7 +114,8 @@ loadScript = element => {
     runLoaded(element, response, url);
   });
 };
-const prepareModule = moduleLoader(request, installModules);
+let prepareModule;
+pageInitializers.push(install => { prepareModule = moduleLoader(request, install); });
 loadModule = (element, queue) => {
   const entry = { run: null };
   if (queue) queue.push(entry); else loading++;
@@ -963,7 +963,7 @@ function runTimers() {
   const end = Date.now() + TIMER_BUDGET_MS;
   while (Date.now() < end && nextTimer(realTime()));
 }
-return text => {
+dispatch = text => {
   const command = JSON.parse(text);
   if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, scrolled, requests: [], timer: null });
   if (command.op !== 'response') trimConsole();

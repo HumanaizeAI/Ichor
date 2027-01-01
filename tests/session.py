@@ -278,6 +278,25 @@ class SessionTests(SessionCase):
         tab.ok("Page.navigateToHistoryEntry", {"entryId": first})
         self.assertEqual(tab.value("[count, bump()]"), [0, 2])
 
+    def test_navigation_binds_a_fresh_runtime(self):
+        tab = self.tab("/count")
+        seen = set()
+        for path in ("/mark", "/count") * 4:
+            tab.value(f"globalThis.privateData = Document.prototype.token = '{SECRET}'; "
+                      "performance.timeOrigin = -1; document.body.textContent = privateData; 0")
+            start = time.time_ns() // 1_000_000
+            tab.goto(self.site.base + path)
+            self.assertTrue(tab.value("typeof privateData === 'undefined' && !('token' in document) && "
+                                      "document.URL === location.href && document.location === location && "
+                                      "Object.isFrozen(location) && window === globalThis && document.defaultView === window"))
+            self.assertEqual(tab.value("[location.pathname, document.body.firstElementChild.textContent]"),
+                             [path, "ran" if path == "/mark" else "0"])
+            origin, now, seed = tab.value("[performance.timeOrigin, Date.now(), [Math.random(), Math.random()]]")
+            self.assertLessEqual(start, origin)
+            self.assertLessEqual(origin, now)
+            self.assertNotIn(tuple(seed), seen)
+            seen.add(tuple(seed))
+
     def test_tabs_are_separate_and_close_alone(self):
         one, two = self.tab("/count"), self.tab("/count")
         one.value("count = 1")

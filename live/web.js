@@ -1,8 +1,10 @@
 // Web APIs for trusted pages, written for Ichor. Blood owns the page: `dom` performs every
 // read and change, and a node here is only an index into Blood's list.
-// The last function runs the page and returns the result as a string.
-(function (dom, runScript, microtasks, onReject, cloneValue, cryptoBytes, pageUrl, expression, installModules) {
+// The static build snapshots the Web APIs before the returned function binds a page.
+(function () {
 'use strict';
+let dom, runScript, microtasks, cloneValue, cryptoBytes, pageUrl, born;
+const pageInitializers = [];
 const NONE = 0xffffffff;
 const VIRTUAL_MS = 5000; // Timers due later than this after load do not run.
 const wrappers = []; // By index.
@@ -53,12 +55,12 @@ function describe(error) {
   try { return `${error}`; } catch { return 'an error with no text form'; }
 }
 let onerrorHandler = null;
-let documentUrl = pageUrl || 'about:blank'; // live/navigation.js changes it.
+let documentUrl = 'about:blank'; // live/navigation.js changes it.
 
 const rejected = new Map();
-onReject((promise, handled, reason) => {
+const rejectedPromise = (promise, handled, reason) => {
   if (handled) rejected.delete(promise); else rejected.set(promise, reason);
-});
+};
 function settle() {
   microtasks();
   while (rejected.size) {
@@ -1399,8 +1401,7 @@ function nextTimer(limit) {
 
 defineHandlers(Document);
 const window = globalThis;
-const document = wrap(0);
-foreign = firstIn(0, 'svg', '') !== null || firstIn(0, 'math', '') !== null;
+const document = makeNode(0, 9, Document);
 const urlParts = () => {
   const [, protocol = '', authority = '', pathname = '', search = '', hash = ''] =
     /^([^:/?#]+:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(documentUrl) ?? [];
@@ -1420,7 +1421,7 @@ const globals = {
   navigator: Object.freeze({ userAgent: 'ichor/0.1.0', language: 'en-US', languages: Object.freeze(['en-US']), onLine: false }),
   console: Object.fromEntries(['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'assert', 'group',
     'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'count'].map(n => [n, silent])),
-  performance: { now: () => clock, timeOrigin: Date.now(), mark: silent, measure: silent },
+  performance: { now: () => clock, timeOrigin: 0, mark: silent, measure: silent },
   setTimeout: (f, delay, ...args) => addTimer(f, delay, args, false),
   setInterval: (f, delay, ...args) => addTimer(f, delay, args, true),
   clearTimeout: id => { timers.delete(id); },
@@ -1457,10 +1458,26 @@ const asResult = value => {
   return JSON.stringify(value) ?? 'null';
 };
 
-// scripts/build-live puts live/session.js here. When there is no expression it returns the function
-// that performs commands, and the code below never runs.
+// The session build supplies the command handler here.
+let dispatch;
 //! live/session.js
 
+return (nativeDom, run, drain, onReject, clone, bytes, url, expression, installModules) => {
+  dom = nativeDom;
+  runScript = run;
+  microtasks = drain;
+  cloneValue = clone;
+  cryptoBytes = bytes;
+  pageUrl = url;
+  documentUrl = url || 'about:blank';
+  onReject(rejectedPromise);
+  born = globals.performance.timeOrigin = Date.now();
+  foreign = firstIn(0, 'svg', '') !== null || firstIn(0, 'math', '') !== null;
+  for (const init of pageInitializers) init(installModules);
+  return dispatch ?? evaluate(expression);
+};
+
+function evaluate(expression) {
 for (const script of elementsIn(0, 'script')) {
   startScript(script);
   settle();
@@ -1484,4 +1501,5 @@ if (state === 'pending') throw new Error('the expression returned a promise that
 if (state === 'failed') throw result;
 failFast();
 return asResult(result);
-})
+}
+})()
