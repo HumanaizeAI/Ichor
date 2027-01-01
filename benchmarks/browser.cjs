@@ -104,7 +104,7 @@ class Cdp {
 }
 
 class Page {
-  static async open(cdp) {
+  static async open(cdp, viewport = VIEW) {
     const { browserContextId } = await cdp.send("Target.createBrowserContext");
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
@@ -114,7 +114,7 @@ class Page {
     await page.send("Page.enable");
     await page.send("Page.setLifecycleEventsEnabled", { enabled: true });
     await page.send("Runtime.enable");
-    await page.send("Emulation.setDeviceMetricsOverride", { ...VIEW, deviceScaleFactor: 1, mobile: false });
+    await page.send("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: 1, mobile: false });
     return page;
   }
 
@@ -376,12 +376,14 @@ const discover = (port) => new Promise((done) => {
 });
 
 /** Starts a browser with an empty home folder. `s` is filled in as it goes, so `stop` works at any point. */
-async function start(s, command) {
+async function start(s, command, viewport) {
   const port = await freePort();
   check(running.size === 0, "another browser is still running");
   check(!s.stopped, "stopped");
   homes.add(s.home = fs.mkdtempSync(path.join(os.tmpdir(), "browser-bench-")));
-  const child = childProcess.spawn(command[0], [...command.slice(1), "--port", String(port)],
+  const [executable, ...args] = typeof command === "function" ? command(port, s.home)
+    : [...command, "--port", String(port)];
+  const child = childProcess.spawn(executable, args,
     { detached: true, stdio: "ignore", cwd: s.home, env: { PATH: process.env.PATH, HOME: s.home, TMPDIR: s.home } });
   child.once("error", () => { s.exited = true; });
   child.once("exit", () => { s.exited = true; });
@@ -396,7 +398,7 @@ async function start(s, command) {
   check(new URL(address).hostname === "127.0.0.1", "the browser gave an unexpected address");
   s.socket = new WebSocket(address);
   await new Promise((done, fail) => { s.socket.onopen = done; s.socket.onerror = () => fail(new Failure("the browser refused the WebSocket")); });
-  s.page = await Page.open(new Cdp(s.socket));
+  s.page = await Page.open(new Cdp(s.socket), viewport);
   return s.page;
 }
 
@@ -672,7 +674,8 @@ process.once("exit", () => {
 });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => process.exit(130));
 
-(async () => {
+module.exports = { start, stop, deadline, summarize };
+if (require.main === module) (async () => {
   check(typeof WebSocket === "function", "Node 22 or newer is needed");
   const options = parseArgs(process.argv.slice(2));
   await (options.selfTest ? selfTest() : main(options));

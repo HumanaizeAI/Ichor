@@ -70,6 +70,30 @@ node benchmarks/queries.cjs --runs 5 --records 36000 --batch 50 --lookup 5000 --
 python3 benchmarks/catalog.py > .tools/catalog.html  # render the committed samples
 ```
 
+## All 33 Obscura stages
+
+Run the complete obstacle course from the repository root after installing the
+fixtures, browser and binaries below.
+
+```sh
+node benchmarks/course.cjs --runs 11 --json .tools/course.json
+```
+
+The four extraction stages launch the CLI once per sample and verify every
+required and excluded string. The other 29 stages reuse a browser and time
+navigation through the first nonempty result supplied by the page. The runner
+checks that the page was fetched exactly once, matches the pinned manifest
+result and, for the six cold fixtures, checks the DOM separately. It uses a
+1280 × 720 viewport so the last infinite-scroll sentinel fits on screen.
+Direct CDP runs for Ichor, Obscura and Chromium use the same client. Playwright
+uses the same Chromium executable over a pipe. All engines run sequentially.
+
+The JSON includes navigation and readiness times for every successful warm
+sample. A failed warmup or sample suppresses the median and p95 for the
+whole row. Exit 1 saves a report with failed checks. Exit 2 signals a harness
+error. A mismatch with the manifest can also reflect a browser-specific
+expectation. Check the behavior before counting wins or changing the engine.
+
 ## Reproduce
 
 The upstream [head-to-head comparison](https://github.com/h4ckf0r0day/obscura-benchmark/tree/2d7bc304fbb7ebefc44f770938192e3cede87dbd/compare)

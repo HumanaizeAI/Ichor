@@ -153,12 +153,29 @@ class Off(Case):
     def run_suite(self, body, head="", **options):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "sample.py"
-            path.write_text(f"import unittest\n{head}\nclass T(unittest.TestCase):\n{body}\n"
-                            "class Parity(unittest.TestCase):\n    def test_p(self): self.fail()\n")
+            path.write_text(f"import unittest\n{head}\nclass T(unittest.TestCase):\n{body}\n")
             return gate.run_suite(path, io.StringIO(), **options)
 
     def test_run_passes(self):
         self.assertEqual(self.run_suite("    def test_a(self): pass"), (1, set(), []))
+
+    def test_outer_test_filter_does_not_skip_gate_cases(self):
+        with mock.patch.object(unittest.defaultTestLoader, "testNamePatterns", ["*other*"]):
+            self.assertEqual(self.run_suite("    def test_a(self): pass"), (1, set(), []))
+
+    def test_only_cli_parity_is_reserved_for_the_oracle(self):
+        source = ("import unittest\nclass Smoke(unittest.TestCase):\n    def test_ok(self): pass\n"
+                  "class Parity(unittest.TestCase):\n    live = True\n"
+                  "    def test_loopback(self): self.fail('required live regression')\n")
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, "path", sys.path.copy()), \
+             mock.patch.dict(sys.modules):
+            for name in ("cli", "worker"):
+                path = pathlib.Path(folder, name + ".py")
+                path.write_text(source, encoding="utf-8")
+                self.assertEqual(gate.run_suite(path, io.StringIO(), live=False, elsewhere=[name]), (1, set(), []))
+                passed, failures, _ = gate.run_suite(path, io.StringIO(), live=True, elsewhere=[name])
+                self.assertEqual(passed, 1)
+                self.assertEqual(failures, {"Parity.test_loopback"} if name == "worker" else set())
 
     def test_suites_import_their_neighbours(self):
         """A package installed as mcp must not replace tests/mcp.py, nor tests/platform.py the standard module."""
@@ -431,7 +448,7 @@ class Benchmarks(unittest.TestCase):
             (folder / "benchmarks/losses.py").touch()
             (folder / "benchmarks/peers.py").touch()
             for name in ("browser", "runtime", "http", "queries", "load", "report", "playwright", "obstacle",
-                         "profile-cold", "profile-dom", "profile-frameworks", "profile-runtime"):
+                         "profile-cold", "profile-dom", "profile-frameworks", "profile-runtime", "course"):
                 (folder / f"benchmarks/{name}.cjs").touch()
             if without:
                 (folder / without).unlink()
@@ -471,9 +488,9 @@ class Benchmarks(unittest.TestCase):
             with self.subTest(missing=name), self.assertRaises(subprocess.CalledProcessError):
                 self.make("bench-self-test", without=f"benchmarks/{name}.py")
         self.assertEqual(sorted(ran), [f"node benchmarks/{name}.cjs --self-test" for name in
-                                       ("browser", "http", "load", "obstacle", "playwright", "profile-cold", "profile-dom",
+                                       ("browser", "course", "http", "load", "obstacle", "playwright", "profile-cold", "profile-dom",
                                         "profile-frameworks", "profile-runtime", "queries", "report", "runtime")])
-        for name in ("obstacle", "playwright", "queries"):
+        for name in ("course", "obstacle", "playwright", "queries"):
             with self.subTest(missing=name), self.assertRaises(subprocess.CalledProcessError):
                 self.make("bench-self-test", without=f"benchmarks/{name}.cjs")
 

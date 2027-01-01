@@ -39,7 +39,6 @@ SUITES = ("cli", "mcp", "server", "features", "worker", "identity",
 LIVE_SUITES = ("live", "platform", "session", "cli", "mcp", "server", "features", "identity",
                "mcp_live", "webdriver", "storage", "worker")
 UNLISTED = ("html_mismatches",)  # The Makefile runs it on its own.
-ORACLE_CASES = {"Parity"}  # Run by make parity, which needs Obscura.
 LIVE = "live/"  # Starts the entry of a Blood test in live/.
 VERIFIED = ("verified", "verified_live")  # In tests/obscura.json. The second needs the V8 build.
 METHOD_NAME = re.compile(r"[A-Z]\w*\.test_\w+")
@@ -222,15 +221,17 @@ def run_suite(path, stream=None, live=None, elsewhere=()):
     spec = importlib.util.spec_from_file_location("suite_" + path.stem, path)
     module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # Only tests/cli.py's Parity class is run separately by make parity.
+    oracle = {"Parity"} if path.stem == "cli" else set()
     cases = [case for case in vars(module).values() if isinstance(case, type) and issubclass(case, unittest.TestCase)
-             and case.__module__ == spec.name and case.__name__ not in ORACLE_CASES]
+             and case.__module__ == spec.name and case.__name__ not in oracle]
     left = {case.__name__ for case in cases if live is not None and getattr(case, "live", None) is (not live)}
     lost = sorted(left) if path.stem not in elsewhere else []
     cases = [case for case in cases if case.__name__ not in left]
-    suite = unittest.TestSuite(map(unittest.defaultTestLoader.loadTestsFromTestCase, cases))
+    suite = unittest.TestSuite(map(unittest.TestLoader().loadTestsFromTestCase, cases))
     expected = {test_name(test) for group in suite for test in group}
     expected |= {name for name in suite_methods(path.read_text(encoding="utf-8"))
-                 if name.partition(".")[0] not in ORACLE_CASES | left}
+                 if name.partition(".")[0] not in oracle | left}
     result = unittest.TextTestRunner(stream=stream, resultclass=Result).run(suite)
     failed = {test_name(test) for test, _ in result.failures + result.errors} - {None}
     failed |= {test_name(test) for test in result.unexpectedSuccesses}
