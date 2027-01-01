@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 196" width="720" height="196" role="img" aria-labelledby="title">
+  <title id="title">Ichor — Headless browser written in Blood</title>
+  <defs>
+    <linearGradient id="crimson" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ff5e4d"/>
+      <stop offset="48%" stop-color="#df113d"/>
+      <stop offset="100%" stop-color="#8f0024"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0.2" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffdf7a"/>
+      <stop offset="52%" stop-color="#e3a018"/>
+      <stop offset="100%" stop-color="#9e6200"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d70038"/>
+      <stop offset="62%" stop-color="#d4920b"/>
+      <stop offset="100%" stop-color="#d4920b" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- Red & Gold Corinthian Crest -->
+  <g transform="translate(26 24)">
+    <rect x="0" y="0" width="148" height="148" rx="34" fill="#180a0e" stroke="url(#crimson)" stroke-width="3.5"/>
+    <rect x="6" y="6" width="136" height="136" rx="28" fill="none" stroke="url(#gold)" stroke-width="1.2" stroke-opacity="0.6"/>
+    <g transform="translate(10 10)">
+      <path fill="url(#gold)" d="M64 10C74 30 104 50 104 80c0 17-9 30-24 36l-11-9V84l19-5c5-2 8-6 9-12-11-3-22-1-28 6l-2 24h-6l-2-24c-6-7-17-9-28-6 1 6 4 10 9 12l19 5v23l-11 9C33 110 24 97 24 80 24 50 54 30 64 10z"/>
+      <path fill="url(#crimson)" fill-opacity="0.92" d="M64 17c5 11 16 21 24 33-8-5-16-8-24-8s-16 3-24 8c8-12 19-22 24-33z"/>
+    </g>
+  </g>
+  <!-- Wordmark -->
+  <g font-family="Georgia, 'Times New Roman', serif" font-weight="700" letter-spacing="10">
+    <text x="206" y="114" font-size="92" fill="#181216">ICHOR</text>
+  </g>
+  <!-- Red-to-Gold Accent Rule & Subtitle -->
+  <rect x="208" y="130" width="468" height="3" rx="1.5" fill="url(#rule)"/>
+  <circle cx="212" cy="131.5" r="4.5" fill="#d70038"/>
+  <text x="208" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" letter-spacing="3.2" fill="#b37400">HEADLESS BROWSER IN BLOOD</text>
+</svg>

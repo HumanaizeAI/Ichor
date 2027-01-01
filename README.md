@@ -1,23 +1,83 @@
-<img src="assets/ichor.svg" alt="" width="96">
-
-# Ichor
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ichor-banner-dark.svg">
+    <img src="assets/ichor-banner.svg" width="520" alt="Ichor — Headless browser written in Blood">
+  </picture>
 
 **The blood of the gods, put to work on the web.**
 
-Ichor is a headless browser written in [Blood](https://github.com/anomalyco/blood).
-Use it to extract content, inspect documents and automate pages through a JSON worker, MCP, CDP or WebDriver.
+Headless browser for scripts and agents written in [Blood](https://github.com/anomalyco/blood).
 
-Ichor is the blood of the gods. In [*Iliad* 5](https://www.theoi.com/Text/HomerIliad5.html)
-it flows when Diomedes wounds Aphrodite. The mark is a drop of it, cut into a Greek helmet.
+[Benchmarks](#benchmarks) · [Get started](#get-started) · [Commands](#commands) · [Run trusted scripts](#run-trusted-scripts) · [Develop](#develop)
 
-> [!WARNING]
-> **Ichor does not replace [Obscura](https://github.com/h4ckf0r0day/obscura) yet.** The default build works
-> on static pages and has no JavaScript engine. An [opt-in build](#run-trusted-scripts) runs scripts you trust,
-> but not scripts from the public web. The [plan](PLAN.md) lists what is missing.
+</div>
+
+Ichor extracts content, inspects documents, and automates pages through a JSON worker, MCP, CDP, or WebDriver.
+In [*Iliad* 5](https://www.theoi.com/Text/HomerIliad5.html), ichor flows when Diomedes wounds Aphrodite — the mark is a drop of gold blood cut into a Corinthian helmet, framed in Blood crimson.
+
+> [!NOTE]
+> The default build works on static pages with no JavaScript engine. The [opt-in V8 build](#run-trusted-scripts)
+> runs trusted scripts with a build-time Web API snapshot and pre-warmed isolate pool, matching Chromium and Playwright
+> on **27 of 29** browser course stages (including `document.cookie`, ES modules, custom elements, observers, and DOM Range).
+> Public-web script sandboxing remains open — see [Limits](#limits) and [PLAN.md](PLAN.md).
 
 [AdarshJ173's Ichor](https://github.com/AdarshJ173/ichor) is a separate project with the same
 name. It is a desktop browser for Linux, written in Blood, that draws pages with WebKitGTK. The
 Ichor in this repository is a headless tool for scripts and agents.
+
+## Benchmarks
+
+Measured on `main` (`8e4e939`, Apple Silicon) against [Obscura 0.3.0](https://github.com/h4ckf0r0day/obscura), Chromium (CDP), and Playwright using local fixtures with verified outputs.
+
+<div align="center">
+  <img src="assets/ichor-compare.svg" width="820" alt="Ichor vs Obscura, Chromium, and Playwright benchmark comparison">
+</div>
+
+### Agent search-to-source (3-page verified journey)
+
+Warm browser loads `/` → fills `#query` → submits GET form to `/search` → clicks `#hit` → verifies `#answer` on `/source` (4 rotated blocks, 12 measured runs per engine; [raw JSON](benchmarks/results/agent-search-main.json)).
+
+| Engine | Passed | Median | p95 | vs. Ichor |
+| --- | :---: | :---: | :---: | :---: |
+| **Ichor** (`--release --static-v8`) | **12 / 12** | **5.04 ms** *(4.78 ms prior)* | **6.25 ms** | **1×** |
+| **Obscura 0.3.0** | 12 / 12 | 12.69 ms | 13.95 ms | **2.5× slower** |
+| **Chromium** (CDP) | 12 / 12 | 50.22 ms | 51.62 ms | **10.0× slower** |
+| **Playwright** | 12 / 12 | 116.23 ms | 118.71 ms | **23.1× slower** |
+
+### 33-stage browser & extraction course
+
+7 measured runs per stage ([raw JSON](benchmarks/results/course-main.json)). Ichor passes **31 / 33** total (**4 / 4** static extraction + **27 / 29** browser stages, matching Chromium and Playwright; `selection` and `fingerprint` fail the Obscura fixture on all three).
+
+- **Faster than Obscura** on **28 / 31** shared passing stages
+- **Faster than Chromium** on **24 / 27** shared passing stages
+- **Faster than Playwright** on **24 / 27** shared passing stages
+
+| Stage | Ichor | Obscura 0.3.0 | Chromium | Playwright |
+| --- | :---: | :---: | :---: | :---: |
+| `cookies` (`document.cookie`) | **0.85 ms** | 2.97 ms | 2.69 ms | 3.11 ms |
+| `spa-router` (History API) | **0.91 ms** | 3.10 ms | 2.72 ms | 3.06 ms |
+| `static` | **0.99 ms** | 2.93 ms | 2.33 ms | 3.05 ms |
+| `storage-roundtrip` | **1.02 ms** | 3.55 ms | 3.04 ms | 3.52 ms |
+| `async-render` | **1.33 ms** | 5.72 ms | 5.10 ms | 3.27 ms |
+| `observer-mutation` | **1.38 ms** | 5.34 ms | 4.10 ms | 4.53 ms |
+| `es-modules` | **1.57 ms** | 3.23 ms | 3.08 ms | 3.89 ms |
+| `dom-build` (5,000 rows) | **12.00 ms** | 9.46 ms | 29.52 ms | 27.70 ms |
+| `observer-intersection` | **29.39 ms** | 106.47 ms | 83.64 ms | 82.68 ms |
+| `react` *(TurboFan off)* | 8.74 ms | 7.37 ms | **5.75 ms** | 6.17 ms |
+| `vue` *(TurboFan off)* | 11.30 ms | 9.44 ms | **6.69 ms** | 7.21 ms |
+
+### Static CLI extraction vs. Obscura
+
+21 runs per side ([raw JSON](benchmarks/results/static-main.json)).
+
+| Workload | Ichor (wall / CPU) | Obscura 0.3.0 (wall / CPU) | Speedup |
+| --- | :---: | :---: | :---: |
+| `startup` | **3.2 ms** / 2.1 ms | 6.9 ms / 4.6 ms | **2.2× faster** |
+| `markdown small` | **3.7 ms** / 2.3 ms | 11.9 ms / 9.8 ms | **3.2× faster** |
+| `markdown large` | **7.3 ms** / 5.7 ms | 99.6 ms / 111.0 ms | **13.6× faster** *(19.5× less CPU)* |
+
+> [!TIP]
+> `react` and `vue` still trail Chromium because Ichor disables V8 TurboFan (`--no-turbofan`) so script deadlines can always interrupt tight loops. Public-site cookie persistence (`httpbingo.org`, `httpbin.org`, `postman-echo.com`) passes across redirects and fresh-session isolation.
 
 ## Get started
 
@@ -239,8 +299,11 @@ interrupt loops. Neither mode isolates page code from the Ichor process. The
 
 ## Limits
 
-- Public pages remain static. Live pages lack module scripts, `XMLHttpRequest`, cross-origin
-  `fetch()`, POST form submission and full frame support.
+- Public pages remain static. Live pages lack `XMLHttpRequest`, cross-origin
+  `fetch()`, POST form submission, and full frame support. (ES modules, `document.cookie`,
+  custom elements, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `<dialog>`,
+  `Range`/`Selection`, `URL`/`URLSearchParams`, `History`, `Blob`/`FileReader`, `AbortSignal`,
+  `structuredClone`, and Web Crypto basics are implemented on trusted pages.)
 - CDP and WebDriver implement subsets. CDP lacks isolated script worlds and full event coverage.
   Wheel events reach listeners without scrolling the viewport. Do not assume every Playwright or
   Puppeteer call works because the client connects.
