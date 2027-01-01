@@ -65,6 +65,8 @@ function settle() {
   }
 }
 
+// Events now inside a passive listener, where preventDefault has no effect.
+const passiveEvents = new WeakSet();
 class Event {
   #type; #bubbles; #cancelable; #composed; #prevented = false;
   target = null; currentTarget = null; eventPhase = 0; isTrusted = false; timeStamp = clock;
@@ -84,7 +86,7 @@ class Event {
     return (paths.get(this) ?? []).filter(n => shadowsAround(n).every(s => near.includes(s) || !closed.has(s)));
   }
   get defaultPrevented() { return this.#prevented; }
-  preventDefault() { if (this.#cancelable) this.#prevented = true; }
+  preventDefault() { if (this.#cancelable && !passiveEvents.has(this)) this.#prevented = true; }
   stopPropagation() { this.cancelBubble = true; }
   stopImmediatePropagation() { this.cancelBubble = this.stopped = true; }
 }
@@ -108,7 +110,10 @@ class EventTarget {
     if (!listeners.has(this)) listeners.set(this, []);
     const list = listeners.get(this);
     if (list.some(l => l.type === `${type}` && l.callback === callback && l.capture === capture)) return;
-    list.push({ type: `${type}`, callback, capture, once: !!o.once });
+    // Wheel listeners on the window, document or body are passive unless a listener asks otherwise.
+    const rootWheel = `${type}` === 'wheel' && (this === window || this === document || this === document.documentElement || this === document.body);
+    const passive = o.passive === undefined ? rootWheel : !!o.passive;
+    list.push({ type: `${type}`, callback, capture, once: !!o.once, passive });
   }
   removeEventListener(type, callback, options) {
     const capture = !!(typeof options === 'object' && options ? options.capture : options);
@@ -221,7 +226,12 @@ function notify(target, event, capture) {
     if (event.stopped) return;
     if (l.removed || l.type !== event.type || l.capture !== capture) continue;
     if (l.once) target.removeEventListener(l.type, l.callback, l.capture);
-    attempt(() => typeof l.callback === 'function' ? l.callback.call(target, event) : l.callback.handleEvent(event));
+    if (l.passive) passiveEvents.add(event);
+    try {
+      attempt(() => typeof l.callback === 'function' ? l.callback.call(target, event) : l.callback.handleEvent(event));
+    } finally {
+      if (l.passive) passiveEvents.delete(event);
+    }
   }
 }
 

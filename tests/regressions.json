@@ -121,6 +121,7 @@
   "SessionTests.test_typing",
   "SessionTests.test_untrusted_pages_stay_static",
   "SessionTests.test_values",
+  "SessionTests.test_wheel_scrolls_the_viewport_unless_canceled",
   "TrustedOriginTests.test_only_the_exact_origin_is_trusted",
   "TrustedOriginTests.test_values_that_are_not_one_origin_are_usage_errors",
   "WebDriverLiveTests.test_live_page_reads_the_same",

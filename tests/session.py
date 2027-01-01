@@ -50,6 +50,9 @@ PAGES = {
              "for (const type of ['keydown', 'keypress', 'keyup']) document.addEventListener(type, (e) => log.push([type, e.target.id, e.key, e.code, e.shiftKey, e.repeat]));"
              "get('form').addEventListener('submit', (e) => { e.preventDefault(); log.push('submit ' + get('name').value); });"
              "get('pad').addEventListener('wheel', (e) => log.push(['wheel', e.deltaX, e.deltaY, e.clientX, e.ctrlKey]));</script>",
+    "/wheel": "<body style='margin:0'><div id=field style='width:4000px;height:6000px'></div>"
+              "<script>globalThis.log = []; const field = document.getElementById('field');"
+              "field.addEventListener('wheel', e => log.push([e.clientX, e.clientY, e.pageX, e.pageY, scrollX, scrollY]));</script>",
     "/paint": "<body style='margin:0;background:#0000ff'><div id=box style='width:50px;height:40px;background:#ff0000'></div>"
               "<script>const made = document.createElement('div'); made.setAttribute('style', 'width:50px;height:40px;background:#ffff00'); document.body.append(made);</script></body>",
 }
@@ -391,6 +394,31 @@ class SessionTests(SessionCase):
         self.assertEqual(tab.value("[scrollX, scrollY, get('pad').getBoundingClientRect().x + 5]"), [0, 0, x])
         tab.ok("Input.dispatchMouseEvent", {**wheel, "x": 1200, "y": 700})  # Nothing listens there.
         self.assertEqual(tab.value("log.length"), 1)
+
+    def test_wheel_scrolls_the_viewport_unless_canceled(self):
+        tab = self.tab("/wheel")
+
+        def wheel(dx, dy):
+            tab.ok("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 30, "y": 40, "deltaX": dx, "deltaY": dy})
+
+        wheel(12, 125)
+        self.assertEqual(tab.value("[scrollX, scrollY, pageXOffset, pageYOffset, document.scrollingElement.scrollLeft,"
+                                   " document.scrollingElement.scrollTop, field.getBoundingClientRect().x, field.getBoundingClientRect().y]"),
+                         [12, 125, 12, 125, 12, 125, -12, -125])
+        tab.value("document.addEventListener('wheel', e => e.preventDefault(), {passive: false, once: true})")
+        wheel(4, 42)
+        self.assertEqual(tab.value("[scrollX, scrollY, log]"),
+                         [12, 125, [[30, 40, 30, 40, 0, 0], [30, 40, 42, 165, 12, 125]]])
+        tab.value("field.addEventListener('wheel', e => e.preventDefault(), {passive: true, once: true})")
+        wheel(-8, 20)
+        self.assertEqual(tab.value("[scrollX, scrollY]"), [4, 145])
+        for _ in range(40):
+            wheel(1, 2)
+        self.assertEqual(tab.value("[scrollX, scrollY, log.length]"), [44, 225, 43])
+        wheel(10000, 10000)
+        self.assertEqual(tab.value("[scrollX + innerWidth, scrollY + innerHeight]"), [4000, 6000])
+        wheel(-10000, -10000)
+        self.assertEqual(tab.value("[scrollX, scrollY]"), [0, 0])
 
     def test_invalid_input_events_do_not_reach_the_page(self):
         tab = self.tab("/keys")
