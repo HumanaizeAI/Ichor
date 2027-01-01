@@ -935,7 +935,7 @@ function runTimers() {
 }
 return text => {
   const command = JSON.parse(text);
-  if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, requests: [], timer: null });
+  if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, scrolled, requests: [], timer: null });
   if (command.op !== 'response') trimConsole();
   // A response continues the command that asked for it, so its result stays in the reply.
   if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; awaited = null; }
@@ -961,7 +961,7 @@ return text => {
   const { finish, value: result, ...rest } = answer;
   const value = finish ? finish() : result;
   if (finish) Object.assign(rest, { type: 'object', text: undefined }); // The text is in the value.
-  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, version, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next, news: news() });
+  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, version, scrolled, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next, news: news() });
   return `{"value":${value},${reply.slice(1)}`;
 };
 }

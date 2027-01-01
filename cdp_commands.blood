@@ -390,11 +390,14 @@ priv fn cdp_command(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
     if method.starts_with("Network.") { return cdp_network(store, mut c, at, view_now, method, params) }
     if method.starts_with("Page.") { return cdp_page(store, mut c, at, view_now, method, params) }
     match method {
-        "Emulation.setDeviceMetricsOverride" => cdp_metrics(mut c.sessions[at], params),
-        "Emulation.clearDeviceMetricsOverride" => {
-            c.sessions[at].width = BROWSER_WIDTH
-            c.sessions[at].height = BROWSER_HEIGHT
-            .Ok("{}")
+        "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride" => {
+            if method == "Emulation.setDeviceMetricsOverride" {
+                let _ = cdp_metrics(mut c.sessions[at], params)?
+            } else {
+                c.sessions[at].width = BROWSER_WIDTH
+                c.sessions[at].height = BROWSER_HEIGHT
+            }
+            cdp_scroll(store, mut c, at, tab, .None, .Null)
         },
         "Emulation.setUserAgentOverride" => cdp_agent(store, mut c, at, view_now, params),
         "Emulation.setEmulatedMedia" => cdp_media(store, mut c, at, view_now, params),

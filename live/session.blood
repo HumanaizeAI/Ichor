@@ -79,7 +79,7 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
                 }
                 d.sent.clone()
             }) ?? ""
-            return .Ok(LiveUpdate { handle: page, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news })
+            return .Ok(LiveUpdate { handle: page, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news, scroll: reply.scroll })
         }
         let request = waiting[answered].clone()
         answered += 1
@@ -119,6 +119,7 @@ priv struct LiveAnswer {
     waiting: bool = false
     timer: Option<u64> = .None
     news: u64 = 0
+    scroll: ScrollOffset = ScrollOffset {}
     requests: Vec<LiveRequest> = []
 }
 
@@ -143,6 +144,9 @@ priv fn live_answer(text: str) -> LiveAnswer fails { std.json.Bad } {
         waiting: live_raw(root, "waiting")? == "true",
     }
     answer.news = std.num.parse_u64(live_raw(root, "news")?) ?? 0
+    if root.opt_field("scrolled")? is .Some(pos) {
+        answer.scroll = ScrollOffset { x: pos.field("x")?.as_u64()?, y: pos.field("y")?.as_u64()? }
+    }
     let timer = live_raw(root, "timer")?
     if timer != "null" { answer.timer = .Some(std.num.parse_u64(timer) ?? 0) }
     if root.opt_field("requests")? is .Some(list) {

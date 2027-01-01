@@ -544,8 +544,10 @@ class CdpServerTests(CdpCase):
         self.assertEqual((snapshot["scrollOffsetX"], snapshot["scrollOffsetY"]), (500, 19700))
         self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [400, 300])
         self.assertEqual(client.ok("DOM.getNodeForLocation", {"x": 450, "y": 350}, session)["nodeId"], tail["nodeId"])
-        png = client.ok("Page.captureScreenshot", session=session)["data"]
-        self.assertEqual(decode_png(base64.b64decode(png))[2](450, 350), (255, 0, 0))
+        client.ok("Page.startScreencast", {"format": "png"}, session)
+        frame = client.until("Page.screencastFrame")["params"]
+        self.assertEqual((frame["metadata"]["scrollOffsetX"], frame["metadata"]["scrollOffsetY"]), (500, 19700))
+        self.assertEqual(decode_png(base64.b64decode(frame["data"]))[2](450, 350), (255, 0, 0))
         client.ok("Emulation.setDeviceMetricsOverride", {"width": 1000, "height": 600}, session)
         self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [900, 500])
 
@@ -837,10 +839,10 @@ class CdpLiveTests(CdpCase):
             return self.node(self.client, self.session, selector)
 
         def check(y, height):
+            metrics = self.ok("Page.getLayoutMetrics")
             pos = self.evaluate("[innerHeight,scrollY,pageYOffset,document.documentElement.scrollTop,"
                                 "document.getElementById('box').getBoundingClientRect().top]", returnByValue=True)
             self.assertEqual(pos["result"]["value"], [height, y, y, y, 1500 - y])
-            metrics = self.ok("Page.getLayoutMetrics")
             for key in ("layoutViewport", "visualViewport", "cssLayoutViewport", "cssVisualViewport"):
                 self.assertEqual((metrics[key]["pageY"], metrics[key]["clientHeight"]), (y, height))
             self.assertEqual(self.ok("DOM.getContentQuads", box)["quads"][0][1], 1500 - y)
@@ -870,8 +872,11 @@ class CdpLiveTests(CdpCase):
         resize(900)
         check(1640, 900)
         self.evaluate("scrollTo(0, 1100)")
-        self.ok(scroll, box)
         check(1100, 900)
+        self.ok("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 10, "y": 410, "deltaX": 0, "deltaY": 30})
+        check(1130, 900)
+        self.ok(scroll, box)
+        check(1130, 900)
         self.ok(scroll, {"backendNodeId": node("#start")})
         check(0, 900)
 

@@ -482,6 +482,7 @@ const remoteCommands = {
   },
   /** The opposite of `place`. */
   resolve({ prefix, group, ...at }) { replying(() => ({ object: remote(elementAt(at), { prefix, group }) })); },
+  scrollPage({ x, y }) { replying(() => { scrollPage(x, y); return {}; }); },
   edit({ what, ...at }) {
     replying(() => {
       const element = elementAt(at);

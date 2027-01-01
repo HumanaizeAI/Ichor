@@ -159,12 +159,12 @@ priv fn cdp_cast(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at:
     let .Some(cast) = c.sessions[at].cast else { return }
     let (width, height) = (c.sessions[at].width, c.sessions[at].height)
     cast.due = false
-    if browser_shot(store, tab, width, height) is .Ok(data) {
+    if browser_frame(store, tab, width, height) is .Ok((data, scroll)) {
         cast.sent += 1
         cast.waiting = true
         let time = std.sys.Clock.wall().ns / 1_000_000_000
         let session = c.sessions[at].id.clone()
-        c.after.push(cdp_event(session, "Page.screencastFrame", "{\"data\":\"$data\",\"sessionId\":${cast.sent},\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":$width,\"deviceHeight\":$height,\"scrollOffsetX\":0,\"scrollOffsetY\":0,\"timestamp\":$time}}"))
+        c.after.push(cdp_event(session, "Page.screencastFrame", "{\"data\":\"$data\",\"sessionId\":${cast.sent},\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":$width,\"deviceHeight\":$height,\"scrollOffsetX\":${scroll.x},\"scrollOffsetY\":${scroll.y},\"timestamp\":$time}}"))
     }
     c.sessions[at].cast = .Some(cast)
 }
