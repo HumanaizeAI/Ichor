@@ -198,14 +198,19 @@ let active = null, valueAtFocus = '';
 const isText = e => e instanceof HTMLTextAreaElement ||
   e instanceof HTMLInputElement && !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/i.test(e.type);
 const isEditable = e => e.hasAttribute('contenteditable') && lower(e.getAttribute('contenteditable')) !== 'false';
-const isDisabled = e => /^(button|input|select|textarea|option)$/.test(e.localName) &&
-  (e.hasAttribute('disabled') || e.closest('fieldset[disabled]') !== null);
+function isDisabled(e) {
+  if (!/^(button|input|select|textarea|option)$/.test(e.localName)) return false;
+  if (e.hasAttribute('disabled')) return true;
+  for (let id = parentElementOf(idOf(e)); id !== null; id = parentElementOf(id)) {
+    if (tagOf(id) === 'fieldset' && attrOf(id, 'disabled') !== null) return true;
+  }
+  return false;
+}
 const canFocus = e => e.isConnected && !isDisabled(e) && (/^(button|select|textarea)$/.test(e.localName) ||
   e.localName === 'input' && lower(e.type) !== 'hidden' || /^(a|area)$/.test(e.localName) && e.hasAttribute('href') ||
   e.hasAttribute('tabindex') || isEditable(e));
 const focused = () => active?.isConnected ? active : null;
-function commit() {
-  const element = focused();
+function commit(element = focused()) {
   if (!element || !isText(element) || element.value === valueAtFocus) return;
   valueAtFocus = element.value;
   fire(element, new Event('change', { bubbles: true }));
@@ -213,7 +218,7 @@ function commit() {
 function moveFocus(next) {
   const old = focused();
   if (old === next) return;
-  commit();
+  commit(old);
   active = null;
   if (old) {
     fire(old, new FocusEvent('blur', { relatedTarget: next }));
@@ -373,7 +378,7 @@ const BLOCK = /^(html|body|address|article|aside|blockquote|center|dd|details|di
 const FONT = { __proto__: null, h1: 32, h2: 24, h3: 18.72, h4: 16, h5: 13.28, h6: 10.72 };
 const MARGIN = { __proto__: null, h1: 21.44, h2: 19.92, h3: 18.72, h4: 21.28, h5: 22.18, h6: 24.98, p: 16, ul: 16, ol: 16, dl: 16, pre: 16, blockquote: 16, figure: 16, hr: 8 };
 const MAX_DEPTH = 300; // Deeper elements get no box.
-let boxes = new Map(), boxesFor = '';
+let boxes = new Map(), boxesFor = '', hitOrder = null;
 const px = text => { const m = /^\s*(\d+(?:\.\d+)?)(?:px)?\s*$/.exec(text ?? ''); return m ? +m[1] : null; };
 function look(id) {
   const tag = tagOf(id), style = attrOf(id, 'style') === null ? null : styleOf(wrap(id));
@@ -484,6 +489,7 @@ function layOut() {
   const key = `${version} ${view.width} ${view.height}`;
   if (key === boxesFor) return boxes;
   boxesFor = key;
+  hitOrder = null;
   boxes = rendered();
   if (boxes) return boxes;
   boxes = new Map();
@@ -524,16 +530,16 @@ const scrollTo = (x, y) => scrollPage(...scrollArgs(x, y, scrolled));
 const scrollBy = (x, y) => { const [dx, dy] = scrollArgs(x, y, { x: 0, y: 0 }); scrollPage(scrolled.x + (+dx || 0), scrolled.y + (+dy || 0)); };
 function hit(x, y) {
   if (!(x >= 0 && y >= 0 && x < view.width && y < view.height)) return null;
-  let found = null;
   x += scrolled.x;
   y += scrolled.y;
-  const order = layOut();
+  const layout = layOut();
   // Later elements lie above earlier ones, and children above their parent.
-  for (const id of idsIn(0)) {
-    const b = order.get(id);
-    if (b && x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height) found = id;
+  hitOrder ??= idsIn(0).filter(id => layout.has(id));
+  for (let i = hitOrder.length - 1; i >= 0; i--) {
+    const id = hitOrder[i], b = layout.get(id);
+    if (x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height) return wrap(id);
   }
-  return found === null ? document.documentElement : wrap(found);
+  return document.documentElement;
 }
 
 // Install
@@ -576,7 +582,8 @@ define(Element, {
   },
 });
 define(HTMLElement, {
-  focus() { if (canFocus(this)) moveFocus(this); },
+  // moveFocus checks the target after blur. Only preflight when focus could be lost.
+  focus() { if (!active || canFocus(this)) moveFocus(this); },
   blur() { if (focused() === this) moveFocus(null); },
   get offsetWidth() { return Math.round(rectOf(this).width); },
   get offsetHeight() { return Math.round(rectOf(this).height); },
@@ -641,7 +648,9 @@ function mouse({ type, x, y, button = 'none', buttons = 0, clickCount = 0, modif
     for (const e of entered.reverse()) if (!left.includes(e)) fire(e, new MouseEvent('mouseenter', { ...quiet, relatedTarget: old }));
   }
   if (!target) { if (type === 'mouseReleased') pressed = null; return; }
-  const usable = !target.closest('button, input, select, textarea') || !isDisabled(target.closest('button, input, select, textarea'));
+  let control = target;
+  while (control && !/^(button|input|select|textarea)$/.test(control.localName)) control = control.parentElement;
+  const usable = !control || !isDisabled(control);
   const both = (up, name) => { fire(target, new PointerEvent('pointer' + up, pointer)); return !usable || fire(target, new MouseEvent(name, init)); };
   if (type === 'mouseMoved') both('move', 'mousemove');
   else if (type === 'mouseWheel') { if (fire(target, new WheelEvent('wheel', { ...init, deltaX, deltaY }))) scrollBy(deltaX, deltaY); }
