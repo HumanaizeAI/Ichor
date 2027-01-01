@@ -297,6 +297,11 @@ def assemble(target, home, tests=False):
         with open(live / "v8.cc", "a", encoding="utf-8") as glue:
             glue.write('\n#include "session.inc"\n')
     apis = (ROOT / "live/platform.js").read_text(encoding="utf-8")
+    apis += '\n' + (ROOT / 'live/charset.js').read_text(encoding='utf-8')
+    index = sources["shift_jis.blood"].split('r#"', 1)[1].split('"#', 1)[0].replace(" ", "").replace("\n", "")
+    if len(index) != 60 * 188:
+        sys.exit("build-live: invalid Shift_JIS index")
+    apis = replace_once(apis, "//! SHIFT_JIS_INDEX", index, "live/charset.js")
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
                        apis, "live/web.js")
     # One-shot evaluation never enters the session command loop.

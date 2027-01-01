@@ -24,12 +24,51 @@ priv fn windows_1252(body: [u8]) -> str {
     (move out).into_str_lossy()
 }
 
+/// Read one Shift_JIS page. A bad pair consumes its second byte only if it isn't ASCII.
+priv fn shift_jis(body: [u8]) -> str {
+    let out = ""
+    let i = 0u64
+    while i < body.len() {
+        let b = body[i]
+        i += 1
+        if b < 0x80 {
+            out.push_byte(b)
+        } else if b == 0x80 {
+            out.push("\u{80}")
+        } else if b >= 0xa1 && b <= 0xdf {
+            if std.text.Char.check(0xff61 + (b - 0xa1).to_u32()) is .Some(ch) { std.text.push_char(mut out, ch) }
+        } else if i < body.len() && ((b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc)) {
+            let trail = body[i]
+            if trail >= 0x40 && trail <= 0xfc && trail != 0x7f {
+                let row = if b < 0xa0 { b - 0x81 } else { b - 0xc1 }
+                let col = if trail < 0x7f { trail - 0x40 } else { trail - 0x41 }
+                // The index starts each row with a newline and pads every entry to three UTF-8 bytes.
+                let at = 1 + row.to_u64() * (1 + 188 * 3) + col.to_u64() * 3
+                let ch = std.text.decode_char(SHIFT_JIS_INDEX, at).c
+                std.text.push_char(mut out, ch)
+                if ch != 0xfffd || trail >= 0x80 { i += 1 }
+            } else {
+                out.push("�")
+                if trail >= 0x80 { i += 1 }
+            }
+        } else {
+            out.push("�")
+        }
+    }
+    out
+}
+
 /// The lowercase value after `charset=`, or "" when absent.
 priv fn charset_label(text: str) -> str {
     let lower = std.text.ascii_lower_str(text)
-    let at = lower.find("charset=") catch { NotFound => return "" }
+    let at = lower.find("charset") catch { NotFound => return "" }
+    at += 7
+    while at < lower.len() && std.text.is_ascii_space(lower.byte(at)) { at += 1 }
+    if at == lower.len() || lower.byte(at) != '=' { return "" }
+    at += 1
+    while at < lower.len() && std.text.is_ascii_space(lower.byte(at)) { at += 1 }
     let label = ""
-    for i in at + 8..lower.len() {
+    for i in at..lower.len() {
         let b = lower.byte(i)
         if b == 34 || b == 39 {
             if label.is_empty() { continue }
@@ -42,11 +81,31 @@ priv fn charset_label(text: str) -> str {
 }
 
 /// HTML limits the search for a `<meta>` charset to the first 1024 bytes.
-priv fn meta_charset(body: [u8]) -> str {
-    let end = std.num.min(body.len(), 1024)
-    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(body[0..end]))
-    let at = head.find("<meta") catch { NotFound => return "" }
-    charset_label(head[at..])
+priv fn meta_charset(body: [u8]) -> str fails { html.ParseError } {
+    let head = body[0..std.num.min(body.len(), 1024)]
+    let at = 0u64
+    let used = 0u64
+    loop {
+        at = find_or_end(head, at, '<')
+        if at == head.len() { return "" }
+        if head[at..].starts_with(b"<!--") {
+            let ignored = ""
+            at = read_comment(head, at + 4, mut ignored)
+            continue
+        }
+        at += 1
+        if !tag_name_at(head, at, "meta") { continue }
+        let tag = HtmlTag {}
+        let next = read_tag(head, at, mut tag, mut used)?
+        let .Some(end) = next else { return "" }
+        at = end
+        let content = ""
+        for attr in tag.attrs {
+            if attr.name == "charset" { return std.text.ascii_lower_str(attr.value.trim()) }
+            if attr.name == "content" { content = charset_label(attr.value) }
+        }
+        if !content.is_empty() { return content }
+    }
 }
 
 /// Decodes with the byte order mark, then the HTTP charset, then `<meta>`. Undeclared pages are
@@ -56,13 +115,14 @@ pub fn decode(body: [u8], content_type: str) -> Result<str, str> {
         return .Ok(std.text.from_utf8_lossy(body[3..]))
     }
     let label = charset_label(content_type)
-    if label.is_empty() { label = meta_charset(body) }
+    if label.is_empty() { label = meta_charset(body) catch { e => return .Err("HTML parse failed: $e") } }
     match label {
         "" => {
             let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => windows_1252(body) }
             .Ok(move text)
         },
         "utf-8" | "utf8" => .Ok(std.text.from_utf8_lossy(body)),
+        "csshiftjis" | "ms932" | "ms_kanji" | "shift-jis" | "shift_jis" | "sjis" | "windows-31j" | "x-sjis" => .Ok(shift_jis(body)),
         "windows-1252" | "cp1252" | "iso-8859-1" | "iso8859-1" | "latin1" | "us-ascii" | "ascii" => .Ok(windows_1252(body)),
         _ => .Err("unsupported page charset (use --dump original for the raw bytes)"),
     }

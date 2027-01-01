@@ -121,26 +121,30 @@ class TextEncoder {
 }
 
 class TextDecoder {
+  #encoding = 'utf-8';
   #fatal; #ignoreBOM; #state = freshState(); #started = false; #streaming = false;
   constructor(label = 'utf-8', options = {}) {
     label = `${label}`;
     options = optionsOf(options);
-    if (!/^[\t\n\f\r ]*(?:(?:unicode-1-1-)?utf-8|utf8|unicode11utf8|(?:x-)?unicode20utf8)[\t\n\f\r ]*$/i.test(label)) {
-      throw new RangeError('only the utf-8 encoding is supported');
+    if (/^[\t\n\f\r ]*(?:csshiftjis|ms932|ms_kanji|shift[-_]jis|sjis|windows-31j|x-sjis)[\t\n\f\r ]*$/i.test(label)) {
+      this.#encoding = 'shift_jis';
+    } else if (!/^[\t\n\f\r ]*(?:(?:unicode-1-1-)?utf-8|utf8|unicode11utf8|(?:x-)?unicode20utf8)[\t\n\f\r ]*$/i.test(label)) {
+      throw new RangeError('unsupported encoding');
     }
     this.#fatal = !!options.fatal;
     this.#ignoreBOM = !!options.ignoreBOM;
   }
-  get encoding() { this.#fatal; return 'utf-8'; }
+  get encoding() { return this.#encoding; }
   get fatal() { return this.#fatal; }
   get ignoreBOM() { return this.#ignoreBOM; }
   decode(input, options) {
     if (!this.#streaming) {
-      this.#state = freshState();
+      this.#state = this.#encoding === 'shift_jis' ? { lead: 0 } : freshState();
       this.#started = false;
     }
     const bytes = bytesOf(input);
     this.#streaming = !!optionsOf(options).stream;
+    if (this.#encoding === 'shift_jis') return textOf(readShiftJis(this.#state, bytes, this.#fatal, !this.#streaming));
     let units = readUtf8(this.#state, bytes, this.#fatal, !this.#streaming);
     if (units.length && !this.#started) {
       this.#started = true;
