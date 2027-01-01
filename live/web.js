@@ -330,25 +330,27 @@ const besideOf = (id, step) => elementFrom(call(step, id), step);
 const childrenOf = id => { const found = call('children', id); return found === '' ? [] : found.split(' ').map(Number); };
 const childElementsOf = id => childrenOf(id).filter(tagOf);
 const need = node => { if (!(node instanceof Node)) throw new TypeError('argument is not a Node'); return idOf(node); };
-/** Indexes of the elements under `id` with this tag, and with this class unless it is ''. An array
-    given as `parents` receives the index of each one's parent, as text, for comparing only. */
-const idsIn = (id, tag = '*', name = '', parents = null) => {
-  const found = withText(parents ? 'placed' : 'elements', id, tag, name);
-  if (found === '') return [];
+/** Visit the matching elements in tree order until visit returns true. With placement,
+    Blood prefixes each run of siblings with their parent's index. */
+const visitElements = (id, tag, name, placed, visit) => {
+  const found = withText(placed ? 'placed' : 'elements', id, tag, name);
+  if (found === '') return;
   const parts = found.split(' ');
-  const ids = [];
   const plain = tag !== '*' && PLAIN_TAG.test(tag);
-  let parent;
   for (let i = 0; i < parts.length;) {
-    if (parents && parts[i][0] === ':') parent = parts[i++];
+    const newParent = placed && parts[i][0] === ':';
+    if (newParent) i++;
     const n = +parts[i++];
-    ids.push(n);
     if (tag === '*') {
       const name = parts[i++];
       types[n] ??= name;
     } else if (plain) types[n] = tag;
-    if (parents) parents.push(parent);
+    if (visit(n, newParent)) break;
   }
+};
+const idsIn = (id, tag = '*', name = '') => {
+  const ids = [];
+  visitElements(id, tag, name, false, n => { ids.push(n); });
   return ids;
 };
 /** The first of idsIn(id, tag, name), or null. */
@@ -498,14 +500,18 @@ class Node extends EventTarget {
   get lastElementChild() { return wrap(elementFrom(call('last', this.#id), 'prev')); }
   querySelector(selector) {
     const list = parseSelector(selector);
-    const { tag, name, tests, id } = list[0][0];
-    if (list.length === 1 && list[0].length === 1) { // Blood can answer these alone.
-      if (id !== null) return wrap(withText('byId', this.#id, id));
-      if (tests.length === 0) return wrap(firstIn(this.#id, tag ?? '*', name));
+    if (list.length === 1) {
+      const steps = list[0], { tag, name, tests, id } = steps.at(-1);
+      if (steps.length === 1 && id !== null) return wrap(withText('byId', this.#id, id));
+      // Check the first candidate before asking Blood for the whole subtree.
+      const first = firstIn(this.#id, tag ?? '*', name);
+      if (first === null || (steps.length === 1 && !tests.length)) return wrap(first);
+      siblings.clear();
+      if (matchesFrom(first, steps, steps.length - 1, null, true)) return wrap(first);
     }
-    return select(this, selector, true)[0] ?? null;
+    return select(this, list, true)[0] ?? null;
   }
-  querySelectorAll(selector) { return select(this, selector, false); }
+  querySelectorAll(selector) { return select(this, parseSelector(selector), false); }
   getElementsByTagName(tag) { return listOf(elementsIn(this.#id, lower(tag))); }
   getElementsByTagNameNS(space, name) {
     space = space === '' ? null : space;
@@ -1233,32 +1239,26 @@ function matchesAny(id, list, scope = null) {
   for (const steps of list) if (matchesFrom(id, steps, steps.length - 1, scope)) return true;
   return false;
 }
-function select(root, selector, first) {
-  const list = parseSelector(selector);
+function select(root, list, first) {
   siblings.clear();
   const found = new NodeList();
-  const last = list[0].at(-1);
   // Only elements with the last step's tag and class can match, so ask Blood for just those.
   const one = list.length === 1 ? list[0] : null;
-  // idsIn already checked the last tag and class. For child and descendant
+  const last = one?.at(-1);
+  const simple = one?.length === 1 && !last.tests.length;
+  // Blood already checked the last tag and class. For child and descendant
   // selectors the remaining answer is identical for siblings in this query.
   const byParent = one && !last.tests.length && (last.link === ' ' || last.link === '>');
-  const parents = byParent ? [] : null;
-  const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name, parents) : idsIn(idOf(root));
-  let previous, matches;
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
+  let matches;
+  visitElements(idOf(root), last?.tag ?? '*', last?.name ?? '', byParent, (id, newParent) => {
     if (byParent) {
-      const parent = parents[i];
-      if (parent !== previous) {
-        previous = parent;
-        matches = matchesFrom(id, one, one.length - 1, null, true);
-      }
-      if (!matches) continue;
-    } else if (!(one ? matchesFrom(id, one, one.length - 1, null, true) : matchesAny(id, list))) continue;
+      if (newParent) matches = matchesFrom(id, one, one.length - 1, null, true);
+    } else if (!one) matches = matchesAny(id, list);
+    else matches = simple || matchesFrom(id, one, one.length - 1, null, true);
+    if (!matches) return false;
     found[found.length] = wrappers[id] ?? wrap(id);
-    if (first) break;
-  }
+    return first;
+  });
   return found;
 }
 
