@@ -37,6 +37,11 @@ PAGES = {
     "/boxes": "<style>body{margin:0}</style><title>Boxes</title><div id=a style='margin:10px 20px;padding:5px;border:2px solid;width:100px;height:30px'></div>"
               "<h2 id=h>Plans</h2><form><label for=who>Name</label><input id=who required value=Ann><input type=hidden id=token value=x></form>"
               "<p id=gone hidden>secret</p><div id=tall style='height:2000px'></div>",
+    "/long-scroll": '<!doctype html><body style="margin:0">' + '<div style="height:20px"></div>' * 1000
+                    + '<div id="tail" style="margin-left:900px;width:100px;height:100px;background:#ff0000"></div></body>',
+    "/scroll": '<!doctype html><html><body style="margin:0"><div id="start" style="height:40px"></div><div style="height:1460px"></div>'
+               '<div id="box" style="height:40px;width:70px"></div><div id="hide" style="display:none">hidden</div>'
+               '<div id="end" style="height:1000px"></div></body></html>',
     "/scripted": "<title>Scripted</title><p id=n class='a b'>text</p><input id=box><button id=go>Go</button><noscript><b>no</b></noscript><i id=last></i>"
                  "<script>globalThis.seen = []; const get = (id) => document.getElementById(id);"
                  "get('box').addEventListener('focus', () => seen.push('focus'));"
@@ -527,6 +532,23 @@ class CdpServerTests(CdpCase):
                 client.ok("DOM.discardSearchResults", {"searchId": found["searchId"]}, session)
                 self.fails(client, "DOM.getSearchResults", {"searchId": found["searchId"], "fromIndex": 0, "toIndex": 1}, session)
 
+    def test_scroll_to_last_box(self):
+        client, _, session = self.page(self.base + "/long-scroll")
+        client.ok("Emulation.setDeviceMetricsOverride", {"width": 500, "height": 400}, session)
+        tail = {"nodeId": self.node(client, session, "#tail")}
+        self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [900, 20000])
+        client.ok("DOM.scrollIntoViewIfNeeded", tail, session)
+        viewport = client.ok("Page.getLayoutMetrics", session=session)["layoutViewport"]
+        self.assertEqual((viewport["pageX"], viewport["pageY"]), (500, 19700))
+        snapshot = client.ok("DOMSnapshot.captureSnapshot", {"computedStyles": []}, session)["documents"][0]
+        self.assertEqual((snapshot["scrollOffsetX"], snapshot["scrollOffsetY"]), (500, 19700))
+        self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [400, 300])
+        self.assertEqual(client.ok("DOM.getNodeForLocation", {"x": 450, "y": 350}, session)["nodeId"], tail["nodeId"])
+        png = client.ok("Page.captureScreenshot", session=session)["data"]
+        self.assertEqual(decode_png(base64.b64decode(png))[2](450, 350), (255, 0, 0))
+        client.ok("Emulation.setDeviceMetricsOverride", {"width": 1000, "height": 600}, session)
+        self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [900, 500])
+
     def test_geometry(self):
         client, target, session = self.page(self.base + "/boxes")
         client.ok("Emulation.setDeviceMetricsOverride", {"width": 400, "height": 300, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -804,6 +826,54 @@ class CdpLiveTests(CdpCase):
 
     def call(self, function, *args, **params):
         return self.ok("Runtime.callFunctionOn", {"functionDeclaration": function, "arguments": list(args), **params})
+
+    def test_scroll_into_view_if_needed(self):
+        self.ok("Page.navigate", {"url": self.base + "/scroll"})
+
+        def resize(height):
+            self.ok("Emulation.setDeviceMetricsOverride", {"width": 500, "height": height, "deviceScaleFactor": 1, "mobile": False})
+
+        def node(selector):
+            return self.node(self.client, self.session, selector)
+
+        def check(y, height):
+            pos = self.evaluate("[innerHeight,scrollY,pageYOffset,document.documentElement.scrollTop,"
+                                "document.getElementById('box').getBoundingClientRect().top]", returnByValue=True)
+            self.assertEqual(pos["result"]["value"], [height, y, y, y, 1500 - y])
+            metrics = self.ok("Page.getLayoutMetrics")
+            for key in ("layoutViewport", "visualViewport", "cssLayoutViewport", "cssVisualViewport"):
+                self.assertEqual((metrics[key]["pageY"], metrics[key]["clientHeight"]), (y, height))
+            self.assertEqual(self.ok("DOM.getContentQuads", box)["quads"][0][1], 1500 - y)
+            self.assertEqual(self.ok("DOM.getBoxModel", box)["model"]["border"][1], 1500 - y)
+
+        resize(400)
+        box = {"nodeId": node("#box")}
+        scroll = "DOM.scrollIntoViewIfNeeded"
+        check(0, 400)
+        self.ok(scroll, box)
+        check(1320, 400)
+        resize(300)
+        self.ok(scroll, box)
+        check(1320, 300)
+        resize(200)
+        self.ok(scroll, box)
+        check(1420, 200)
+        for bad in (node("#hide"), 999999):
+            self.fails(self.client, scroll, {"nodeId": bad}, self.session, -32000)
+        self.fails(self.client, scroll, {**box, "rect": {"x": 0}}, self.session, -32602)
+        check(1420, 200)
+        end = self.ok("DOM.resolveNode", {"nodeId": node("#end")})["object"]["objectId"]
+        self.ok(scroll, {"objectId": end})
+        check(1940, 200)
+        self.ok(scroll, {"objectId": end, "rect": {"x": 0, "y": 900, "width": 5, "height": 5}})
+        check(2340, 200)
+        resize(900)
+        check(1640, 900)
+        self.evaluate("scrollTo(0, 1100)")
+        self.ok(scroll, box)
+        check(1100, 900)
+        self.ok(scroll, {"backendNodeId": node("#start")})
+        check(0, 900)
 
     def test_results_describe_every_kind_of_value(self):
         for expression, want in (
