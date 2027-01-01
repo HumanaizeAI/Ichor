@@ -37,7 +37,7 @@ REGRESSIONS = ROOT / "tests/regressions.json"
 SUITES = ("cli", "mcp", "server", "features", "worker", "identity",
           "mcp_live", "webdriver", "storage")
 LIVE_SUITES = ("live", "platform", "blob", "session", "cli", "mcp", "server", "features", "identity",
-               "mcp_live", "webdriver", "storage", "worker")
+               "mcp_live", "webdriver", "storage", "worker", "navigation")
 UNLISTED = ("html_mismatches",)  # The Makefile runs it on its own.
 LIVE = "live/"  # Starts the entry of a Blood test in live/.
 VERIFIED = ("verified", "verified_live")  # In tests/obscura.json. The second needs the V8 build.

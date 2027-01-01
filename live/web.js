@@ -45,6 +45,7 @@ function describe(error) {
   try { return `${error}`; } catch { return 'an error with no text form'; }
 }
 let onerrorHandler = null;
+let documentUrl = pageUrl || 'about:blank'; // live/navigation.js changes it.
 
 const rejected = new Map();
 onReject((promise, handled, reason) => {
@@ -1008,7 +1009,7 @@ class Document extends Node {
     if (!title) this.head?.append(title = this.createElement('title'));
     if (title) title.textContent = value;
   }
-  get URL() { return pageUrl || 'about:blank'; }
+  get URL() { return documentUrl; }
   get documentURI() { return this.URL; }
   get baseURI() {
     const href = elementsIn(0, 'base').map(e => e.getAttribute('href')).find(h => h !== null);
@@ -1332,14 +1333,19 @@ defineHandlers(Document);
 const window = globalThis;
 const document = wrap(0);
 foreign = firstIn(0, 'svg', '') !== null || firstIn(0, 'math', '') !== null;
-const [, protocol = '', authority = '', pathname = '', search = '', hash = ''] =
-  /^([^:/?#]+:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(document.URL) ?? [];
-const host = authority.replace(/^.*@/, '');
-const [, hostname = '', port = ''] = /^(.*?)(?::(\d*))?$/.exec(host) ?? [];
-const location = Object.freeze({
-  href: document.URL, protocol, host, hostname, port, pathname, search, hash,
-  origin: host ? `${protocol}//${host}` : 'null', toString() { return this.href; },
-});
+const urlParts = () => {
+  const [, protocol = '', authority = '', pathname = '', search = '', hash = ''] =
+    /^([^:/?#]+:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(documentUrl) ?? [];
+  const host = authority.replace(/^.*@/, '');
+  const [, hostname = '', port = ''] = /^(.*?)(?::(\d*))?$/.exec(host) ?? [];
+  return { href: documentUrl, protocol, host, hostname, port, pathname, search, hash,
+    origin: host ? `${protocol}//${host}` : 'null' };
+};
+const location = { toString() { return this.href; } };
+for (const name of Object.keys(urlParts())) {
+  Object.defineProperty(location, name, { get: () => urlParts()[name], enumerable: true });
+}
+Object.freeze(location);
 const silent = () => {};
 const globals = {
   window, self: window, top: window, parent: window, frames: window, document, location, CSS,
