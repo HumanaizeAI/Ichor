@@ -546,7 +546,7 @@ class Node extends EventTarget {
   replaceWith(...nodes) {
     const parent = this.parentNode;
     if (!parent) return;
-    if (!nodes.includes(this)) { parent.replaceChild(gather(nodes), this); return; }
+    if (!custom && !nodes.includes(this)) { parent.replaceChild(gather(nodes), this); return; }
     const mark = wrap(withText('comment', 0, ''));
     parent.replaceChild(mark, this);
     parent.replaceChild(gather(nodes), mark);
