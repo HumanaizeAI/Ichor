@@ -930,6 +930,15 @@ class CdpLiveTests(CdpCase):
     def console_calls(self):
         return [e["params"] for e in self.told() if e["method"] == "Runtime.consoleAPICalled"]
 
+    def test_console_counts_reset_on_clear_and_discard(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.count(); console.count(); console.clear(); console.count()")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()],
+                         ["default: 1", "default: 2", "console.clear", "default: 1"])
+        self.ok("Runtime.discardConsoleEntries")
+        self.evaluate("console.count()")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], ["default: 1"])
+
     def test_console_discard_before_enable(self):
         self.evaluate("console.log('discarded')")
         self.ok("Runtime.discardConsoleEntries")
@@ -999,6 +1008,14 @@ class CdpLiveTests(CdpCase):
         self.ok("Page.reload")
         self.ok("Runtime.enable")
         self.assertEqual(self.console_calls(), [])
+
+    def test_console_live_batch_exceeds_replay_limit(self):
+        self.ok("Runtime.enable")
+        self.evaluate("for (let i = 0; i < 2500; i++) console.log(i)")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], list(range(2500)))
+        self.ok("Runtime.disable")
+        self.ok("Runtime.enable")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], list(range(1500, 2500)))
 
     def test_console_methods_and_empty_arguments(self):
         self.ok("Runtime.enable")
