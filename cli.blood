@@ -48,6 +48,10 @@ pub struct Options {
     eval: Option<str>,
     @cli.Command(short: "p", help: "Port for serve (default 9222), webdriver (default 4444) or mcp --http (default 3000)")
     port: Option<u64>,
+    @cli.Command(help: "serve only: atomically publish the bound address as JSON")
+    ready_file: Option<str>,
+    @cli.Command(help: "serve only: maximum live CDP WebSockets (default 128, subject to thread capacity). Excess upgrades receive HTTP 503")
+    max_connections: Option<str>,
     @cli.Command(help: "Serve MCP over HTTP on 127.0.0.1 instead of stdio")
     http: bool,
     @cli.Command(help: "Run the scripts of pages from this origin, given as http://127.0.0.1:PORT. Needs --allow-private-network and the V8 build")
@@ -75,7 +79,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { cli.Usage } {
         "ichor identity [--help]",
         "ichor worker [--allow-private-network [--trusted-origin ORIGIN]]",
         "ichor mcp [--slim] [--http [--port PORT]] [--allow-private-network [--trusted-origin ORIGIN]]",
-        "ichor serve [--port PORT] [--allow-private-network [--trusted-origin ORIGIN]]",
+        "ichor serve [--port PORT] [--ready-file PATH] [--max-connections N] [--allow-private-network [--trusted-origin ORIGIN]]",
         "ichor webdriver [--port PORT] [--allow-private-network [--trusted-origin ORIGIN]]",
     ])
     cli.parse_spec<Options>(move spec, args)?
@@ -194,6 +198,10 @@ test "scripts can be trusted only for one literal loopback origin" {
 }
 
 pub fn usage_error(o: Options) -> Option<str> {
+    if o.command != "serve" && (o.ready_file is .Some(_) || o.max_connections is .Some(_)) {
+        return .Some("--ready-file and --max-connections require serve")
+    }
+    if o.ready_file is .Some(path) && path.is_empty() { return .Some("--ready-file requires a path") }
     if o.command != "identity" && (o.profile is .Some(_) || o.force) { return .Some("--profile and --force require identity add") }
     if trusted_usage_error(o) is .Some(reason) { return .Some(reason) }
     let services: Vec<str> = ["mcp", "serve", "webdriver", "worker", "identity"]

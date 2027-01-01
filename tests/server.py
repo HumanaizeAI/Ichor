@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1242,6 +1243,86 @@ class PrivateNetworkServerTests(ServerCase):
         done = subprocess.run([BINARY, "serve", "--port", str(self.server.port)], capture_output=True, text=True, timeout=15)
         self.assertEqual(done.returncode, 1)
         self.assertIn("cannot listen", done.stderr)
+
+
+class ServeFlagsTests(unittest.TestCase):
+    def start(self, *args):
+        server = Running("serve", *args)
+        self.addCleanup(server.stop)
+        return server
+
+    def test_ready_file_identifies_the_bound_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = pathlib.Path(directory) / "ready"
+            target = ready.with_name("other")
+            target.write_bytes(b"unchanged")
+            ready.symlink_to(target)
+            server = self.start("--ready-file", str(ready))
+            self.assertEqual(target.read_bytes(), b"unchanged")
+            info = json.loads(ready.read_bytes())
+            self.assertEqual(info, {"pid": server.process.pid, "host": "127.0.0.1", "port": server.port,
+                                    "websocket_path": "/devtools/browser"})
+            client = Socket(info["port"], info["websocket_path"])
+            self.addCleanup(client.close)
+            self.assertIn("product", client.ok("Browser.getVersion"))
+
+    def test_ready_file_errors(self):
+        with tempfile.TemporaryDirectory() as directory, socket.create_server(("127.0.0.1", 0)) as busy:
+            ready = pathlib.Path(directory) / "private-name"
+            for port, path in [(busy.getsockname()[1], ready), (0, ready / "missing")]:
+                done = subprocess.run([BINARY, "serve", "--port", str(port), "--ready-file", str(path)],
+                                      capture_output=True, timeout=10)
+                self.assertEqual(done.returncode, 1)
+                self.assertNotIn(b"private-name", done.stdout + done.stderr)
+                self.assertNotIn(b"listening", done.stderr)
+                self.assertFalse(ready.exists())
+
+    def test_serve_only_and_invalid_values(self):
+        for args in [("webdriver", "--max-connections", "1"), ("mcp", "--http", "--ready-file", "unused"),
+                     ("serve", "--ready-file"), ("serve", "--max-connections"), ("serve", "--max-connections", "-1"),
+                     ("serve", "--max-connections", "private-value"), ("serve", "--max-connections", str(2**64))]:
+            with self.subTest(args=args):
+                done = subprocess.run([BINARY, args[0], "--port", "0", *args[1:]], capture_output=True, timeout=5)
+                self.assertEqual(done.returncode, 2)
+                self.assertNotIn(b"private-value", done.stdout + done.stderr)
+
+    def test_limit_counts_only_open_websockets(self):
+        server = self.start("--max-connections", "1")
+        self.assertEqual(server.request("GET", "/devtools/browser")[0], 400)
+        first = Socket(server.port, "/devtools/browser")
+        self.addCleanup(first.close)
+        self.assertIn(" 101 ", first.head)
+        self.assertEqual(server.json("GET", "/json/version")[0], 200)
+        self.assertEqual(server.request("GET", "/devtools/browser", headers={"Origin": "null"})[0], 403)
+        refused = Socket(server.port, "/devtools/browser")
+        self.addCleanup(refused.close)
+        self.assertIn(" 503 ", refused.head)
+        self.assertTrue(refused.file.read().strip())
+        self.assertIn("product", first.ok("Browser.getVersion"))
+        first.close()
+        deadline = time.monotonic() + 5
+        while True:
+            next_client = Socket(server.port, "/devtools/browser")
+            self.addCleanup(next_client.close)
+            if " 101 " in next_client.head:
+                break
+            next_client.close()
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.assertIn("product", next_client.ok("Browser.getVersion"))
+
+    def test_zero_and_large_limits(self):
+        for limit in (0, 65):
+            with self.subTest(limit=limit):
+                server = self.start("--max-connections", str(limit))
+                for _ in range(limit):
+                    client = Socket(server.port, "/devtools/browser")
+                    self.addCleanup(client.close)
+                    self.assertIn(" 101 ", client.head)
+                extra = Socket(server.port, "/devtools/browser")
+                self.addCleanup(extra.close)
+                self.assertIn(" 503 ", extra.head)
+                self.assertEqual(server.json("GET", "/json/version")[0], 200)
 
 
 class DefaultBuildServerTests(unittest.TestCase):
