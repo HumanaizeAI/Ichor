@@ -36,7 +36,7 @@ BLOOD = ROOT / ".tools/blood/blood"
 REGRESSIONS = ROOT / "tests/regressions.json"
 SUITES = ("cli", "mcp", "server", "features", "worker", "identity",
           "mcp_live", "webdriver", "storage")
-LIVE_SUITES = ("live", "platform", "session", "cli", "mcp", "server", "features", "identity",
+LIVE_SUITES = ("live", "platform", "blob", "session", "cli", "mcp", "server", "features", "identity",
                "mcp_live", "webdriver", "storage", "worker")
 UNLISTED = ("html_mismatches",)  # The Makefile runs it on its own.
 LIVE = "live/"  # Starts the entry of a Blood test in live/.
