@@ -377,7 +377,7 @@ class MediaQueryList extends EventTarget {
 }
 const updateMedia = MediaQueryList.update;
 delete MediaQueryList.update;
-const mediaChanged = () => { for (const list of mediaLists) updateMedia(list); };
+const mediaChanged = () => { for (const list of mediaLists) updateMedia(list); lookAgain(); };
 const matchMedia = text => {
   const list = new MediaQueryList(lower(`${text}`).trim());
   mediaLists.push(list);

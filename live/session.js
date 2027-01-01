@@ -6,6 +6,7 @@ const born = Date.now();
 const TIMER_BUDGET_MS = 50; // Real time one command may spend on timers that keep coming due.
 const view = { width: 1280, height: 720 };
 const scrolled = { x: 0, y: 0 }; // How far the page is scrolled. Boxes are kept in page coordinates.
+observedView = () => ({ ...view, x: scrolled.x, y: scrolled.y, boxes: layOut });
 let answer = {}, target = null;
 // Awaited promises by the host's key: null while pending, then the result. `awaited` is the current command's key.
 const promises = new Map();
@@ -521,6 +522,7 @@ function scrollPage(x, y) {
   const next = { x: within(x, size.width - view.width), y: within(y, size.height - view.height) };
   if (next.x === scrolled.x && next.y === scrolled.y) return;
   Object.assign(scrolled, next);
+  lookAgain();
   if (!scrollSent) return;
   scrollSent = false; // Several moves in one task give one event.
   addTimer(() => { scrollSent = true; fire(document, new Event('scroll', { bubbles: true })); }, 0, [], false);

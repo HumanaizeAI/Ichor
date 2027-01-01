@@ -9,10 +9,11 @@ const wrappers = []; // By index.
 const started = new Set(); // Scripts that ran, or that innerHTML created and so never run.
 const CHANGES = { __proto__: null, insert: true, remove: true, setText: true, setData: true, setAttr: true, removeAttr: true };
 let version = 0; // Counts changes to the page.
+let record = null; // live/observers.js sets this while a page observes changes.
 const call = (op, a = 0, b = 0, c = NONE, s = '', t = '') => {
   if (CHANGES[op]) version++;
   try {
-    return dom(op, a, b, c, s, t);
+    return record && CHANGES[op] ? record(op, a, b, c, s, t) : dom(op, a, b, c, s, t);
   } catch (e) {
     const [, name, message] = /^(\w+Error): ([^]*)$/.exec(e?.message) ?? [];
     throw name ? new DOMException(message, name) : e;
@@ -545,6 +546,7 @@ class Node extends EventTarget {
   replaceWith(...nodes) {
     const parent = this.parentNode;
     if (!parent) return;
+    if (!nodes.includes(this)) { parent.replaceChild(gather(nodes), this); return; }
     const mark = wrap(withText('comment', 0, ''));
     parent.replaceChild(mark, this);
     parent.replaceChild(gather(nodes), mark);
@@ -829,8 +831,8 @@ class Element extends Node {
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
     const changed = custom?.attribute(this, name, space ?? attributeSpace(this, name));
-    call('setAttr', idOf(this), 0, NONE, name, value);
     if (space != null) (this.#spaces ??= new Map()).set(name, space);
+    call('setAttr', idOf(this), 0, NONE, name, value);
     changed?.(value);
   }
   removeAttribute(name) {
@@ -838,8 +840,8 @@ class Element extends Node {
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
     const changed = custom?.attribute(this, name, attributeSpace(this, name));
-    this.#spaces?.delete(name);
     call('removeAttr', idOf(this), 0, NONE, name);
+    this.#spaces?.delete(name);
     changed?.(null);
   }
   setAttributeNS(space, name, value) {
