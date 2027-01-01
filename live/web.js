@@ -10,10 +10,17 @@ const started = new Set(); // Scripts that ran, or that innerHTML created and so
 const CHANGES = { __proto__: null, insert: true, remove: true, setText: true, setData: true, setAttr: true, removeAttr: true };
 let version = 0; // Counts changes to the page.
 let record = null; // live/observers.js sets this while a page observes changes.
+let onChange = null; // range.js moves live ranges: returns what to do once the change worked.
 const call = (op, a = 0, b = 0, c = NONE, s = '', t = '') => {
-  if (CHANGES[op]) version++;
+  let done = null;
+  if (CHANGES[op]) {
+    version++;
+    done = onChange?.(op, a, b, c);
+  }
   try {
-    return record && CHANGES[op] ? record(op, a, b, c, s, t) : dom(op, a, b, c, s, t);
+    const result = record && CHANGES[op] ? record(op, a, b, c, s, t) : dom(op, a, b, c, s, t);
+    done?.();
+    return result;
   } catch (e) {
     const [, name, message] = /^(\w+Error): ([^]*)$/.exec(e?.message) ?? [];
     throw name ? new DOMException(message, name) : e;
@@ -490,14 +497,6 @@ class Node extends EventTarget {
     }
     if (custom && !templateContents.has(topOf(this.#id))) custom.upgradeTree(made);
     return copy;
-  }
-  normalize() {
-    for (let n = this.firstChild, next; n; n = next) {
-      next = n.nextSibling;
-      if (!(n instanceof Text)) n.normalize();
-      else if (n.data === '') n.remove();
-      else while (next instanceof Text) { n.data += next.data; next.remove(); next = n.nextSibling; }
-    }
   }
   append(...nodes) { this.insertBefore(gather(nodes), null); }
   prepend(...nodes) { this.insertBefore(gather(nodes), this.firstChild); }
