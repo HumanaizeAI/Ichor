@@ -256,6 +256,8 @@
   "html keeps whitespace between head and body",
   "key events are checked before they reach a page",
   "live/a page cannot forge the ids that geometry uses",
+  "live/a page session keeps its state until it is closed",
+  "live/a step stops at its own limit and the session goes on",
   "live/an inline element that wraps covers every line",
   "live/geometry covers inline elements, their padding and what they hold",
   "live/geometry follows changes scripts make and leaves the page alone",
