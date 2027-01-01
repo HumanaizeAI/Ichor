@@ -102,7 +102,7 @@ priv fn cdp_inert(method: str) -> bool {
     method is "Log.enable" | "Log.disable" | "Performance.enable" | "Performance.disable" |
         "Accessibility.enable" | "Accessibility.disable" | "CSS.enable" | "CSS.disable" | "Overlay.enable" | "Overlay.disable" |
         "DOMSnapshot.enable" | "DOMSnapshot.disable" | "Profiler.enable" | "Profiler.disable" | "HeapProfiler.enable" | "HeapProfiler.disable" |
-        "ServiceWorker.enable" | "ServiceWorker.disable" | "Debugger.disable" | "Runtime.discardConsoleEntries" |
+        "ServiceWorker.enable" | "ServiceWorker.disable" | "Debugger.disable" |
         "Network.setCacheDisabled" | "Network.clearBrowserCache" | "Network.setBypassServiceWorker" | "Page.setBypassCSP" | "Page.setDownloadBehavior" |
         "Inspector.enable" | "Security.enable" | "Audits.enable" | "Runtime.runIfWaitingForDebugger" | "Page.bringToFront" |
         "Page.stopLoading" | "Target.activateTarget" | "Emulation.setFocusEmulationEnabled" | "DOM.enable" | "DOM.disable" |

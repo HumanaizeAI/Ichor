@@ -936,6 +936,7 @@ function runTimers() {
 return text => {
   const command = JSON.parse(text);
   if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, requests: [], timer: null });
+  if (command.op !== 'response') trimConsole();
   // A response continues the command that asked for it, so its result stays in the reply.
   if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; awaited = null; }
   for (const side of ['width', 'height']) if (command[side] > 0) view[side] = command[side];

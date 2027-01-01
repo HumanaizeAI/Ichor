@@ -161,23 +161,75 @@ function propertiesOf(value, { own, accessors, keep }) {
 
 let wishes = null; // Null when no CDP client looks after this page.
 const usualNavigator = globals.navigator;
-/** What clients may want to hear about, oldest first: console calls and calls of bindings. */
-const notes = [];
-let noteCount = 0;
+// Both histories are bounded separately. Their shared sequence preserves event order.
+const bindingNotes = { count: 0, list: [] };
+const MAX_CONSOLE_BATCH = 10_000;
+let consoleNotes = [];
+let noteCount = 0, clearedThrough = 0;
 const heard = new Map(); // Session -> the last note it was told about, { log, call }.
-const note = entry => { notes.push({ ...entry, n: ++noteCount }); if (notes.length > LOG_MAX) notes.shift(); };
-const NAMES = { warn: 'warning' };
-for (const name of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'assert']) {
+const consoleCounts = new Map(), consoleTimers = new Map();
+function setConsoleLabel(labels, key, value) {
+  if (!labels.has(key) && labels.size >= LOG_MAX) labels.delete(labels.keys().next().value);
+  labels.set(key, value);
+}
+function clearConsole() {
+  clearedThrough = noteCount;
+  consoleCounts.clear();
+  for (const [id, { group }] of handles) if (/^[^/]*\/console$/.test(group)) handles.delete(id);
+}
+// Live listeners see the whole turn, including calls before console.clear(). Only the tail is replayed.
+function trimConsole() {
+  if (consoleNotes.length > LOG_MAX) consoleNotes = consoleNotes.slice(-LOG_MAX);
+  if (clearedThrough) consoleNotes = consoleNotes.filter(entry => entry.n > clearedThrough);
+  clearedThrough = 0;
+}
+function consoleNote(type, args) {
+  if (consoleNotes.push({ n: ++noteCount, type, args, time: Date.now() }) > MAX_CONSOLE_BATCH) consoleNotes.shift();
+}
+const NAMES = { warn: 'warning', group: 'startGroup', groupCollapsed: 'startGroupCollapsed', groupEnd: 'endGroup' };
+for (const name of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'dirxml', 'assert', 'clear', 'group', 'groupCollapsed', 'groupEnd']) {
   const usual = globals.console[name];
   globals.console[name] = (...args) => {
-    usual(...args);
-    if (wishes && !(name === 'assert' && args[0])) note({ type: NAMES[name] ?? name, args: name === 'assert' ? args.slice(1) : args, time: Date.now() });
+    if (!wishes) return usual?.(...args);
+    if (name === 'assert' && args.shift()) return;
+    if (name === 'clear') clearConsole();
+    if (!args.length) {
+      if (!['assert', 'trace', 'clear', 'group', 'groupCollapsed', 'groupEnd'].includes(name)) return;
+      args.push('console.' + name);
+    }
+    consoleNote(NAMES[name] ?? name, args);
+  };
+}
+globals.console.count = (label = 'default') => {
+  if (!wishes) return;
+  const key = String(label), count = (consoleCounts.get(key) ?? 0) + 1;
+  setConsoleLabel(consoleCounts, key, count);
+  consoleNote('count', [key + ': ' + count]);
+};
+globals.console.countReset = (label = 'default') => {
+  if (!wishes) return;
+  const key = String(label);
+  if (!consoleCounts.delete(key)) consoleNote('warning', ["Count for '" + key + "' does not exist"]);
+};
+for (const name of ['time', 'timeLog', 'timeEnd']) {
+  globals.console[name] = (label = 'default', ...args) => {
+    if (!wishes) return;
+    const key = String(label), start = consoleTimers.get(key), now = Date.now();
+    if (name === 'time') {
+      if (start !== undefined) consoleNote('warning', ["Timer '" + key + "' already exists"]);
+      else setConsoleLabel(consoleTimers, key, now);
+    } else if (start === undefined) consoleNote('warning', ["Timer '" + key + "' does not exist"]);
+    else {
+      const text = key + ': ' + (now - start) + ' ms';
+      if (name === 'timeLog') consoleNote('log', [text, ...args]);
+      else { consoleTimers.delete(key); consoleNote('timeEnd', [text]); }
+    }
   };
 }
 function addBinding(name) {
   const value = (...args) => {
     if (args.length !== 1 || typeof args[0] !== 'string') throw new TypeError('Invalid arguments: should be exactly one string.');
-    note({ binding: name, payload: args[0] });
+    keep(bindingNotes, { n: ++noteCount, binding: name, payload: args[0] });
   };
   try { Object.defineProperty(globalThis, name, { value, configurable: true, enumerable: true, writable: true }); } catch { /* The page keeps its own. */ }
 }
@@ -227,14 +279,22 @@ function leave(request) {
 /** Grows when `events` has something new for a client. */
 const news = () => noteCount + heldCount;
 /** What one session has not heard yet, as [method, params as JSON], and whether the page has loaded. */
-function events({ session, prefix, frame, context, console: wants }) {
+function events({ session, prefix, frame, context, console: wants, replay }) {
   const keep = { prefix, group: `${session}/console` }, from = heard.get(session) ?? { log: 0, call: 0 };
   const names = bindingsOf(session), rows = [];
   const add = (method, params) => { rows.push([method, JSON.stringify(params)]); };
   const shown = value => { try { return remote(value, keep); } catch { return { type: typeof value, description: '' }; } };
+  if (wants && replay) trimConsole();
+  const logs = wants ? consoleNotes.filter(e => replay || e.n > from.log) : [];
+  const calls = bindingNotes.list.filter(e => e.n > from.call && names.includes(e.binding));
+  const notes = calls.length ? logs.concat(calls).sort((a, b) => a.n - b.n) : logs;
   for (const { n, type, args, time, binding, payload } of notes) {
-    if (binding === undefined) { if (wants && n > from.log) add('Runtime.consoleAPICalled', { type, args: args.map(shown), executionContextId: context, timestamp: time }); }
-    else if (n > from.call && names.includes(binding)) add('Runtime.bindingCalled', { name: binding, payload, executionContextId: context });
+    if (binding !== undefined) add('Runtime.bindingCalled', { name: binding, payload, executionContextId: context });
+    else {
+      const values = args.map(shown);
+      if (n <= clearedThrough) for (const value of values) handles.delete(value.objectId);
+      add('Runtime.consoleAPICalled', { type, args: values, executionContextId: context, timestamp: time });
+    }
   }
   heard.set(session, { log: wants ? noteCount : from.log, call: noteCount });
   for (const [id, entry] of paused) {
@@ -359,6 +419,7 @@ function touch({ type, points, modifiers: held = 0 }) {
 
 const remoteCommands = {
   setup({ cdp }) { setUp(cdp); },
+  discardConsole() { clearConsole(); consoleNotes.length = 0; },
   touch,
   /** What a client decided about a paused request. */
   decide({ id, session, what, url, ...response }) {

@@ -985,10 +985,14 @@ class CdpLiveTests(CdpCase):
         other = self.evaluate("({kept: 1})", objectGroup="other")["result"]["objectId"]
         self.evaluate("console.log({a: 1})")
         obj = self.console_calls()[0]["args"][0]["objectId"]
+        direct = self.connect(f"/devtools/page/{self.target}")
+        direct.ok("Runtime.enable")
+        replay = direct.until("Runtime.consoleAPICalled")["params"]["args"][0]["objectId"]
         self.ok("Runtime.disable")
         self.ok("Runtime.getProperties", {"objectId": obj, "ownProperties": True})
         self.ok("Runtime.discardConsoleEntries")
         self.fails(self.client, "Runtime.getProperties", {"objectId": obj}, self.session, -32000)
+        self.fails(direct, "Runtime.getProperties", {"objectId": replay}, None, -32000)
         self.ok("Runtime.getProperties", {"objectId": other, "ownProperties": True})
         self.ok("Runtime.enable")
         self.assertEqual(self.console_calls(), [])

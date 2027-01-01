@@ -91,8 +91,8 @@ priv fn cdp_drain(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at
     if !s.runtime && !s.loading && s.bindings.is_empty() && s.pauses is .None { return true }
     let .Some(v) = cdp_look(store, tab) else { return true }
     let context: u64 = 0
-    for id in s.contexts { if context == 0 && !s.isolated.contains(id) { context = id } }
-    let command = "{\"op\":\"events\",\"session\":\"${s.id}\",\"prefix\":\"${v.loader}.\",\"frame\":\"$tab\",\"context\":$context,\"console\":${s.runtime}}"
+    for id in s.contexts { if !s.isolated.contains(id) { context = id } }
+    let command = "{\"op\":\"events\",\"session\":\"${s.id}\",\"prefix\":\"${v.loader}.\",\"frame\":\"$tab\",\"context\":$context,\"console\":${s.runtime},\"replay\":${s.told_page.is_empty()}}"
     let allow = c.policy.allow_private
     let last = s.told
     let same = s.told_page == v.loader && !s.loading
@@ -290,6 +290,10 @@ priv fn cdp_runtime(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, 
         },
         "Runtime.disable" => {
             c.sessions[at].runtime = false
+            .Ok("{}")
+        },
+        "Runtime.discardConsoleEntries" => {
+            if v.live { return cdp_ask(store, mut c, at, v.id, "{\"op\":\"discardConsole\"}", false) }
             .Ok("{}")
         },
         "Runtime.evaluate" => {
