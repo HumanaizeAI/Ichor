@@ -125,6 +125,25 @@ class PlatformTests(unittest.TestCase):
     def test_encoding(self):
         self.check(ENCODING, self.evaluate(script(ENCODING)))
 
+    def test_shift_jis_decoder(self):
+        cases = [
+            ("['csshiftjis','ms932','ms_kanji','shift-jis',' Shift_JIS\\t','sjis','windows-31j','x-sjis']"
+             ".map(label => new TextDecoder(label).encoding)", ["shift_jis"] * 8),
+            ("new TextDecoder('shift jis')", "!RangeError"),
+            ("D([0x5c,0x7e,0x80,0xa1,0xdf,0x81,0x60,0x93,0xfa,0x96,0x7b,0xf0,0x40,0xf9,0xfc],{},'sjis')",
+             "\\~\x80｡ﾟ～日本\ue000\ue757"),
+            ("D([0x82,0x22,0x81,0x7f,0x81,0xad,0xa0,0xfd,0x82],{},'sjis')", '�"�\x7f����'),
+            ("D([0x81,0xad],{fatal:true},'sjis')", "!TypeError"),
+            ("{ const d = new TextDecoder('sjis'); const s = (...b) => d.decode(Uint8Array.from(b), {stream:true});"
+             " return [s(0x82),s(),s(0xa0,0x82),s(0x20,0x82),d.decode(),s(65),d.decode()]; }",
+             ["", "", "あ", "� ", "�", "A", ""]),
+            ("{ const d = new TextDecoder('sjis', {fatal:true}); d.decode(Uint8Array.of(0x81), {stream:true});"
+             " return d.decode(); }", "!TypeError"),
+            ("{ const b = new Uint8Array(65538).fill(0x83); return new TextDecoder('sjis')"
+             ".decode(new DataView(b.buffer,1,65536)) === 'ャ'.repeat(32768); }", True),
+        ]
+        self.check(cases, self.evaluate(script(cases)))
+
     def test_url_search_params(self):
         cases = PARAMS + PARAMS_NOT_NODE
         self.check(cases, self.evaluate(script(cases)))

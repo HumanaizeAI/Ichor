@@ -78,5 +78,17 @@ test "charset comes from the BOM, HTTP header, meta tag, then the bytes" {
     let page = std.bytes.of_str("<META http-equiv=x content='text/html; charset=windows-1252'>")
     page.push(0xE9)
     assert decode(page, "text/html") == .Ok("<META http-equiv=x content='text/html; charset=windows-1252'>é")
-    assert decode(latin, "text/html; charset=shift_jis") is .Err(_)
+    assert decode(latin, "text/html; charset=unknown") is .Err(_)
+}
+
+test "Shift_JIS pages honor labels and recover ASCII after invalid pairs" {
+    let data: Vec<u8> = [0x93, 0xfa, 0x96, 0x7b, 0xb6, 0xc5, 0x81, 0x60, 0xf0, 0x40, 0xfc, 0x4b]
+    for label in ["csshiftjis", "MS932", "ms_kanji", "shift-jis", "Shift_JIS", "sjis", "windows-31j", "x-sjis"] {
+        assert decode(data, "text/html; charset=\"$label\"") == .Ok("日本ｶﾅ～\u{e000}黑")
+    }
+    assert decode([0x80, 0x82, 0x22, 0x81, 0xad, 0x81, 0x7f, 0x82], "charset=sjis") == .Ok("\u{80}�\"��\u{7f}�")
+    let page = std.bytes.of_str("<meta charset = 'sjis'>")
+    page.push(0x80)
+    assert decode(page, "text/html") == .Ok("<meta charset = 'sjis'>\u{80}")
+    assert decode(page, "text/html; charset=latin1") == .Ok("<meta charset = 'sjis'>€")
 }
