@@ -360,6 +360,44 @@ class SessionTests(SessionCase):
         self.assertEqual(tab.value("log"), ["go mousedown", "go mouseup", "go click"])
         self.assertEqual(tab.markup("#result"), f'<p id="result">Hello {SECRET}</p>')
 
+    def test_focus_and_pointer_events_ignore_page_closest(self):
+        tab = self.tab("/form")
+        tab.value("""document.body.innerHTML = '<input id=a><fieldset disabled><button type=button id=b>Go</button></fieldset>';
+            Element.prototype.closest = () => null;
+            for (const type of ['pointerdown','mousedown','blur','focusout','focus','focusin','pointerup','mouseup','click'])
+                document.addEventListener(type, e => log.push(type + ' ' + e.target.id), true);
+            get('a').focus(); log.length = 0; get('b').focus(); 1""")
+        self.assertEqual(tab.value("[document.activeElement.id, log]"), ["a", []])
+        tab.value("get('a').blur(); log.length = 0")
+        tab.click("#b")
+        self.assertEqual(tab.value("log"), ["pointerdown b", "pointerup b"])
+        tab.value("get('b').parentElement.removeAttribute('disabled'); get('a').focus(); log.length = 0")
+        tab.click("#b")
+        self.assertEqual(tab.value("[document.activeElement.id, log]"), ["b", [
+            "pointerdown b", "mousedown b", "blur a", "focusout a", "focus b", "focusin b",
+            "pointerup b", "mouseup b", "click b"]])
+        tab.value("get('b').onblur = () => get('a').disabled = true; get('a').focus(); 1")
+        self.assertTrue(tab.value("document.activeElement === document.body"))
+
+    def test_hit_order_after_move_scroll_and_replacement(self):
+        tab = self.tab("/placed")
+        tab.value("""const panel = document.getElementById('panel'), go = document.getElementById('go');
+            const style = document.querySelector('style'); style.textContent = style.textContent.replace('#go', '#go,#copy');
+            const copy = go.cloneNode(true); copy.id = 'copy'; panel.append(copy);
+            const filler = document.createElement('div'); filler.style.height = '2000px';
+            filler.innerHTML = '<i hidden></i>'.repeat(1000); panel.before(filler);
+            globalThis.at = () => document.elementFromPoint(360, 240)?.id; 1""")
+        self.assertEqual(tab.value("at()"), "copy")
+        self.assertEqual(tab.value("panel.append(go); at()"), "go")
+        self.assertTrue(tab.value("scrollTo(0, 150); scrollY === 150 && at() !== 'go' && document.elementFromPoint(360, 90) === go"))
+        tab.value("""go.addEventListener('mousedown', () => go.remove());
+            copy.addEventListener('pointerup', () => hits.push('up')); 1""")
+        tab.mouse(360, 90)
+        self.assertEqual(tab.value("hits"), ["up"])
+        tab.mouse(360, 90)
+        self.assertEqual(tab.value("hits"), ["up", "up", "copy"])
+        self.assertIsNone(tab.value("document.elementFromPoint(-1, 90)"))
+
     def test_keys_edit_the_focused_field(self):
         tab = self.tab("/keys")
         tab.value("get('name').focus(); 1")

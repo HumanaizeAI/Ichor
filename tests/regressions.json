@@ -106,6 +106,8 @@
   "SessionTests.test_dom_snapshot_survives_errors_and_parent_changes",
   "SessionTests.test_external_scripts_run_in_order",
   "SessionTests.test_fetch",
+  "SessionTests.test_focus_and_pointer_events_ignore_page_closest",
+  "SessionTests.test_hit_order_after_move_scroll_and_replacement",
   "SessionTests.test_invalid_input_events_do_not_reach_the_page",
   "SessionTests.test_keys_edit_the_focused_field",
   "SessionTests.test_markup_and_scripts_agree_on_svg",
