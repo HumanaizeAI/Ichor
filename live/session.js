@@ -78,7 +78,17 @@ const fetch = async (input, init = {}) => {
   const url = absolute(input?.url ?? input);
   const method = `${init?.method ?? input?.method ?? 'GET'}`.toUpperCase();
   if (method !== 'GET') throw new TypeError(`fetch supports only GET, not ${method}`);
-  const { ok, status, body } = await new Promise(done => request(url, done, 'Fetch'));
+  const signal = init?.signal;
+  const data = abortSignals.get(signal);
+  if (signal != null && !data) throw new TypeError('expected an AbortSignal');
+  if (data && data.reason !== undefined) throw data.reason;
+  const { ok, status, body } = await new Promise((resolve, reject) => {
+    data?.steps.add(reject);
+    request(url, response => {
+      data?.steps.delete(reject);
+      resolve(response);
+    }, 'Fetch');
+  });
   if (!ok && status === undefined) throw new TypeError('Failed to fetch');
   return Object.assign(new Response(body ?? '', { status: status ?? 200 }), { url, type: 'basic' });
 };

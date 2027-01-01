@@ -1,7 +1,7 @@
 // Web APIs for trusted pages, written for Ichor. Blood owns the page: `dom` performs every
 // read and change, and a node here is only an index into Blood's list.
 // The last function runs the page and returns the result as a string.
-(function (dom, runScript, microtasks, onReject, pageUrl, expression, installModules) {
+(function (dom, runScript, microtasks, onReject, cloneValue, cryptoBytes, pageUrl, expression, installModules) {
 'use strict';
 const NONE = 0xffffffff;
 const VIRTUAL_MS = 5000; // Timers due later than this after load do not run.
@@ -111,24 +111,38 @@ class ErrorEvent extends Event {
 const USER_INPUT = /^(blur|focus(in|out)?|(dbl|aux)?click|contextmenu|(mouse|pointer)(down|up|move|over|out)|wheel|key(down|up|press)|(before)?input)$/;
 const paths = new WeakMap(); // The path of each event being dispatched.
 const listeners = new WeakMap();
+const abortSignals = new WeakMap();
 class EventTarget {
   addEventListener(type, callback, options) {
     if (!callback) return;
     const o = typeof options === 'object' && options ? options : { capture: options };
-    const capture = !!o.capture;
+    const capture = !!o.capture, signal = o.signal;
+    const data = abortSignals.get(signal);
+    if (signal !== undefined && !data) throw new TypeError('expected an AbortSignal');
+    if (data && data.reason !== undefined) return;
     if (!listeners.has(this)) listeners.set(this, []);
     const list = listeners.get(this);
     if (list.some(l => l.type === `${type}` && l.callback === callback && l.capture === capture)) return;
     // Wheel listeners on the window, document or body are passive unless a listener asks otherwise.
     const rootWheel = `${type}` === 'wheel' && (this === window || this === document || this === document.documentElement || this === document.body);
     const passive = o.passive === undefined ? rootWheel : !!o.passive;
-    list.push({ type: `${type}`, callback, capture, once: !!o.once, passive });
+    const listener = { type: `${type}`, callback, capture, once: !!o.once, passive };
+    list.push(listener);
+    if (data) {
+      const remove = () => EventTarget.prototype.removeEventListener.call(this, listener.type, callback, capture);
+      data.steps.add(remove);
+      listener.cleanup = () => data.steps.delete(remove);
+    }
   }
   removeEventListener(type, callback, options) {
     const capture = !!(typeof options === 'object' && options ? options.capture : options);
     const list = listeners.get(this) ?? [];
     const at = list.findIndex(l => l.type === `${type}` && l.callback === callback && l.capture === capture);
-    if (at >= 0) list.splice(at, 1)[0].removed = true;
+    if (at >= 0) {
+      const [listener] = list.splice(at, 1);
+      listener.removed = true;
+      listener.cleanup?.();
+    }
   }
   dispatchEvent(event) {
     if (!(event instanceof Event)) throw new TypeError('dispatchEvent needs an Event');
@@ -178,6 +192,7 @@ class EventTarget {
   }
 }
 function inlineHandler(target, type) {
+  if (type === 'abort' && abortSignals.has(target)) return null; // Registered in listener order by onabort.
   // window.onerror takes other arguments, so report() calls it.
   if (target === window && type === 'error') return null;
   const own = target['on' + type];

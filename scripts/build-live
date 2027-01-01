@@ -124,7 +124,7 @@ def static_ffi(home, target, one_shot, web):
     vendor = target / "vendor/lib"
     vendor.mkdir(parents=True)
     source, libcxx = home / "src", home / "src/third_party/libc++/src/include"
-    flags = ["-std=c++20", "-O2", "-mmacosx-version-min=15.0", "-nostdinc++",
+    flags = ["-std=c++20", "-O2", "-fno-rtti", "-mmacosx-version-min=15.0", "-nostdinc++",
              '-DICHOR_V8_BUILD="static"', "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
              "-isystem", source / "buildtools/third_party/libc++", "-isystem", libcxx,
              "-isystem", source / "third_party/libc++abi/src/include", f"-I{source / 'v8/include'}"]
@@ -166,12 +166,12 @@ def shared_ffi():
         abi = re.search(r"^#define NODE_MODULE_VERSION (\d+)", version, re.M)[1]
         system, libs, flags = "macos", f'"node.{abi}", "c++"', '"-L/opt/homebrew/lib"'
     else:
-        system, libs, flags = "linux", '"node", "stdc++"', '"-pthread"'
+        system, libs, flags = "linux", '"node", "crypto", "stdc++"', '"-pthread"'
     return f"""    ffi: Ffi {{
         symbols: ["ichor_v8_*", "ichor_live_*"]
         {system}: Link {{
             c_sources: ["live/v8.cc"]
-            c_flags: ["-std=c++20", "-I{NODE}"]
+            c_flags: ["-std=c++20", "-fno-rtti", "-I{NODE}"]
             libs: [{libs}]
             ld_flags: [{flags}]
         }}
@@ -310,6 +310,7 @@ def assemble(target, home, tests=False):
     apis += '\n' + (ROOT / 'live/inputs.js').read_text(encoding='utf-8')
     apis += "\n" + (ROOT / "live/modules.js").read_text(encoding="utf-8")
     apis += '\n' + (ROOT / 'live/range.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/modern.js').read_text(encoding='utf-8')
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
                        apis, "live/web.js")
     # One-shot evaluation never enters the session command loop.

@@ -178,19 +178,14 @@ extern "C" int32_t ichor_v8_session_open(const uint8_t* web, size_t web_len, con
     v8::Local<v8::String> code, page_url;
     v8::Local<v8::Script> script;
     v8::Local<v8::Value> main, command;
-    v8::Local<v8::Function> dom, run, microtasks, on_reject, install_modules;
+    v8::Local<v8::Function> install_modules;
     if (!Text{web, web_len}.In(iso).ToLocal(&code) || !Text{url, url_len}.In(iso).ToLocal(&page_url) ||
-        !v8::Function::New(context, Dom).ToLocal(&dom) ||
-        !v8::Function::New(context, RunScript).ToLocal(&run) ||
-        !v8::Function::New(context, Microtasks).ToLocal(&microtasks) ||
-        !v8::Function::New(context, OnReject).ToLocal(&on_reject) ||
         !v8::Function::New(context, Modules::Install).ToLocal(&install_modules) ||
         !library_code.Compile(context, code).ToLocal(&script) || !script->Run(context).ToLocal(&main)) {
       return {};
     }
     if (library_code.missing()) session->library.Reset(iso, script->GetUnboundScript());
-    v8::Local<v8::Value> args[] = {dom, run, microtasks, on_reject, page_url, v8::Null(iso), install_modules};
-    if (!main.As<v8::Function>()->Call(context, v8::Undefined(iso), 7, args).ToLocal(&command)) return {};
+    if (!StartPage(iso, context, main, page_url, v8::Null(iso), install_modules).ToLocal(&command)) return {};
     if (!command->IsFunction()) {
       iso->ThrowException(v8::String::NewFromUtf8Literal(iso, "live/web.js has no session mode"));
       return {};

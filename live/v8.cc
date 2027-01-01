@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -287,6 +288,28 @@ v8::MaybeLocal<v8::Script> CompileWeb(v8::Local<v8::Context> context, v8::Local<
 #endif
 }
 
+}  // namespace
+
+#include "modern.inc"
+
+namespace {
+
+// Both one-shot evaluations and persistent sessions call the same Web API installer.
+v8::MaybeLocal<v8::Value> StartPage(v8::Isolate* iso, v8::Local<v8::Context> context, v8::Local<v8::Value> main,
+                                    v8::Local<v8::String> url, v8::Local<v8::Value> expression,
+                                    v8::Local<v8::Function> install_modules = {}) {
+  constexpr v8::FunctionCallback callbacks[] = {Dom, RunScript, Microtasks, OnReject, CloneValue, CryptoBytes};
+  v8::Local<v8::Value> args[std::size(callbacks) + 3];
+  for (size_t i = 0; i < std::size(callbacks); ++i) {
+    if (!v8::Function::New(context, callbacks[i]).ToLocal(&args[i])) return {};
+  }
+  args[std::size(callbacks)] = url;
+  args[std::size(callbacks) + 1] = expression;
+  args[std::size(callbacks) + 2] = install_modules.IsEmpty()
+      ? v8::Local<v8::Value>(v8::Undefined(iso)) : v8::Local<v8::Value>(install_modules);
+  return main.As<v8::Function>()->Call(context, v8::Undefined(iso), std::size(args), args);
+}
+
 Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text expression,
            uint64_t timeout_ms) {
   v8::Isolate* iso = host->iso;
@@ -294,20 +317,13 @@ Status Run(Host* host, v8::Local<v8::Context> context, Text web, Text url, Text 
   Watchdog watchdog(iso);
   watchdog.Arm(timeout_ms);
   iso->AddNearHeapLimitCallback(Watchdog::NearHeapLimit, &watchdog);
-  auto native = [&](v8::FunctionCallback call) {
-    return v8::Function::New(context, call).ToLocalChecked().As<v8::Value>();
-  };
   v8::Local<v8::String> code, page_url, wanted;
   v8::Local<v8::Script> script;
   v8::Local<v8::Value> main, value;
   bool ok = web.In(iso).ToLocal(&code) && url.In(iso).ToLocal(&page_url) &&
             expression.In(iso).ToLocal(&wanted) &&
             CompileWeb(context, code, false).ToLocal(&script) && script->Run(context).ToLocal(&main);
-  if (ok) {
-    v8::Local<v8::Value> args[] = {native(Dom), native(RunScript), native(Microtasks),
-                                   native(OnReject), page_url, wanted};
-    ok = main.As<v8::Function>()->Call(context, v8::Undefined(iso), 6, args).ToLocal(&value);
-  }
+  if (ok) ok = StartPage(iso, context, main, page_url, wanted).ToLocal(&value);
   if (!ok) value = caught.Exception();
   // String conversion can run script code, so it stays under the watchdog.
   if (!value.IsEmpty() && !iso->IsExecutionTerminating()) {
