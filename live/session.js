@@ -279,7 +279,7 @@ class HTMLFormElement extends HTMLElement {
     return list;
   }
   get length() { return this.elements.length; }
-  get method() { return lower(this.getAttribute('method') ?? '') === 'post' ? 'post' : 'get'; }
+  get method() { const method = lower(this.getAttribute('method') ?? ''); return method === 'post' || method === 'dialog' ? method : 'get'; }
   set method(value) { this.setAttribute('method', value); }
   get noValidate() { return this.hasAttribute('novalidate'); }
   set noValidate(value) { this.toggleAttribute('novalidate', !!value); }
@@ -328,6 +328,7 @@ class FormData {
   }
 }
 function send(form, submitter) {
+  if (form.method === 'dialog') { form.closest('dialog')?.close(submitter ? submitter.value : ''); return; }
   if (form.method === 'post') { failures.push(new Error(answer.refused = 'submitting a form with POST is not supported')); return; }
   const query = new URLSearchParams(new FormData(form, submitter)).toString();
   answer.navigate = absolute(form.getAttribute('action') || document.URL).replace(/[?#][^]*$/, '') + '?' + query;
@@ -662,12 +663,17 @@ function mouse({ type, x, y, button = 'none', buttons = 0, clickCount = 0, modif
     if (clickCount === 2 && shared.isConnected) fire(shared, new MouseEvent('dblclick', init));
   } else throw new Error('unknown mouse event type');
 }
+/** The last modal dialog in document order stands for the top of the top layer. */
+function closeTopDialog() {
+  [...document.querySelectorAll('dialog')].filter(d => d.matches(':modal')).at(-1)?.requestClose();
+}
 function key({ type, key: name = '', code = '', text = '', autoRepeat = false, modifiers: held = 0 }) {
   const at = focused() ?? document.body ?? document.documentElement;
   if (!at) return;
   const init = { ...bubbling, view: window, key: name, code, repeat: autoRepeat, ...modifiers(held) };
   if (type === 'keyUp') { fire(at, new KeyboardEvent('keyup', init)); return; }
   if (type !== 'char' && !fire(at, new KeyboardEvent('keydown', init))) return;
+  if (name === 'Escape') { closeTopDialog(); return; } // The default action of Escape asks the top modal dialog to close.
   if (type === 'rawKeyDown' && !/^(Backspace|Delete|Tab)$/.test(name)) return;
   if (name === 'Backspace') edit('', 'deleteContentBackward', 1, 0);
   else if (name === 'Delete') edit('', 'deleteContentForward', 0, 1);
