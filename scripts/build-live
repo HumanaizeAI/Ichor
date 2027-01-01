@@ -305,6 +305,7 @@ def assemble(target, home, tests=False):
     apis += '\n' + (ROOT / 'live/blob.js').read_text(encoding='utf-8')
     apis += '\n' + (ROOT / 'live/urlapi.js').read_text(encoding='utf-8')
     apis += '\n' + (ROOT / 'live/navigation.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/elements.js').read_text(encoding='utf-8')
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
                        apis, "live/web.js")
     # One-shot evaluation never enters the session command loop.

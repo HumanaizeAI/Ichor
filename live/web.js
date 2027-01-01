@@ -371,6 +371,8 @@ const elementsIn = (id, tag) => idsIn(id, tag).map(wrap);
 const hosts = new Map(); // The host's index for each shadow root's index.
 const shadows = new Map(); // The ShadowRoot for each host's index.
 const closed = new Set(); // Indexes of closed shadow roots.
+let custom = null; // Installed by live/elements.js when the page defines its first custom element.
+const templateContents = new Set();
 const hostOf = root => root instanceof Node && hosts.has(idOf(root)) ? wrap(hosts.get(idOf(root))) : null;
 /** Indexes of the shadow roots around a node, from the inside out. */
 const shadowsAround = node => {
@@ -426,7 +428,10 @@ class Node extends EventTarget {
   get textContent() { return this === document ? null : call('textContent', this.#id); }
   set textContent(value) {
     if (this === document) return;
-    withText('setText', this.#id, value ?? '');
+    const text = `${value ?? ''}`;
+    const removed = custom?.move(this.#id, null, true);
+    withText('setText', this.#id, text);
+    removed?.();
   }
   getRootNode(options) { return wrap(options?.composed ? topOf(this.#id) : call('root', this.#id)); }
   hasChildNodes() { return this.firstChild !== null; }
@@ -439,7 +444,9 @@ class Node extends EventTarget {
       const host = wrap(hosts.get(root));
       if (inserted.some(n => n.contains(host))) throw new DOMException('a node cannot contain itself', 'HierarchyRequestError');
     }
+    const moved = custom?.move(id, this.#id);
     const scripts = call('insert', this.#id, id, before == null ? NONE : need(before));
+    moved?.();
     if (inserted) inserted.forEach(runInserted);
     else if (tagOf(id) === 'script') runInserted(node);
     else if (scripts !== null) scripts.split(' ').map(n => wrap(+n)).forEach(startScript);
@@ -448,7 +455,9 @@ class Node extends EventTarget {
   appendChild(node) { return this.insertBefore(node, null); }
   removeChild(node) {
     if (need(node) === null || node.parentNode !== this) throw new DOMException('not a child of this node', 'NotFoundError');
+    const removed = custom?.move(idOf(node), null);
     call('remove', idOf(node));
+    removed?.();
     return node;
   }
   replaceChild(node, old) {
@@ -478,6 +487,7 @@ class Node extends EventTarget {
         if (root?.clonable) attach(id, root).append(...root.childNodes.map(n => n.cloneNode(true)));
       });
     }
+    if (custom && !templateContents.has(topOf(this.#id))) custom.upgradeTree(made);
     return copy;
   }
   normalize() {
@@ -492,7 +502,9 @@ class Node extends EventTarget {
   prepend(...nodes) { this.insertBefore(gather(nodes), this.firstChild); }
   replaceChildren(...nodes) {
     const added = gather(nodes);
+    const removed = custom?.move(this.#id, null, true);
     call('setText', this.#id); // Removes every child.
+    removed?.();
     this.insertBefore(added, null);
   }
   get children() { return listOf(childElementsOf(this.#id).map(wrap)); }
@@ -546,7 +558,11 @@ class Node extends EventTarget {
 const gather = nodes => {
   if (nodes.length === 1) return nodes[0] instanceof Node ? nodes[0] : document.createTextNode(nodes[0]);
   const fragment = document.createDocumentFragment();
-  for (const n of nodes) call('insert', idOf(fragment), movable(n instanceof Node ? n : document.createTextNode(n)));
+  for (const n of nodes) {
+    const node = n instanceof Node ? n : document.createTextNode(n);
+    if (custom) fragment.appendChild(node);
+    else call('insert', idOf(fragment), movable(node));
+  }
   return fragment;
 };
 const words = s => `${s}`.split(/[\t\n\f\r ]+/).filter(Boolean);
@@ -598,15 +614,17 @@ class ShadowRoot extends DocumentFragment {
   cloneNode() { throw new DOMException('a shadow root cannot be cloned', 'NotSupportedError'); }
 }
 // The elements that may have a shadow root: these, and any with a valid custom element name.
-const HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span|[a-z][^\sA-Z/>]*-[^\sA-Z/>]*)$/;
+const HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
 const NOT_CUSTOM = /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/;
+const CUSTOM_NAME = /^[a-z][-.0-9_a-z\u00b7\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u037d\u037f-\u1fff\u200c-\u200d\u203f-\u2040\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\u{10000}-\u{effff}]*$/u;
+const customName = name => name.includes('-') && CUSTOM_NAME.test(name) && !NOT_CUSTOM.test(name);
 /** Gives the element `host` a shadow root. `init` may be another ShadowRoot. */
 function attach(host, init) {
   const { clonable, delegatesFocus, mode, serializable, slotAssignment = 'named' } = init ?? {};
   const settings = { clonable: !!clonable, delegatesFocus: !!delegatesFocus, mode: `${mode}`, serializable: !!serializable, slotAssignment: `${slotAssignment}` };
   if (!/^(open|closed)$/.test(settings.mode)) throw new TypeError("mode must be 'open' or 'closed'");
   if (!/^(named|manual)$/.test(settings.slotAssignment)) throw new TypeError("slotAssignment must be 'named' or 'manual'");
-  if (!HOST.test(tagOf(host)) || NOT_CUSTOM.test(tagOf(host))) throw new DOMException('this element cannot have a shadow root', 'NotSupportedError');
+  if (!HOST.test(tagOf(host)) && !customName(tagOf(host))) throw new DOMException('this element cannot have a shadow root', 'NotSupportedError');
   if (shadows.has(host)) throw new DOMException('this element already has a shadow root', 'NotSupportedError');
   const id = call('fragment');
   const root = new ShadowRoot(KEY, id, settings);
@@ -768,6 +786,7 @@ const parseInto = (element, html) => {
     outer.replaceWith(...outer.childNodes);
   } else fragment = wrap(withText('parse', 0, html));
   elementsIn(idOf(fragment), 'script').forEach(s => started.add(idOf(s)));
+  if (custom && !(element instanceof HTMLTemplateElement) && !element.isConnected) custom.upgradeTree(idOf(fragment));
   return fragment;
 };
 // Pages use few different names, so each is checked and changed to lowercase once.
@@ -802,26 +821,33 @@ class Element extends Node {
   get namespaceURI() { return this.#space; }
   getAttribute(name) { return attrOf(idOf(this), lower(name)); }
   setAttribute(name, value) {
+    this.#setAttribute(name, value);
+  }
+  #setAttribute(name, value, space) {
     name = attributeName(`${name}`);
     value = `${value}`; // This can run page code, so it comes before the cached class is dropped.
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
+    const changed = custom?.attribute(this, name, space ?? attributeSpace(this, name));
     call('setAttr', idOf(this), 0, NONE, name, value);
+    if (space != null) (this.#spaces ??= new Map()).set(name, space);
+    changed?.(value);
   }
   removeAttribute(name) {
     name = lower(name);
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
+    const changed = custom?.attribute(this, name, attributeSpace(this, name));
     this.#spaces?.delete(name);
     call('removeAttr', idOf(this), 0, NONE, name);
+    changed?.(null);
   }
   setAttributeNS(space, name, value) {
     [space, name] = checkName(space, name);
     const local = name.slice(name.indexOf(':') + 1);
     // One attribute per namespace and local name. The first prefix stays.
     name = this.#named(space, local) ?? lower(name);
-    this.setAttribute(name, value);
-    if (space !== null) (this.#spaces ??= new Map()).set(name, space);
+    this.#setAttribute(name, value, space);
   }
   /** The stored name of the attribute with this namespace and local name, or undefined. */
   #named(space, local) {
@@ -884,6 +910,11 @@ class Element extends Node {
   click() { this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true, composed: true })); }
 }
 class HTMLElement extends Element {
+  constructor(key, id) {
+    if (key === KEY) super(key, id);
+    else if (custom) return custom.construct(new.target);
+    else throw new TypeError('Illegal constructor');
+  }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
 }
@@ -977,7 +1008,11 @@ class HTMLButtonElement extends HTMLElement {
 }
 reflectType(HTMLButtonElement, ['submit', 'reset', 'button'], 'submit');
 class HTMLTemplateElement extends HTMLElement {
-  get content() { return wrap(call('content', idOf(this))); }
+  get content() {
+    const id = call('content', idOf(this));
+    templateContents.add(id);
+    return wrap(id);
+  }
 }
 class HTMLScriptElement extends HTMLElement {
   get text() { return this.textContent; }
@@ -1040,19 +1075,30 @@ class Document extends Node {
     const given = tag;
     if (!/^[A-Za-z][^\s/>\0]*$/.test(tag)) throw new DOMException('invalid tag name', 'InvalidCharacterError');
     tag = lower(tag);
-    if (PLAIN_TAG.test(tag) && plainTags.size < 1000) plainTags.set(given, { name: tag, Type: ELEMENTS[tag] ?? HTMLElement });
+    if (tag.includes('-')) {
+      const node = custom?.create(tag);
+      if (node) return node;
+    } else if (PLAIN_TAG.test(tag) && plainTags.size < 1000) plainTags.set(given, { name: tag, Type: ELEMENTS[tag] ?? HTMLElement });
     return makeElement(learnTag(withText('element', 0, tag), tag), HTML, tag);
   }
   createElementNS(space, name) {
     [space, name] = checkName(space, name);
     if (space !== HTML) foreign = true;
+    else if (custom) {
+      const node = custom.create(name);
+      if (node) return node;
+    }
     const tag = lower(name);
     return makeElement(learnTag(withText('element', 0, tag), tag), space, name);
   }
   createTextNode(text) { return makeNode(withText('text', 0, text), 3, Text); }
   createComment(text) { return makeNode(withText('comment', 0, text), 8, Comment); }
   createDocumentFragment() { return makeNode(call('fragment'), 11, DocumentFragment); }
-  importNode(node, deep) { return node.cloneNode(deep); }
+  importNode(node, deep) {
+    const copy = node.cloneNode(deep);
+    if (custom && templateContents.has(topOf(idOf(node)))) custom.upgradeTree(idOf(copy));
+    return copy;
+  }
   createEvent() { throw new DOMException('use the Event constructor', 'NotSupportedError'); }
 }
 
