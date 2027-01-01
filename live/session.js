@@ -986,7 +986,7 @@ dispatch = (text, url) => {
     if (command[side] > 0 && command[side] !== view[side]) { view[side] = command[side]; resized = true; }
   }
   if (resized) mediaChanged();
-  clock = Math.max(clock, realTime());
+  if (command.op !== 'await' && command.op !== 'tick') clock = Math.max(clock, realTime());
   try {
     if (!commands[command.op]) throw new Error('unknown command');
     commands[command.op](command);
@@ -994,6 +994,7 @@ dispatch = (text, url) => {
   settle();
   if (stage !== 'loaded') advance();
   runTimers();
+  clock = Math.max(clock, realTime());
   const settled = awaited !== null && promises.get(awaited);
   if (settled) {
     Object.assign(answer, settled);

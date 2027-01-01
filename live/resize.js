@@ -9,7 +9,7 @@ const RESIZE_TARGET_LIMIT = 4096; // Observed elements across all observers.
 const RESIZE_ROUNDS = 16; // Rounds of callbacks in one frame. Past this, the rest wait for the next frame.
 const resizeWatch = new Map(); // ResizeObserver -> { callback, targets: Map<Element, { box, last }> }
 const resizeActive = new Set(); // Observers with at least one target.
-let resizeTargets = 0, resizeTimer = 0;
+let resizeTargets = 0, resizeTimer = 0, resizeDue = 0;
 
 const watchOf = observer => {
   const watch = resizeWatch.get(observer);
@@ -41,14 +41,17 @@ class ResizeObserverEntry {
 }
 
 function scheduleResizeFrame(delay) {
-  if (resizeActive.size && !timers.has(resizeTimer)) resizeTimer = addTimer(resizeFrame, delay, [], false);
+  if (resizeActive.size && !timers.has(resizeTimer)) {
+    resizeDue = clock + delay;
+    resizeTimer = addTimer(resizeFrame, delay, [], false);
+  }
 }
 
 function resizeFrame() {
-  // A timer due now that is not this frame came from an animation frame callback or a zero-delay timer
-  // queued before it. Let those run first, then come back in the same frame.
+  // A timer due at or before this frame came from an animation frame callback or a zero-delay timer
+  // queued for the same frame. Let those run first, then come back in the same frame.
   for (const timer of timers.values()) {
-    if (timer.due <= clock && timer.callback !== resizeFrame) return scheduleResizeFrame(0);
+    if (timer.due <= resizeDue && timer.callback !== resizeFrame) return scheduleResizeFrame(0);
   }
   deliverResizes();
   scheduleResizeFrame(16);
