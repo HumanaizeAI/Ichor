@@ -927,6 +927,98 @@ class CdpLiveTests(CdpCase):
         self.evaluate("console.log('unheard')")
         self.assertEqual(self.told(), [])
 
+    def console_calls(self):
+        return [e["params"] for e in self.told() if e["method"] == "Runtime.consoleAPICalled"]
+
+    def test_console_discard_before_enable(self):
+        self.evaluate("console.log('discarded')")
+        self.ok("Runtime.discardConsoleEntries")
+        self.ok("Runtime.discardConsoleEntries")
+        self.evaluate("console.warn('kept')")
+        self.ok("Runtime.enable")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], ["kept"])
+        self.ok("Runtime.enable")
+        self.assertEqual(self.console_calls(), [])
+
+    def test_console_replay_is_per_session(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.log('first')")
+        first, = self.console_calls()
+        self.ok("Runtime.disable")
+        self.evaluate("console.log('second')")
+        self.assertEqual(self.console_calls(), [])
+        other = self.client.ok("Target.attachToTarget", {"targetId": self.target, "flatten": True})["sessionId"]
+        for session in (other, self.session):
+            self.client.ok("Runtime.enable", session=session)
+            events = self.told()
+            context = next(e["params"]["context"]["id"] for e in events if e["method"] == "Runtime.executionContextCreated")
+            calls = [e for e in events if e["method"] == "Runtime.consoleAPICalled"]
+            self.assertEqual([e["params"]["args"][0]["value"] for e in calls], ["first", "second"])
+            self.assertEqual(calls[0]["params"]["timestamp"], first["timestamp"])
+            self.assertEqual({(e["sessionId"], e["params"]["executionContextId"]) for e in calls}, {(session, context)})
+
+    def test_console_clear_preserves_live_events_and_bindings(self):
+        self.ok("Runtime.enable")
+        self.ok("Runtime.addBinding", {"name": "tell"})
+        self.evaluate("console.log('before'); tell('once'); console.clear(); console.info('after')")
+        events = self.told()
+        self.assertEqual([e["params"].get("type", e["params"].get("payload")) for e in events
+                          if e["method"] in ("Runtime.consoleAPICalled", "Runtime.bindingCalled")], ["log", "once", "clear", "info"])
+        self.ok("Runtime.disable")
+        self.ok("Runtime.enable")
+        replay = self.told()
+        self.assertFalse(any(e["method"] == "Runtime.bindingCalled" for e in replay))
+        self.assertEqual([e["params"]["args"][0]["value"] for e in replay
+                          if e["method"] == "Runtime.consoleAPICalled"], ["console.clear", "after"])
+
+    def test_console_discard_releases_only_console_objects(self):
+        self.ok("Runtime.enable")
+        other = self.evaluate("({kept: 1})", objectGroup="other")["result"]["objectId"]
+        self.evaluate("console.log({a: 1})")
+        obj = self.console_calls()[0]["args"][0]["objectId"]
+        self.ok("Runtime.disable")
+        self.ok("Runtime.getProperties", {"objectId": obj, "ownProperties": True})
+        self.ok("Runtime.discardConsoleEntries")
+        self.fails(self.client, "Runtime.getProperties", {"objectId": obj}, self.session, -32000)
+        self.ok("Runtime.getProperties", {"objectId": other, "ownProperties": True})
+        self.ok("Runtime.enable")
+        self.assertEqual(self.console_calls(), [])
+
+    def test_console_buffer_is_bounded_and_page_local(self):
+        client, _, session = self.page(self.base + "/scripted")
+        client.ok("Runtime.evaluate", {"expression": "console.log('other')"}, session)
+        self.evaluate("for (let i = 0; i < 2500; i++) console.log(i)")
+        self.ok("Runtime.enable")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], list(range(1500, 2500)))
+        self.ok("Runtime.disable")
+        self.ok("Runtime.discardConsoleEntries")
+        client.ok("Runtime.enable", session=session)
+        self.assertEqual([e["params"]["args"][0]["value"] for e in client.events
+                          if e["method"] == "Runtime.consoleAPICalled"], ["other"])
+        self.evaluate("console.log('before reload')")
+        self.ok("Page.reload")
+        self.ok("Runtime.enable")
+        self.assertEqual(self.console_calls(), [])
+
+    def test_console_methods_and_empty_arguments(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.log(); console.warn(); console.assert(false); console.trace(); console.group();"
+                      "console.groupCollapsed('abc'); console.groupEnd(); console.dirxml(3);"
+                      "console.count('x'); console.count('x'); console.countReset('x'); console.count('x')")
+        self.assertEqual([(c["type"], [a["value"] for a in c["args"]]) for c in self.console_calls()],
+                         [("assert", ["console.assert"]), ("trace", ["console.trace"]), ("startGroup", ["console.group"]),
+                          ("startGroupCollapsed", ["abc"]), ("endGroup", ["console.groupEnd"]), ("dirxml", [3]),
+                          ("count", ["x: 1"]), ("count", ["x: 2"]), ("count", ["x: 1"])])
+
+    def test_console_timers(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.time('t'); console.timeLog('t', 2); console.timeEnd('t'); console.timeEnd('t')")
+        calls = self.console_calls()
+        self.assertEqual([c["type"] for c in calls], ["log", "timeEnd", "warning"])
+        self.assertEqual(calls[0]["args"][1]["value"], 2)
+        for c in calls[:2]:
+            self.assertRegex(c["args"][0]["value"], r"^t: [0-9.]+ ms$")
+
     def test_bindings_report_their_calls(self):
         self.ok("Runtime.enable")
         for method in ("Runtime.addBinding", "Runtime.removeBinding"):
