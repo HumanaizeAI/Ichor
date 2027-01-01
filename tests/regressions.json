@@ -70,6 +70,8 @@
   "LiveTests.test_first_match_agrees_with_all_matches",
   "LiveTests.test_first_match_does_not_read_the_whole_page",
   "LiveTests.test_frames_have_an_interface_and_no_page",
+  "LiveTests.test_id_lookups_follow_tree_order",
+  "LiveTests.test_id_lookups_scale",
   "LiveTests.test_memory_limits_are_errors_not_crashes",
   "LiveTests.test_moving_one_node",
   "LiveTests.test_namespaces",

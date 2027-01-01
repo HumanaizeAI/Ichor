@@ -304,6 +304,46 @@ class LiveTests(unittest.TestCase):
                     return n;
                 }})()""", page, "--timeout", "5"), "30000")
 
+    def test_id_lookups_follow_tree_order(self):
+        page = """<main><template><b id=x></b></template><div><i id=x></i></div><p id=x></p><u id=""></u></main>"""
+        self.assertEqual(self.value("""(() => {
+            const get = id => document.getElementById(id);
+            const [template, box, p] = document.querySelector('main').children, i = box.firstChild;
+            const seen = [];
+            const check = () => { const a = get('x'); seen.push(get('x') === a && get('x') === a ? a?.localName ?? '-' : 'unstable'); };
+            check();
+            get('missing'); check();
+            p.after(box); check();
+            p.setAttribute('ID', 'X'); check();
+            if (get('X') !== p) return 'case';
+            i.removeAttribute('id'); check();
+            i.id = 'x'; check();
+            box.remove(); check();
+            if (box.querySelector('#x') !== i || get('x') !== null) return 'detached';
+            p.before(box); check();
+            box.textContent = ''; check();
+            box.innerHTML = '<em id=x></em>'; check();
+            if (get('x') === i) return 'stale';
+            const fragment = template.content;
+            if (fragment.getElementById('x') !== fragment.firstChild) return 'template';
+            box.prepend(fragment); check();
+            if (fragment.getElementById('x') !== null) return 'moved';
+            if (get('') !== null) return 'empty';
+            return seen.join(' ');
+        })()""", page), "i i p i - i - i - em b")
+
+    def test_id_lookups_scale(self):
+        page = ''.join(f'<i id=r{i}></i>' for i in range(50000))
+        self.assertEqual(self.value("""(() => {
+            let found = 0;
+            for (let i = 49999; i >= 0; --i) {
+                const key = 'r' + i;
+                found += document.getElementById(key)?.id === key;
+                if (document.getElementById('absent' + i) !== null) return 'unexpected match';
+            }
+            return found;
+        })()""", page, "--timeout", "5"), "50000")
+
     def test_shadow_roots(self):
         page = "<div id=host title=t><b id=light>light</b></div><p id=shut></p><my-card id=card></my-card><input id=n><b id=after>out</b>"
         setup = """const get = id => document.getElementById(id), host = get('host'), root = host.attachShadow({mode: 'open'});
