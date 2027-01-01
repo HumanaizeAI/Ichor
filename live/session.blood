@@ -25,18 +25,26 @@ pub fn live_step_for(handle: u64, source: str, url: str, command: str, allow_pri
 }
 
 /// live_step_for with the cookies that the page's scripts see from now on. `.None` keeps its own.
-priv fn live_step_with(handle: u64, source: str, url: str, command: str, allow_private: bool, jar: Option<Cookies>, limit_ms: u64 = LIVE_STEP_MS) -> Result<LiveUpdate, str>
+priv fn live_step_with(handle: u64, source: str, url: str, command: str, allow_private: bool, jar: Option<Cookies>, limit_ms: u64 = LIVE_STEP_MS, lazy_html: bool = false) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let limit = std.num.min(limit_ms, LIVE_STEP_MAX_MS)
     let end = std.sys.Clock.now() + limit * 1_000_000
     if handle != 0 {
         live_seed(handle, jar)
-        return live_drive(handle, command, allow_private, end, limit)
+        return live_drive(handle, command, allow_private, end, limit, lazy_html)
     }
     let page = live_start(source, url, limit, jar)?
-    let done = live_drive(page, command, allow_private, end, limit)
+    let done = live_drive(page, command, allow_private, end, limit, lazy_html)
     if done is .Err(_) { live_close(page) }
     done
+}
+
+/// Serializes the current DOM of an open session on demand.
+priv fn live_html(handle: u64) -> str {
+    std.hot.try_with_box_mut<LiveDom, str>(handle, |mut d| {
+        d.sent = "<!DOCTYPE html>\n${d.html(0, false)}"
+        d.sent.clone()
+    }) ?? ""
 }
 
 /// Ends a session. An unknown handle is ignored.
@@ -73,7 +81,7 @@ priv fn live_text(page: u64) -> str {
 }
 
 /// Runs a command, then answers the page's requests until it makes no more.
-priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit: u64) -> Result<LiveUpdate, str>
+priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit: u64, lazy_html: bool = false) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let base = ""
     let waiting: Vec<LiveRequest> = []
@@ -88,18 +96,28 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
         for request in reply.requests { waiting.push(request.clone()) }
         if answered == waiting.len() {
             if !failed.is_empty() { return .Err(failed) }
-            // The DOM already lives in Blood. Serialize only the final version,
-            // without copying it to JavaScript and parsing it back out of JSON.
-            let (html, cookies) = std.hot.try_with_box_mut<LiveDom, (str, Vec<str>)>(page, |mut d| {
-                if d.version != reply.version {
-                    d.sent = "<!DOCTYPE html>\n${d.html(0, false)}"
-                    d.version = reply.version.clone()
+            // The DOM already lives in Blood. Serialize only when the caller needs HTML now.
+            let (html, changed, title, cookies) = std.hot.try_with_box_mut<LiveDom, (str, bool, str, Vec<str>)>(page, |mut d| {
+                let mutated = d.version != reply.version
+                let out = ""
+                let page_title = ""
+                if lazy_html {
+                    if mutated {
+                        d.version = reply.version.clone()
+                        page_title = d.title()
+                    }
+                } else {
+                    if mutated {
+                        d.sent = "<!DOCTYPE html>\n${d.html(0, false)}"
+                        d.version = reply.version.clone()
+                    }
+                    out = d.sent.clone()
                 }
                 let texts: Vec<str> = []
                 for write in std.mem.take(mut d.wrote) { texts.push(write.1.clone()) }
-                (d.sent.clone(), texts)
-            }) ?? ("", [])
-            return .Ok(LiveUpdate { handle: page, cookies, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news, loaded: reply.loaded, scroll: reply.scroll })
+                (out, mutated, page_title, texts)
+            }) ?? ("", false, "", [])
+            return .Ok(LiveUpdate { handle: page, cookies, html, changed, title, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news, loaded: reply.loaded, scroll: reply.scroll })
         }
         if answered == 0 { base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? "" }
         let request = waiting[answered].clone()

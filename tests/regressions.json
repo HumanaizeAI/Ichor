@@ -87,6 +87,7 @@
   "LiveTests.test_class_list_indices_and_iteration",
   "LiveTests.test_class_list_writes_only_real_changes",
   "LiveTests.test_class_names_in_queries",
+  "LiveTests.test_created_elements_keep_their_own_state",
   "LiveTests.test_css_escape",
   "LiveTests.test_deadline_stops_every_kind_of_loop",
   "LiveTests.test_event_handler_properties",

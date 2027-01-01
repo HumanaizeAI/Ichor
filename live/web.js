@@ -833,25 +833,31 @@ const attributeName = given => {
   return name;
 };
 const plainTags = new Map(); // The lowercase form of each plain tag given to createElement.
+const elementDetails = (space, name) => ({ space, name, spaces: null, classList: null, style: null, dataset: null });
+const plainHTML = Object.freeze(elementDetails(HTML, null));
 let nameElement, givenName, attributeSpace;
 class Element extends Node {
-  #classList; #style; #dataset;
-  #space = HTML; #name = null; #spaces = null; // The last one maps attributes set with a namespace to it.
+  // Most HTML elements need only their node index. Allocate the rest on first use.
+  #details = plainHTML;
+  get #own() {
+    if (this.#details === plainHTML) this.#details = elementDetails(HTML, null);
+    return this.#details;
+  }
   static {
-    nameElement = (element, space, name) => { element.#space = space; element.#name = name; };
-    givenName = element => element.#name ?? tagOf(idOf(element));
+    nameElement = (element, space, name) => { element.#details = elementDetails(space, name); };
+    givenName = element => element.#details.name ?? tagOf(idOf(element));
     attributeSpace = (element, name) => {
-      const known = element.#spaces?.get(name);
-      if (known !== undefined || element.#space === HTML) return known ?? null;
+      const known = element.#details.spaces?.get(name);
+      if (known !== undefined || element.#details.space === HTML) return known ?? null;
       // The parser gives these prefixes a namespace on SVG and MathML elements.
       return name === 'xmlns' || name.startsWith('xmlns:') ? XMLNS : /^xlink:/.test(name) ? XLINK : /^xml:/.test(name) ? XML : null;
     };
   }
-  get tagName() { const name = givenName(this); return this.#space === HTML ? name.toUpperCase() : name; }
+  get tagName() { const name = givenName(this); return this.#details.space === HTML ? name.toUpperCase() : name; }
   get nodeName() { return this.tagName; }
-  get localName() { return this.#name === null ? tagOf(idOf(this)) : this.#name.slice(this.#name.indexOf(':') + 1); }
-  get prefix() { return this.#name?.includes(':') ? this.#name.slice(0, this.#name.indexOf(':')) : null; }
-  get namespaceURI() { return this.#space; }
+  get localName() { const { name } = this.#details; return name === null ? tagOf(idOf(this)) : name.slice(name.indexOf(':') + 1); }
+  get prefix() { const { name } = this.#details; return name?.includes(':') ? name.slice(0, name.indexOf(':')) : null; }
+  get namespaceURI() { return this.#details.space; }
   getAttribute(name) { return attrOf(idOf(this), lower(name)); }
   setAttribute(name, value) {
     this.#setAttribute(name, value);
@@ -862,7 +868,7 @@ class Element extends Node {
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
     const changed = custom?.attribute(this, name, space ?? attributeSpace(this, name));
-    if (space != null) (this.#spaces ??= new Map()).set(name, space);
+    if (space != null) (this.#own.spaces ??= new Map()).set(name, space);
     call('setAttr', idOf(this), 0, NONE, name, value);
     changed?.(value);
   }
@@ -872,7 +878,7 @@ class Element extends Node {
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
     const changed = custom?.attribute(this, name, attributeSpace(this, name));
     call('removeAttr', idOf(this), 0, NONE, name);
-    this.#spaces?.delete(name);
+    this.#details.spaces?.delete(name);
     changed?.(null);
   }
   setAttributeNS(space, name, value) {
@@ -904,11 +910,11 @@ class Element extends Node {
     const namespaceURI = attributeSpace(this, name), at = namespaceURI === null ? -1 : name.indexOf(':');
     return { name, value: this.getAttribute(name), namespaceURI, prefix: at < 0 ? null : name.slice(0, at), localName: name.slice(at + 1) };
   })); }
-  get classList() { return this.#classList ??= new DOMTokenList(this); }
+  get classList() { return this.#own.classList ??= new DOMTokenList(this); }
   set classList(value) { this.className = value; }
-  get style() { return this.#style ??= styleOf(this); }
+  get style() { return this.#own.style ??= styleOf(this); }
   set style(value) { this.setAttribute('style', value); }
-  get dataset() { return this.#dataset ??= datasetOf(this); }
+  get dataset() { return this.#own.dataset ??= datasetOf(this); }
   attachShadow(init) { return attach(idOf(this), init); }
   get shadowRoot() { const root = shadows.get(idOf(this)); return root && !closed.has(idOf(root)) ? root : null; }
   get innerHTML() { return call('inner', idOf(this)); }
@@ -1441,7 +1447,7 @@ const globals = {
   setInterval: (f, delay, ...args) => addTimer(f, delay, args, true),
   clearTimeout: id => { timers.delete(id); },
   clearInterval: id => { timers.delete(id); },
-  requestAnimationFrame: f => addTimer(() => f(clock), 16, [], false),
+  requestAnimationFrame: f => addTimer(() => f(clock), 8, [], false),
   cancelAnimationFrame: id => { timers.delete(id); },
   queueMicrotask: f => {
     if (typeof f !== 'function') throw new TypeError('queueMicrotask needs a function');

@@ -13,6 +13,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "libplatform/libplatform.h"
 #include "v8.h"
@@ -143,14 +145,95 @@ void Dom(const Args& info) {
   }
 }
 
+// Bounded, isolate-independent V8 bytecode cache for large classic scripts (e.g. React/Vue bundles).
+// Holds only immutable bytecode + constants, never page objects or closures.
+class ScriptCodeCache {
+ public:
+  static constexpr size_t kMinBytes = 4096;
+  static constexpr size_t kMaxEntries = 32;
+  static constexpr size_t kMaxCacheBytes = 16u << 20;
+
+  struct Entry {
+    std::string source;
+    std::vector<uint8_t> code;
+  };
+
+  std::shared_ptr<const Entry> Find(const std::string& source, uint64_t hash) {
+    std::lock_guard lock(mutex_);
+    auto it = entries_.find(hash);
+    if (it != entries_.end() && it->second->source == source) return it->second;
+    return nullptr;
+  }
+
+  void Put(std::string source, uint64_t hash, const v8::ScriptCompiler::CachedData* data) {
+    if (!data || data->length <= 0) return;
+    size_t bytes = static_cast<size_t>(data->length);
+    std::lock_guard lock(mutex_);
+    if (entries_.count(hash) || entries_.size() >= kMaxEntries || total_bytes_ + bytes > kMaxCacheBytes) return;
+    auto entry = std::make_shared<Entry>();
+    entry->source = std::move(source);
+    entry->code.assign(data->data, data->data + data->length);
+    total_bytes_ += bytes;
+    entries_.emplace(hash, std::move(entry));
+  }
+
+  static uint64_t Hash(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::unordered_map<uint64_t, std::shared_ptr<const Entry>> entries_;
+  size_t total_bytes_ = 0;
+};
+
+ScriptCodeCache& ScriptCache() {
+  static auto* cache = new ScriptCodeCache;
+  return *cache;
+}
+
 // run(source, name): one classic script in the page's global scope.
 void RunScript(const Args& info) {
   v8::Isolate* iso = info.GetIsolate();
   auto context = iso->GetCurrentContext();
   v8::ScriptOrigin origin(info[1]);
+  v8::Local<v8::String> code = info[0].As<v8::String>();
   v8::Local<v8::Script> script;
   v8::Local<v8::Value> value;
-  if (v8::Script::Compile(context, info[0].As<v8::String>(), &origin).ToLocal(&script) &&
+  if (static_cast<size_t>(code->Length()) >= ScriptCodeCache::kMinBytes) {
+    v8::String::Utf8Value utf8(iso, code);
+    if (*utf8 && static_cast<size_t>(utf8.length()) >= ScriptCodeCache::kMinBytes) {
+      std::string text(*utf8, static_cast<size_t>(utf8.length()));
+      uint64_t hash = ScriptCodeCache::Hash(text);
+      auto cached = ScriptCache().Find(text, hash);
+      if (cached) {
+        auto* view = new v8::ScriptCompiler::CachedData(
+            cached->code.data(), static_cast<int>(cached->code.size()));
+        v8::ScriptCompiler::Source src(code, origin, view);
+        if (v8::ScriptCompiler::Compile(context, &src, v8::ScriptCompiler::kConsumeCodeCache).ToLocal(&script) &&
+            script->Run(context).ToLocal(&value)) {
+          info.GetReturnValue().Set(value);
+        }
+        return;
+      }
+      v8::ScriptCompiler::Source src(code, origin);
+      if (v8::ScriptCompiler::Compile(context, &src, v8::ScriptCompiler::kEagerCompile).ToLocal(&script) &&
+          script->Run(context).ToLocal(&value)) {
+        if (auto* made = v8::ScriptCompiler::CreateCodeCache(script->GetUnboundScript())) {
+          ScriptCache().Put(std::move(text), hash, made);
+          delete made;
+        }
+        info.GetReturnValue().Set(value);
+      }
+      return;
+    }
+  }
+  if (v8::Script::Compile(context, code, &origin).ToLocal(&script) &&
       script->Run(context).ToLocal(&value)) {
     info.GetReturnValue().Set(value);
   }

@@ -54,7 +54,7 @@ function resizeFrame() {
     if (timer.due <= resizeDue && timer.callback !== resizeFrame) return scheduleResizeFrame(0);
   }
   deliverResizes();
-  scheduleResizeFrame(16);
+  scheduleResizeFrame(8);
 }
 
 function deliverResizes() {
@@ -102,7 +102,7 @@ class ResizeObserver {
       Object.assign(known, { box, last: null });
     }
     resizeActive.add(this);
-    scheduleResizeFrame(16);
+    scheduleResizeFrame(8);
   }
   unobserve(target) {
     checkElement(target);

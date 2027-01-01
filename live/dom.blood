@@ -448,6 +448,18 @@ priv fn node_type(kind: LiveKind) -> u64 {
     match kind { .Element => 1, .Text => 3, .Comment => 8, .Document => 9, .Fragment => 11 }
 }
 
+/// The collapsed text of the first <title> element in the document, or empty.
+pub fn LiveDom.title(d: LiveDom) -> str {
+    let at = d.step(0, 0, false)
+    while at != NIL {
+        if d.nodes[at].kind == .Element && d.nodes[at].tag == "title" {
+            return std.text.join(std.text.split_whitespace(d.text(at)), " ")
+        }
+        at = d.step(0, at, false)
+    }
+    ""
+}
+
 /// One operation from live/web.js. `none` as `c` stands for a missing reference node.
 pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: str) -> LiveReply {
     let none: u64 = 0xffff_ffff

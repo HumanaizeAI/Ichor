@@ -25,12 +25,14 @@ priv fn cdp_live_keeping(store: view std.sync.Mutex<BrowserState>, mut c: CdpCli
     // The page lays itself out for the viewport of the session that asks.
     let full = "${command[0..command.len() - 1]},\"width\":${c.sessions[at].width},\"height\":${c.sessions[at].height}}"
     let (loader, news) = ("", 0u64)
-    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
+    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read_live(store, tab, |mut doc| {
+        if keep && doc.dirty { let _ = browser_sync(mut doc) }
         let base = doc.base
         let shape = if keep { cdp_shape(doc.tree) } else { [] }
         let done = browser_run_in(store, mut doc, full, allow)
         loader = doc.loader.clone()
         news = doc.news
+        if keep && doc.dirty { let _ = browser_sync(mut doc) }
         if keep && doc.base == 0 && cdp_shape(doc.tree) == shape {
             doc.base = base
             if done is .Some(.Ok(run)) {
@@ -102,7 +104,7 @@ priv fn cdp_drain(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at
     let last = s.told
     let same = s.told_page == v.loader && !s.loading
     let news = last
-    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
+    let ran: Option<Option<Result<BrowserRun, str>>> = browser_read_live(store, tab, |mut doc| {
         news = doc.news
         if same && news == last { .None } else { browser_run_in(store, mut doc, command, allow) }
     })

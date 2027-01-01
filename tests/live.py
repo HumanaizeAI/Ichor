@@ -587,6 +587,31 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(json.loads(self.value("errors", page)),
                          ["HierarchyRequestError", "NotFoundError", "NotFoundError", "TypeError", "InvalidCharacterError"])
 
+    def test_created_elements_keep_their_own_state(self):
+        page = """<body><script>
+          const nodes = Array.from({length: 10000}, () => document.createElement('X-Card'));
+          const first = nodes[0], last = nodes.at(-1), events = [];
+          first.addEventListener('click', e => events.push(e.target === first));
+          Object.freeze(first);
+          const {classList, dataset, style} = first;
+          classList.add('active'); dataset.itemId = '7'; style.color = 'red';
+          first.setAttributeNS('urn:custom', 'c:code', 'a');
+          last.setAttribute('data-item-id', '8');
+          document.body.append(first, last);
+          last.click(); first.click();
+        </script>"""
+        self.check(page, [
+            ("new Set(nodes).size", 10000),
+            ("nodes.every(n => n.ownerDocument === document && n.localName === 'x-card')", True),
+            ("document.querySelector('x-card') === first && first.nextSibling === last", True),
+            ("first.classList === classList && first.dataset === dataset && first.style === style", True),
+            ("[first.className, first.getAttribute('data-item-id'), first.style.color, first.getAttributeNS('urn:custom', 'code')]",
+             ["active", "7", "red", "a"]),
+            ("[last.className, last.dataset.itemId, last.style.color, last.getAttributeNS('urn:custom', 'code')]", ["", "8", "", None]),
+            ("events", [True]),
+            ("document.createElement('X Card')", "InvalidCharacterError"),
+        ])
+
     def test_attributes_and_properties(self):
         page = """<a id="a" class="x y" href="../n?q=1" style="color: red; background: url(a;b)" data-user-id="7">t</a><input id="n" value="v"><script>
           const a = document.getElementById('a'), n = document.getElementById('n');

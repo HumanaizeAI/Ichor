@@ -37,6 +37,8 @@ pub struct ScrollOffset { x: u64 = 0, y: u64 = 0 }
 pub struct LiveUpdate {
     handle: u64
     html: str
+    changed: bool = false
+    title: str = ""
     value: str
     navigate: str = ""
     waiting: bool = false
@@ -85,6 +87,8 @@ priv struct BrowserDoc {
     scroll: ScrollOffset = ScrollOffset {}
     /// The HTML that the session last reported.
     reported: str = ""
+    /// Whether the live session changed the DOM since `tree`/`html` were last refreshed.
+    dirty: bool = false
     /// The node that DOM.focus chose on a static page.
     focus: Option<u64> = .None
     /// The context whose cookies the scripts use, or empty when they keep their own.
@@ -259,26 +263,49 @@ priv fn browser_refresh(mut doc: BrowserDoc, reported: str) -> Result<(), str> {
     doc.tree = move tree
     doc.title = title
     doc.reported = reported.clone()
+    doc.dirty = false
     doc.focus = .None
     doc.base = 0
     .Ok(())
 }
 
+/// Materializes `doc.html` and `doc.tree` from the live DOM when a command needs the parsed tree.
+priv fn browser_sync(mut doc: BrowserDoc) -> Result<(), str> {
+    if !doc.dirty || doc.live == 0 { return .Ok(()) }
+    let html = live_html(doc.live)
+    if html.is_empty() {
+        doc.dirty = false
+        return .Ok(())
+    }
+    browser_refresh(mut doc, html)
+}
+
+/// Marks a live document dirty without serializing or re-parsing its DOM tree yet.
+priv fn browser_mark(mut doc: BrowserDoc, update: LiveUpdate) {
+    if !update.changed { return }
+    doc.dirty = true
+    doc.title = update.title.clone()
+    doc.focus = .None
+    doc.base = 0
+}
+
 /// Starts the scripts of a trusted page. The final URL decides, so a redirect cannot carry trust along.
-priv fn browser_start(move doc: BrowserDoc, page: Page, policy: BrowserPolicy, jar: Option<Cookies> = .None) -> Result<BrowserDoc, str>
+priv fn browser_start(move doc: BrowserDoc, page: Page, policy: BrowserPolicy, jar: Option<Cookies> = .None, lazy_html: bool = false) -> Result<BrowserDoc, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if !browser_trusts(policy, page.url) || !doc.kind.contains("html") { return .Ok(move doc) }
     let source = match decode(page.body, page.content_type) {
         .Ok(text) => text.clone(),
         .Err(reason) => return .Err(reason.clone()),
     }
-    let update = live_step_with(0, source, page.url, "{\"op\":\"open\"${policy.opening}}", policy.allow_private, jar)?
+    let update = live_step_with(0, source, page.url, "{\"op\":\"open\"${policy.opening}}", policy.allow_private, jar, 10_000, lazy_html)?
     doc.wrote = update.cookies.clone()
     doc.live = update.handle
     doc.news = update.news
     doc.loaded = update.loaded
     doc.scroll = update.scroll
-    if browser_refresh(mut doc, update.html) is .Err(reason) {
+    if lazy_html {
+        browser_mark(mut doc, update)
+    } else if browser_refresh(mut doc, update.html) is .Err(reason) {
         browser_forget(move doc)
         return .Err(reason.clone())
     }
@@ -288,9 +315,9 @@ priv fn browser_start(move doc: BrowserDoc, page: Page, policy: BrowserPolicy, j
 /// `browser_start` with the cookies of the context `context`, which also keeps what the scripts write.
 priv fn browser_start_in(store: view std.sync.Mutex<BrowserState>, context: str, move doc: BrowserDoc, page: Page, policy: BrowserPolicy) -> Result<BrowserDoc, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    if !policy.keep_cookies { return browser_start(move doc, page, policy) }
+    if !policy.keep_cookies { return browser_start(move doc, page, policy, .None, true) }
     doc.context = context.clone()
-    let started = browser_start(move doc, page, policy, browser_view(store, context, page.url))?
+    let started = browser_start(move doc, page, policy, browser_view(store, context, page.url), true)?
     browser_wrote(store, context, started.url, std.mem.take(mut started.wrote), wall_seconds())
     .Ok(move started)
 }
@@ -301,10 +328,10 @@ priv fn browser_forget(move doc: BrowserDoc) {
 }
 
 /// Runs one command in a page's script session. Returns `.None` for a page without a session.
-priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar: Option<Cookies> = .None) -> Option<Result<BrowserRun, str>>
+priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar: Option<Cookies> = .None, lazy_html: bool = false) -> Option<Result<BrowserRun, str>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if doc.live == 0 { return .None }
-    let stepped = live_step_with(doc.live, "", doc.url, command, allow_private, jar)
+    let stepped = live_step_with(doc.live, "", doc.url, command, allow_private, jar, 10_000, lazy_html)
     if stepped is .Ok(update) {
         doc.news = std.num.max(doc.news, update.news)
         doc.loaded = doc.loaded || update.loaded
@@ -312,18 +339,24 @@ priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar:
         for text in update.cookies { doc.wrote.push(text.clone()) }
     }
     match stepped {
-        .Ok(update) => match browser_refresh(mut doc, update.html) {
-            .Ok(_) => .Some(.Ok(BrowserRun { value: update.value.clone(), changed: doc.base == 0, navigate: update.navigate.clone(), waiting: update.waiting, timer: update.timer })),
-            .Err(reason) => .Some(.Err(reason.clone())),
+        .Ok(update) => if lazy_html {
+            let changed = update.changed
+            browser_mark(mut doc, update)
+            .Some(.Ok(BrowserRun { value: update.value.clone(), changed, navigate: update.navigate.clone(), waiting: update.waiting, timer: update.timer }))
+        } else {
+            match browser_refresh(mut doc, update.html) {
+                .Ok(_) => .Some(.Ok(BrowserRun { value: update.value.clone(), changed: doc.base == 0, navigate: update.navigate.clone(), waiting: update.waiting, timer: update.timer })),
+                .Err(reason) => .Some(.Err(reason.clone())),
+            }
         },
         .Err(reason) => {
             // A script can change the page before it throws, so ask for the document again.
-            let again = live_step(doc.live, "", doc.url, "{\"op\":\"eval\",\"expression\":\"0\"}", allow_private)
+            let again = live_step_with(doc.live, "", doc.url, "{\"op\":\"eval\",\"expression\":\"0\"}", allow_private, .None, 10_000, lazy_html)
             if again is .Ok(update) {
                 doc.news = std.num.max(doc.news, update.news)
                 doc.scroll = update.scroll
                 for text in update.cookies { doc.wrote.push(text.clone()) }
-                let _ = browser_refresh(mut doc, update.html)
+                if lazy_html { browser_mark(mut doc, update) } else { let _ = browser_refresh(mut doc, update.html) }
             }
             .Some(.Err(reason.clone()))
         },
@@ -333,7 +366,7 @@ priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar:
 /// `browser_run` with the present cookies of the page's context, committing what it wrote.
 priv fn browser_run_in(store: view std.sync.Mutex<BrowserState>, mut doc: BrowserDoc, command: str, allow_private: bool) -> Option<Result<BrowserRun, str>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let ran = browser_run(mut doc, command, allow_private, browser_view(store, doc.context, doc.url))
+    let ran = browser_run(mut doc, command, allow_private, browser_view(store, doc.context, doc.url), true)
     if !doc.wrote.is_empty() { browser_wrote(store, doc.context, doc.url, std.mem.take(mut doc.wrote), wall_seconds()) }
     ran
 }
@@ -457,6 +490,15 @@ priv fn browser_commit(mut tab: BrowserTab, move doc: BrowserDoc, how: BrowserMo
 /// Runs `read` on a page's document without holding the store, so slow reads of one page do not delay
 /// the others. `read` may refresh the document. A page that navigates meanwhile keeps its new document. Returns `.None` when there is no such page.
 priv fn browser_read<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read: (mut BrowserDoc) -> T) -> Option<T> needs { std.sys.Clock } {
+    browser_read_with(store, tab, true, read)
+}
+
+/// Like `browser_read`, without materializing the parsed HTML tree of a live session first.
+priv fn browser_read_live<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read: (mut BrowserDoc) -> T) -> Option<T> needs { std.sys.Clock } {
+    browser_read_with(store, tab, false, read)
+}
+
+priv fn browser_read_with<T>(store: view std.sync.Mutex<BrowserState>, tab: str, sync: bool, read: (mut BrowserDoc) -> T) -> Option<T> needs { std.sys.Clock } {
     loop {
         let slot: Option<BrowserDoc> = .None
         let known = store.with(|mut s: BrowserState| -> bool {
@@ -466,6 +508,13 @@ priv fn browser_read<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read
         })
         if !known { return .None }
         if slot.take() is .Some(doc) {
+            if sync && doc.dirty {
+                let _ = browser_sync(mut doc)
+                if doc.base == 0 {
+                    let need = doc.tree.nodes().len() * 2 + 1
+                    doc.base = store.with(|mut s: BrowserState| -> u64 { browser_take(mut s, need) })
+                }
+            }
             let answer = read(mut doc)
             let loader = doc.loader.clone()
             slot = .Some(move doc)
@@ -473,7 +522,7 @@ priv fn browser_read<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read
                 if browser_find(s, tab) is .Some(i) {
                     if s.tabs[i].view.loader != loader { return }
                     let .Some(back) = slot.take() else { return }
-                    if back.base == 0 {
+                    if back.base == 0 && !back.dirty {
                         back.base = browser_take(mut s, back.tree.nodes().len() * 2 + 1)
                         s.tabs[i].view = cdp_view(tab, s.tabs[i].view.context, back)
                         let at = s.tabs[i].at
@@ -481,6 +530,9 @@ priv fn browser_read<T>(store: view std.sync.Mutex<BrowserState>, tab: str, read
                     } else {
                         s.tabs[i].view.news = back.news
                         s.tabs[i].view.loaded = back.loaded
+                        s.tabs[i].view.title = back.title.clone()
+                        let at = s.tabs[i].at
+                        s.tabs[i].history[at].title = back.title.clone()
                     }
                     s.tabs[i].doc = .Some(move back)
                 }

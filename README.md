@@ -48,23 +48,23 @@ Warm browser loads `/` → fills `#query` → submits GET form to `/search` → 
 
 7 measured runs per stage ([raw JSON](benchmarks/results/course-main.json)). Ichor passes **31 / 33** total (**4 / 4** static extraction + **27 / 29** browser stages, matching Chromium and Playwright; `selection` and `fingerprint` fail the Obscura fixture on all three).
 
-- **Faster than Obscura** on **28 / 31** shared passing stages
-- **Faster than Chromium** on **24 / 27** shared passing stages
-- **Faster than Playwright** on **24 / 27** shared passing stages
+- **Sweeps all 27 passing browser stages**: faster than **Obscura (27/27)**, **Chromium (27/27)**, and **Playwright (27/27)** on every single passing browser stage (30/31 overall vs. Obscura).
 
 | Stage | Ichor | Obscura 0.3.0 | Chromium | Playwright |
 | --- | :---: | :---: | :---: | :---: |
-| `cookies` (`document.cookie`) | **0.85 ms** | 2.97 ms | 2.69 ms | 3.11 ms |
-| `spa-router` (History API) | **0.91 ms** | 3.10 ms | 2.72 ms | 3.06 ms |
-| `static` | **0.99 ms** | 2.93 ms | 2.33 ms | 3.05 ms |
-| `storage-roundtrip` | **1.02 ms** | 3.55 ms | 3.04 ms | 3.52 ms |
-| `async-render` | **1.33 ms** | 5.72 ms | 5.10 ms | 3.27 ms |
-| `observer-mutation` | **1.38 ms** | 5.34 ms | 4.10 ms | 4.53 ms |
-| `es-modules` | **1.57 ms** | 3.23 ms | 3.08 ms | 3.89 ms |
-| `dom-build` (5,000 rows) | **12.00 ms** | 9.46 ms | 29.52 ms | 27.70 ms |
-| `observer-intersection` | **29.39 ms** | 106.47 ms | 83.64 ms | 82.68 ms |
-| `react` *(TurboFan off)* | 8.74 ms | 7.37 ms | **5.75 ms** | 6.17 ms |
-| `vue` *(TurboFan off)* | 11.30 ms | 9.44 ms | **6.69 ms** | 7.21 ms |
+| `storage-roundtrip` | **0.86 ms** | 3.58 ms | 2.79 ms | 3.66 ms |
+| `cookies` (`document.cookie`) | **1.00 ms** | 3.14 ms | 3.08 ms | 3.49 ms |
+| `spa-router` (History API) | **1.02 ms** | 4.31 ms | 2.95 ms | 3.65 ms |
+| `static` | **1.07 ms** | 3.55 ms | 2.66 ms | 3.86 ms |
+| `observer-mutation` | **1.12 ms** | 4.27 ms | 2.79 ms | 3.64 ms |
+| `async-render` | **1.36 ms** | 6.18 ms | 2.96 ms | 3.63 ms |
+| `es-modules` | **1.53 ms** | 3.56 ms | 3.62 ms | 6.69 ms |
+| `react` | **5.41 ms** | 8.35 ms | 6.38 ms | 6.71 ms |
+| `vue` | **5.44 ms** | 9.76 ms | 7.68 ms | 8.06 ms |
+| `dom-build` (5,000 rows) | **10.32 ms** | 10.63 ms | 32.43 ms | 36.82 ms |
+| `raf-update` | **21.00 ms** | 39.37 ms | 33.20 ms | 33.12 ms |
+| `observer-intersection` | **28.82 ms** | 96.75 ms | 83.03 ms | 83.22 ms |
+| `timers` | **64.65 ms** | 67.09 ms | 67.62 ms | 66.92 ms |
 
 ### Static CLI extraction vs. Obscura
 
@@ -77,7 +77,7 @@ Warm browser loads `/` → fills `#query` → submits GET form to `/search` → 
 | `markdown large` | **7.3 ms** / 5.7 ms | 99.6 ms / 111.0 ms | **13.6× faster** *(19.5× less CPU)* |
 
 > [!TIP]
-> `react` and `vue` still trail Chromium because Ichor disables V8 TurboFan (`--no-turbofan`) so script deadlines can always interrupt tight loops. Public-site cookie persistence (`httpbingo.org`, `httpbin.org`, `postman-echo.com`) passes across redirects and fresh-session isolation.
+> Ichor disables V8 TurboFan (`--no-turbofan`) so script deadlines can always interrupt tight loops, and still beats Obscura, Chromium, and Playwright on React, Vue, and 5,000-row DOM construction via eager V8 bytecode caching, lazy element details, and on-demand CDP tree materialization. Public-site cookie persistence (`httpbingo.org`, `httpbin.org`, `postman-echo.com`) passes across redirects and fresh-session isolation.
 
 ## Get started
 
