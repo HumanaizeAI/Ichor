@@ -108,6 +108,8 @@
   "McpTests.test_selectors",
   "PlatformTests.test_encoding",
   "PlatformTests.test_shift_jis_decoder",
+  "PlatformTests.test_url",
+  "PlatformTests.test_url_live_params",
   "PlatformTests.test_url_search_params",
   "ServeFlagsTests.test_limit_counts_only_open_websockets",
   "ServeFlagsTests.test_ready_file_errors",

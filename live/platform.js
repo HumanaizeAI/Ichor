@@ -218,15 +218,28 @@ class ParamsIterator {
 Object.setPrototypeOf(ParamsIterator.prototype, iteratorBase);
 delete ParamsIterator.prototype.constructor;
 
+let resetParams;
 class URLSearchParams {
   #list = [];
+  #changed;
+  static {
+    // Refill the existing list so iterators see changes to URL.search and URL.href.
+    resetParams = (params, query, changed) => {
+      params.#changed = changed;
+      params.#list.length = 0;
+      params.#parse(query);
+    };
+  }
+  #parse(query) {
+    for (const part of query.replace(/^\?/, '').split('&')) {
+      if (part === '') continue;
+      const at = part.indexOf('=');
+      this.#list.push(at < 0 ? [decodePart(part), ''] : [decodePart(part.slice(0, at)), decodePart(part.slice(at + 1))]);
+    }
+  }
   constructor(init = '') {
     if (!isObject(init)) {
-      for (const part of scalar(init).replace(/^\?/, '').split('&')) {
-        if (part === '') continue;
-        const at = part.indexOf('=');
-        this.#list.push(at < 0 ? [decodePart(part), ''] : [decodePart(part.slice(0, at)), decodePart(part.slice(at + 1))]);
-      }
+      this.#parse(scalar(init));
       return;
     }
     const iterate = init[Symbol.iterator];
@@ -250,10 +263,12 @@ class URLSearchParams {
   append(name, value) {
     need(arguments, 2);
     this.#list.push([scalar(name), scalar(value)]);
+    this.#changed?.();
   }
   delete(name, value = undefined) {
     need(arguments, 1);
     this.#drop(this.#matching(name, value));
+    this.#changed?.();
   }
   get(name) {
     need(arguments, 1);
@@ -277,8 +292,12 @@ class URLSearchParams {
       first[1] = value;
       this.#drop(rest);
     }
+    this.#changed?.();
   }
-  sort() { this.#list.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0); }
+  sort() {
+    this.#list.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    this.#changed?.();
+  }
   forEach(callback, thisArg = undefined) {
     need(arguments, 1);
     if (typeof callback !== 'function') throw new TypeError('callback must be a function');
@@ -408,5 +427,7 @@ for (const name of ['localStorage', 'sessionStorage']) {
   const storage = createStorage();
   Object.defineProperty(globalThis, name, { get: () => storage, enumerable: true, configurable: true });
 }
+// live/urlapi.js takes these and removes the property, so pages never see it.
+Object.defineProperty(globalThis, 'urlTools', { value: { scalar, need, URLSearchParams, resetParams }, configurable: true });
 return {};
 })();
