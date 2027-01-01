@@ -383,6 +383,61 @@ class LiveTests(unittest.TestCase):
             ("document.getElementsByClassName('two one').length", 1),
             ("document.getElementsByClassName(' ').length", 0)])
 
+    def test_class_list_indices_and_iteration(self):
+        page = "<p class=' a a  b '></p>"
+        self.check(page, [
+            ("""(() => {
+              const c = document.querySelector('p').classList;
+              return [c[0], c[1], c[2] === undefined, c.item(2), c.item('01'), c['01'] === undefined,
+                      1 in c, 2 in c, Object.keys(c), Reflect.set(c, '0', 'x'),
+                      Reflect.deleteProperty(c, '1'), c.value, c.length];
+            })()""", ["a", "b", True, None, "b", True, True, False, ["0", "1"], False, False, " a a  b ", 2]),
+            ("document.querySelector('p').classList.item()", "TypeError"),
+            ("""(() => {
+              const p = document.createElement('p'), c = p.classList;
+              p.className = 'a b';
+              const it = c.values(), first = it.next().value;
+              p.setAttribute('class', 'x y z');
+              const rest = [...it], seen = [];
+              c.forEach(function (v, i, list) {
+                seen.push([v, i, list === c, this === p]);
+                if (!i) c.remove('y');
+              }, p);
+              const keys = [...c.keys()], entries = [...c.entries()];
+              p.removeAttribute('class');
+              return [first, rest, seen, keys, entries, 0 in c, [...c]];
+            })()""", ["a", ["y", "z"], [["x", 0, True, True], ["z", 1, True, True]],
+                      [0, 1], [[0, "x"], [1, "z"]], False, []]),
+            ("""(() => {
+              const p = document.createElement('p');
+              p.className = Array.from({ length: 3000 }, (_, i) => 't' + i).join(' ');
+              return [p.classList.length, p.classList[2999], p.classList.item(3000), 2999 in p.classList, 3000 in p.classList];
+            })()""", [3000, "t2999", None, True, False]),
+        ])
+
+    def test_css_escape(self):
+        page = r"""<p id="1:a) "></p><i id='a"b\c'></i><b id="�"></b><u id="a.b-c:1 é"></u>"""
+        self.check(page, [
+            ("CSS.escape()", "TypeError"),
+            (r"Object.prototype.toString.call(CSS)", "[object CSS]"),
+            (r"CSS.escape('\0\x01\x7f')", "\ufffd\\1 \\7f "),
+            (r"CSS.escape('-')", r"\-"),
+            (r"CSS.escape('-2é3')", r"-\32 é3"),
+            (r"CSS.escape('\u0080_a')", "\u0080_a"),
+            (r"CSS.escape('1:a) ')", "\\31 \\:a\\)\\ "),
+            (r"document.querySelector('#' + CSS.escape('1:a) ')).localName", "p"),
+            (r"document.querySelector('p').matches(':is(#' + CSS.escape('1:a) ') + ')')", True),
+            (r"document.querySelector('#' + CSS.escape('a.b-c:1 é')).localName", "u"),
+            (r"document.querySelector('#' + CSS.escape('a\"b\\c')).localName", "i"),
+            (r"""document.querySelector('[id="a\\"b\\\\c"]').localName""", "i"),
+            (r"""document.querySelectorAll("[id='\\31 :a) ']").length""", 1),
+            (r"document.querySelector('#\\110000').localName", "b"),
+            (r"document.querySelector('#\\0').localName", "b"),
+            (r"document.querySelectorAll('p   ').length", 1),
+            (r"document.querySelector('#a\\')", "SyntaxError"),
+            (r"document.querySelector('#' + CSS.escape('1:a) ') + ':nope')", "SyntaxError"),
+        ])
+
     def test_class_list_writes_only_real_changes(self):
         self.check("<p id=a class=' x  y '></p><p id=b></p>", [
             ("(() => { const a = document.getElementById('a'); return [a.classList.toggle('x', true), a.classList.toggle('q', false), a.className]; })()", [True, False, " x  y "]),

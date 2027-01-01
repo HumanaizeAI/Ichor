@@ -600,9 +600,49 @@ function attach(host, init) {
   return root;
 }
 
-class DOMTokenList {
-  #element;
-  constructor(element) { this.#element = element; }
+// Index access for DOMTokenList. The base constructor returns the proxy, so the subclass's private
+// fields live on the object that receives method calls.
+class IndexedTokens {
+  constructor(read) {
+    const index = k => typeof k === 'string' && k.length <= 10 && String(k >>> 0) === k && +k < NONE;
+    const present = k => index(k) && +k < read().length;
+    return new Proxy(this, {
+      get(target, k, receiver) {
+        if (index(k)) {
+          const tokens = read();
+          if (+k < tokens.length) return tokens[k];
+        }
+        return Reflect.get(target, k, receiver);
+      },
+      has: (target, k) => present(k) || Reflect.has(target, k),
+      ownKeys: target => Object.keys(read()).concat(Reflect.ownKeys(target)),
+      getOwnPropertyDescriptor(target, k) {
+        if (!present(k)) return Reflect.getOwnPropertyDescriptor(target, k);
+        return { value: read()[k], enumerable: true, configurable: true, writable: false };
+      },
+      set: (target, k, v, receiver) => !index(k) && Reflect.set(target, k, v, receiver),
+      defineProperty: (target, k, d) => !index(k) && Reflect.defineProperty(target, k, d),
+      deleteProperty: (target, k) => !present(k) && Reflect.deleteProperty(target, k),
+      preventExtensions: () => false
+    });
+  }
+}
+
+class DOMTokenList extends IndexedTokens {
+  #element; #raw; #items;
+  constructor(element) {
+    super(() => this.#tokens);
+    this.#element = element;
+  }
+  // The ordered set of tokens, rebuilt only when the class attribute text changes.
+  get #tokens() {
+    const text = this.#text;
+    if (text !== this.#raw) {
+      this.#items = [...new Set(words(text))];
+      this.#raw = text;
+    }
+    return this.#items;
+  }
   // Not through className, which is an object on SVG elements.
   get #text() { return attrOf(idOf(this.#element), 'class') ?? ''; }
   set #text(value) { this.#element.setAttribute('class', value); }
@@ -615,10 +655,14 @@ class DOMTokenList {
   #check(names) {
     for (const n of names) if (!/^[^\t\n\f\r ]+$/.test(n)) throw new DOMException('invalid token', 'InvalidCharacterError');
   }
-  get length() { return new Set(words(this.#text)).size; }
+  get length() { return this.#tokens.length; }
   get value() { return this.#text; }
   set value(v) { this.#text = v; }
-  item(i) { return [...this][i] ?? null; }
+  item(i) {
+    if (!arguments.length) throw new TypeError('item requires an index');
+    const n = i >>> 0, tokens = this.#tokens;
+    return n < tokens.length ? tokens[n] : null;
+  }
   contains(name) { return hasWord(attrOf(idOf(this.#element), 'class') ?? '', `${name}`); }
   add(...names) { this.#check(names); this.#edit(l => names.forEach(n => l.add(`${n}`))); }
   remove(...names) { this.#check(names); if (this.#element.hasAttribute('class')) this.#edit(l => names.forEach(n => l.delete(`${n}`))); }
@@ -635,9 +679,12 @@ class DOMTokenList {
     this.#text = [...new Set(words(this.#text).map(n => n === `${old}` ? `${name}` : n))].join(' ');
     return true;
   }
-  forEach(f) { [...this].forEach(f); }
   toString() { return this.value; }
-  [Symbol.iterator]() { return new Set(words(this.#text)).values(); }
+}
+// Array iteration reads the live length and indexed properties at each step, so a callback that
+// edits the class attribute is seen by the rest of the walk, as in a browser.
+for (const key of ['keys', 'values', 'entries', 'forEach', Symbol.iterator]) {
+  Object.defineProperty(DOMTokenList.prototype, key, { value: Array.prototype[key], configurable: true, writable: true });
 }
 
 // Inline styles only. Declarations are kept as written, there is no cascade or validation.
@@ -993,8 +1040,39 @@ class Document extends Node {
 
 // Selectors: type, *, id, class, attribute, the pseudo-classes below and all four combinators.
 const NAME = String.raw`(?:[-\w\u0080-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\[^])+`;
-const TOKEN = new RegExp(String.raw`([#.]?)(${NAME})|(\*)|\[\s*(${NAME})\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|(${NAME}))\s*([iIsS])?\s*)?\]|:(${NAME})(\()?`, 'y');
-const plain = s => s.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([^]))/g, (_, hex, c) => hex ? String.fromCodePoint(parseInt(hex, 16) || 0xfffd) : c);
+const TOKEN = new RegExp(String.raw`([#.]?)(${NAME})|(\*)|\[\s*(${NAME})\s*(?:([~|^$*]?=)\s*(?:"((?:[^"\\]|\\[^])*)"|'((?:[^'\\]|\\[^])*)'|(${NAME}))\s*([iIsS])?\s*)?\]|:(${NAME})(\()?`, 'y');
+// Decodes CSS escapes. Hex past U+10FFFF, NUL and surrogates become U+FFFD, as CSS specifies.
+const plain = s => s.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([^]))/g, (_, hex, c) => {
+  if (!hex) return c;
+  const n = parseInt(hex, 16);
+  return String.fromCodePoint(!n || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) ? 0xfffd : n);
+});
+// CSS.escape: the CSSOM algorithm. Its output parses back to the same text through plain().
+const CSS = {
+  [Symbol.toStringTag]: 'CSS',
+  escape(value) {
+    if (!arguments.length) throw new TypeError('CSS.escape requires a string');
+    const s = `${value}`;
+    if (s === '-') return '\\-';
+    return s.replace(/^[0-9]|(?<=^-)[0-9]|[^\w\u0080-\uffff-]/g, c => {
+      const n = c.charCodeAt(0);
+      if (!n) return '\ufffd';
+      if (n < 32 || n === 127 || (n >= 48 && n <= 57)) return `\\${n.toString(16)} `;
+      return `\\${c}`;
+    });
+  },
+};
+// Removes surrounding white space, except a trailing space that an odd run of backslashes escapes.
+const trimSelector = s => {
+  let end = s.length;
+  while (end > 0 && /\s/.test(s[end - 1])) {
+    let slashes = 0;
+    for (let i = end - 2; i >= 0 && s[i] === '\\'; i--) slashes++;
+    if (slashes % 2) break;
+    end--;
+  }
+  return s.slice(0, end).trimStart();
+};
 const nth = formula => {
   const m = /^\s*(?:(even)|(odd)|([+-]?\d*)n\s*(?:([+-])\s*(\d+))?|([+-]?\d+))\s*$/i.exec(formula);
   if (!m) return null;
@@ -1064,7 +1142,7 @@ function parseSelector(source, relative = false) {
   const cacheKey = relative + source;
   if (selectors.has(cacheKey)) return selectors.get(cacheKey);
   const bad = () => { throw new DOMException(`'${source}' is not a valid selector`, 'SyntaxError'); };
-  const text = source.trim();
+  const text = trimSelector(source);
   const list = [];
   let steps = [], at = 0, link = relative ? ' ' : null;
   const lead = /[>+~]\s*/y;
@@ -1093,12 +1171,13 @@ function parseSelector(source, relative = false) {
         if (!step.name && CAN_ASK.test(c)) step.name = c;
         else step.tests.push(e => hasWord(attrOf(e, 'class') ?? '', c));
       }
-      else if (attr) step.tests.push(attributeTest(lower(plain(attr)), op, dq ?? sq ?? (bare && plain(bare)), flag));
+      else if (attr) step.tests.push(attributeTest(lower(plain(attr)), op, plain(dq ?? sq ?? bare ?? ''), flag));
       else if (open) {
         const start = at;
         let depth = 1, quote = '';
         for (; at < text.length && depth; at++) {
           const c = text[at];
+          if (c === '\\') { at++; continue; }
           if (quote) { if (c === quote) quote = ''; }
           else if (c === '"' || c === "'") quote = c;
           else if (c === '(') depth++;
@@ -1252,7 +1331,7 @@ const location = Object.freeze({
 });
 const silent = () => {};
 const globals = {
-  window, self: window, top: window, parent: window, frames: window, document, location,
+  window, self: window, top: window, parent: window, frames: window, document, location, CSS,
   navigator: Object.freeze({ userAgent: 'ichor/0.1.0', language: 'en-US', languages: Object.freeze(['en-US']), onLine: false }),
   console: Object.fromEntries(['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'assert', 'group',
     'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'count'].map(n => [n, silent])),
