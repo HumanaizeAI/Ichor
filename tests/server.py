@@ -439,22 +439,32 @@ class CdpServerTests(CdpCase):
         for expression in ("1 + 1", "document.title = 'x'", "fetch('/')"):
             self.assertIn("JavaScript", client.call("Runtime.evaluate", {"expression": expression}, session)["error"]["message"])
         self.assertIn("JavaScript", client.call("Page.addScriptToEvaluateOnNewDocument", {"source": "alert(1)"}, session)["error"]["message"])
+        for method in ("Runtime.addBinding", "Runtime.removeBinding"):
+            self.assertIn("JavaScript", self.fails(client, method, {"name": "tell"}, session, -32000))
         for method in ("Input.dispatchTouchEvent", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Runtime.getHeapUsage", "Nope.nope"):
             self.assertEqual(client.call(method, session=session)["error"]["code"], -32601, method)
         for method in ("Page.navigate", "Browser.close"):  # The first needs a page session.
             self.assertEqual(client.call(method)["error"]["code"], -32601, method)
         self.assertEqual(client.call("Page.enable", session="missing")["error"]["code"], -32001)
 
-    def test_protocol_lists_only_commands_that_exist(self):
+    def test_protocol_matches_dispatch(self):
         status, protocol = self.server.json("GET", "/json/protocol")
         self.assertEqual((status, protocol["version"]), (200, {"major": "1", "minor": "3"}))
         names = [f"{domain['domain']}.{command['name']}" for domain in protocol["domains"] for command in domain["commands"]]
         self.assertGreater(len(names), 130)
+        # Include match arms and method guards, but not event names or the discovery table.
+        command = r'"([A-Z]\w*\.\w+)"'
+        choices = rf'{command}(?:\s*\|\s*{command})*'
+        dispatch = re.compile(rf'\bmethod\s+(?:is|==)\s+{choices}|{choices}\s*=>')
+        handlers = set()
+        for path in ROOT.glob("cdp*.blood"):
+            for match in dispatch.finditer(gate.production(path.read_text())):
+                handlers.update(re.findall(command, match[0]))
+        self.assertCountEqual(names, handlers)
+
         client, _, session = self.page(self.base + "/one")
-        needs_scripts = {"Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText"}
-        for name in names:
-            if name in ("Page.close", "Target.closeTarget", "Target.detachFromTarget"):
-                continue
+        needs_scripts = {"Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.dispatchTouchEvent", "Input.insertText"}
+        for name in sorted(names, key=lambda name: name == "Page.close"):
             with self.subTest(name=name):
                 reply = client.call(name, session=session)
                 self.assertEqual(reply.get("error", {}).get("code") == -32601, name in needs_scripts, reply)
@@ -919,6 +929,8 @@ class CdpLiveTests(CdpCase):
 
     def test_bindings_report_their_calls(self):
         self.ok("Runtime.enable")
+        for method in ("Runtime.addBinding", "Runtime.removeBinding"):
+            self.fails(self.client, method, {"name": ""}, self.session, -32602)
         self.ok("Runtime.addBinding", {"name": "tell"})
         for step in ("now", "after a load"):
             with self.subTest(step=step):

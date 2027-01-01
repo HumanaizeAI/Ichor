@@ -21,6 +21,7 @@
   "CdpServerTests.test_interception",
   "CdpServerTests.test_navigation_during_a_read_keeps_the_new_page",
   "CdpServerTests.test_navigation_events_and_document",
+  "CdpServerTests.test_protocol_matches_dispatch",
   "CdpServerTests.test_screenshots_at_once_all_finish",
   "CdpServerTests.test_scripts_and_unknown_commands_are_errors",
   "CdpServerTests.test_search",
