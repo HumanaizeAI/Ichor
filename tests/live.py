@@ -295,8 +295,14 @@ class LiveTests(unittest.TestCase):
 
     def test_first_match_does_not_read_the_whole_page(self):
         # Listing all 30,000 for each of the 30,000 queries would need 900 million steps.
-        self.assertEqual(self.value("(() => { let n = 0; for (let i = 0; i < 30000; i++) n += document.querySelector('.x').id === 'a'; return n; })()",
-                                    "<p id=a class=x></p>" + "<p class=x></p>" * 30000, "--timeout", "5"), "30000")
+        page = "<main id=m><p id=a class=x></p>" + "<p class=x></p>" * 30000 + "</main>"
+        for selector in (".x", "#m > p.x"):
+            with self.subTest(selector):
+                self.assertEqual(self.value(f"""(() => {{
+                    let n = 0;
+                    for (let i = 0; i < 30000; i++) n += document.querySelector('{selector}').id === 'a';
+                    return n;
+                }})()""", page, "--timeout", "5"), "30000")
 
     def test_shadow_roots(self):
         page = "<div id=host title=t><b id=light>light</b></div><p id=shut></p><my-card id=card></my-card><input id=n><b id=after>out</b>"
