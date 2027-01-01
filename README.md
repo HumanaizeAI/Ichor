@@ -130,7 +130,7 @@ Run each service separately. The default build works with static documents.
 | [Worker](tests/worker.py) | Send one JSON command per line. `navigate` returns the final URL, title and status, including 404. `dump_html` returns the root element without a doctype. `dump_text` returns body text, including whitespace and script source. Use `close` to reset the page or `shutdown` to exit. |
 | [MCP](tests/mcp.py) | Connect over stdio or at `http://127.0.0.1:3000/mcp`. Use `tools/list` to see the available tools. `--slim` shortens that list. Navigate tabs, inspect forms, extract content, take screenshots or call `browser_pdf`. |
 | [CDP](tests/server.py) | Discover targets at `http://127.0.0.1:9222/json/list` and commands at `/json/protocol`. Inspect or edit the DOM, read layout and accessibility data, capture PNGs or call `Page.printToPDF`. Both builds support selected network controls and request interception. |
-| [WebDriver](tests/webdriver.py) | Create a session at `POST /session` on port 4444. Each session controls one page. Navigate, find elements, read properties and CSS, inspect bounds or take a screenshot. |
+| [WebDriver](tests/webdriver.py) | Create a session at `POST /session` on port 4444. Each session can open, switch and close windows. Navigate, find elements, read properties and CSS, inspect bounds or take a screenshot. |
 
 MCP tabs in one session share cookies. Separate clients have separate sessions. Use `browser_storage_state`
 and `browser_set_storage_state` to transfer cookies and origin storage explicitly. Protect that JSON like

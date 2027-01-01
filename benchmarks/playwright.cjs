@@ -512,7 +512,8 @@ async function main() {
   fs.writeFileSync(options.json ?? 1, JSON.stringify(report, null, 2) + "\n");
 }
 
-main().then(
+module.exports = { withFingerprint, socketArgs, PW };
+if (require.main === module) main().then(
   () => process.exit(process.exitCode ?? 0),
   () => {
     fs.writeSync(2, "Benchmark harness failed. Check arguments, installation and output path.\n");

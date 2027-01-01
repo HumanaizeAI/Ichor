@@ -13,7 +13,13 @@ priv struct LaidOut { l: Layout, backdrop: svg.Rgba8 }
 /// Renders `source` in a `width` by `height` viewport and returns that viewport as a PNG.
 /// Inline and embedded styles apply. Scripts, linked style sheets and remote images are not loaded.
 pub fn screenshot(source: str, width: u64, height: u64) -> Result<Vec<u8>, str> {
+    screenshot_at(source, width, height, ScrollOffset {})
+}
+
+priv fn screenshot_at(source: str, width: u64, height: u64, scroll: ScrollOffset) -> Result<Vec<u8>, str> {
     let LaidOut { l, backdrop } = page_layout(source, width, height)?
+    let count = l.items.len()
+    l.shift(0, count, -scroll.x.to_f64(), -scroll.y.to_f64())
     let canvas = svg.canvas_try_new(width, height) catch { e => return .Err(svg.error_message(e)) }
     svg.canvas_clear(mut canvas, svg.pack_premul(svg.rgba(255, 255, 255, 255), 1.0))
     let painter = Painter { canvas, scratch: svg.raster_scratch_new(width, height), path: svg.path_buf_new(256), glyphs: text.font.Scratch.new() }

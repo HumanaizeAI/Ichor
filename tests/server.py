@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -34,9 +35,16 @@ PAGES = {
             '<p>Some <b>bold</b> text</p><a href="/two">Go two</a><input disabled value="v"><script>document.title = "ran"</script></body></html>',
     "/paint": '<body style="margin:0;background:#00ff00"><div style="width:50px;height:40px;background:#ff0000"></div></body>',
     "/two": "<title>Two</title><p id=only>Second",
+    "/app/start": "<script>window.initial = document.cookie; document.cookie='local=a=b';"
+                  "document.cookie='wide=2; Path=/'; window.saved = document.cookie</script>",
     "/boxes": "<style>body{margin:0}</style><title>Boxes</title><div id=a style='margin:10px 20px;padding:5px;border:2px solid;width:100px;height:30px'></div>"
               "<h2 id=h>Plans</h2><form><label for=who>Name</label><input id=who required value=Ann><input type=hidden id=token value=x></form>"
               "<p id=gone hidden>secret</p><div id=tall style='height:2000px'></div>",
+    "/long-scroll": '<!doctype html><body style="margin:0">' + '<div style="height:20px"></div>' * 1000
+                    + '<div id="tail" style="margin-left:900px;width:100px;height:100px;background:#ff0000"></div></body>',
+    "/scroll": '<!doctype html><html><body style="margin:0"><div id="start" style="height:40px"></div><div style="height:1460px"></div>'
+               '<div id="box" style="height:40px;width:70px"></div><div id="hide" style="display:none">hidden</div>'
+               '<div id="end" style="height:1000px"></div></body></html>',
     "/scripted": "<title>Scripted</title><p id=n class='a b'>text</p><input id=box><button id=go>Go</button><noscript><b>no</b></noscript><i id=last></i>"
                  "<script>globalThis.seen = []; const get = (id) => document.getElementById(id);"
                  "get('box').addEventListener('focus', () => seen.push('focus'));"
@@ -439,22 +447,32 @@ class CdpServerTests(CdpCase):
         for expression in ("1 + 1", "document.title = 'x'", "fetch('/')"):
             self.assertIn("JavaScript", client.call("Runtime.evaluate", {"expression": expression}, session)["error"]["message"])
         self.assertIn("JavaScript", client.call("Page.addScriptToEvaluateOnNewDocument", {"source": "alert(1)"}, session)["error"]["message"])
+        for method in ("Runtime.addBinding", "Runtime.removeBinding"):
+            self.assertIn("JavaScript", self.fails(client, method, {"name": "tell"}, session, -32000))
         for method in ("Input.dispatchTouchEvent", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Runtime.getHeapUsage", "Nope.nope"):
             self.assertEqual(client.call(method, session=session)["error"]["code"], -32601, method)
         for method in ("Page.navigate", "Browser.close"):  # The first needs a page session.
             self.assertEqual(client.call(method)["error"]["code"], -32601, method)
         self.assertEqual(client.call("Page.enable", session="missing")["error"]["code"], -32001)
 
-    def test_protocol_lists_only_commands_that_exist(self):
+    def test_protocol_matches_dispatch(self):
         status, protocol = self.server.json("GET", "/json/protocol")
         self.assertEqual((status, protocol["version"]), (200, {"major": "1", "minor": "3"}))
         names = [f"{domain['domain']}.{command['name']}" for domain in protocol["domains"] for command in domain["commands"]]
         self.assertGreater(len(names), 130)
+        # Include match arms and method guards, but not event names or the discovery table.
+        command = r'"([A-Z]\w*\.\w+)"'
+        choices = rf'{command}(?:\s*\|\s*{command})*'
+        dispatch = re.compile(rf'\bmethod\s+(?:is|==)\s+{choices}|{choices}\s*=>')
+        handlers = set()
+        for path in ROOT.glob("cdp*.blood"):
+            for match in dispatch.finditer(gate.production(path.read_text())):
+                handlers.update(re.findall(command, match[0]))
+        self.assertCountEqual(names, handlers)
+
         client, _, session = self.page(self.base + "/one")
-        needs_scripts = {"Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText"}
-        for name in names:
-            if name in ("Page.close", "Target.closeTarget", "Target.detachFromTarget"):
-                continue
+        needs_scripts = {"Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.dispatchTouchEvent", "Input.insertText"}
+        for name in sorted(names, key=lambda name: name == "Page.close"):
             with self.subTest(name=name):
                 reply = client.call(name, session=session)
                 self.assertEqual(reply.get("error", {}).get("code") == -32601, name in needs_scripts, reply)
@@ -516,6 +534,25 @@ class CdpServerTests(CdpCase):
                     self.assertEqual([client.ok("DOM.describeNode", {"nodeId": i}, session)["node"]["nodeName"] for i in ids], names)
                 client.ok("DOM.discardSearchResults", {"searchId": found["searchId"]}, session)
                 self.fails(client, "DOM.getSearchResults", {"searchId": found["searchId"], "fromIndex": 0, "toIndex": 1}, session)
+
+    def test_scroll_to_last_box(self):
+        client, _, session = self.page(self.base + "/long-scroll")
+        client.ok("Emulation.setDeviceMetricsOverride", {"width": 500, "height": 400}, session)
+        tail = {"nodeId": self.node(client, session, "#tail")}
+        self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [900, 20000])
+        client.ok("DOM.scrollIntoViewIfNeeded", tail, session)
+        viewport = client.ok("Page.getLayoutMetrics", session=session)["layoutViewport"]
+        self.assertEqual((viewport["pageX"], viewport["pageY"]), (500, 19700))
+        snapshot = client.ok("DOMSnapshot.captureSnapshot", {"computedStyles": []}, session)["documents"][0]
+        self.assertEqual((snapshot["scrollOffsetX"], snapshot["scrollOffsetY"]), (500, 19700))
+        self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [400, 300])
+        self.assertEqual(client.ok("DOM.getNodeForLocation", {"x": 450, "y": 350}, session)["nodeId"], tail["nodeId"])
+        client.ok("Page.startScreencast", {"format": "png"}, session)
+        frame = client.until("Page.screencastFrame")["params"]
+        self.assertEqual((frame["metadata"]["scrollOffsetX"], frame["metadata"]["scrollOffsetY"]), (500, 19700))
+        self.assertEqual(decode_png(base64.b64decode(frame["data"]))[2](450, 350), (255, 0, 0))
+        client.ok("Emulation.setDeviceMetricsOverride", {"width": 1000, "height": 600}, session)
+        self.assertEqual(client.ok("DOM.getContentQuads", tail, session)["quads"][0][:2], [900, 500])
 
     def test_geometry(self):
         client, target, session = self.page(self.base + "/boxes")
@@ -795,6 +832,57 @@ class CdpLiveTests(CdpCase):
     def call(self, function, *args, **params):
         return self.ok("Runtime.callFunctionOn", {"functionDeclaration": function, "arguments": list(args), **params})
 
+    def test_scroll_into_view_if_needed(self):
+        self.ok("Page.navigate", {"url": self.base + "/scroll"})
+
+        def resize(height):
+            self.ok("Emulation.setDeviceMetricsOverride", {"width": 500, "height": height, "deviceScaleFactor": 1, "mobile": False})
+
+        def node(selector):
+            return self.node(self.client, self.session, selector)
+
+        def check(y, height):
+            metrics = self.ok("Page.getLayoutMetrics")
+            pos = self.evaluate("[innerHeight,scrollY,pageYOffset,document.documentElement.scrollTop,"
+                                "document.getElementById('box').getBoundingClientRect().top]", returnByValue=True)
+            self.assertEqual(pos["result"]["value"], [height, y, y, y, 1500 - y])
+            for key in ("layoutViewport", "visualViewport", "cssLayoutViewport", "cssVisualViewport"):
+                self.assertEqual((metrics[key]["pageY"], metrics[key]["clientHeight"]), (y, height))
+            self.assertEqual(self.ok("DOM.getContentQuads", box)["quads"][0][1], 1500 - y)
+            self.assertEqual(self.ok("DOM.getBoxModel", box)["model"]["border"][1], 1500 - y)
+
+        resize(400)
+        box = {"nodeId": node("#box")}
+        scroll = "DOM.scrollIntoViewIfNeeded"
+        check(0, 400)
+        self.ok(scroll, box)
+        check(1320, 400)
+        resize(300)
+        self.ok(scroll, box)
+        check(1320, 300)
+        resize(200)
+        self.ok(scroll, box)
+        check(1420, 200)
+        for bad in (node("#hide"), 999999):
+            self.fails(self.client, scroll, {"nodeId": bad}, self.session, -32000)
+        self.fails(self.client, scroll, {**box, "rect": {"x": 0}}, self.session, -32602)
+        check(1420, 200)
+        end = self.ok("DOM.resolveNode", {"nodeId": node("#end")})["object"]["objectId"]
+        self.ok(scroll, {"objectId": end})
+        check(1940, 200)
+        self.ok(scroll, {"objectId": end, "rect": {"x": 0, "y": 900, "width": 5, "height": 5}})
+        check(2340, 200)
+        resize(900)
+        check(1640, 900)
+        self.evaluate("scrollTo(0, 1100)")
+        check(1100, 900)
+        self.ok("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 10, "y": 410, "deltaX": 0, "deltaY": 30})
+        check(1130, 900)
+        self.ok(scroll, box)
+        check(1130, 900)
+        self.ok(scroll, {"backendNodeId": node("#start")})
+        check(0, 900)
+
     def test_results_describe_every_kind_of_value(self):
         for expression, want in (
                 ("undefined", {"type": "undefined"}), ("null", {"type": "object", "subtype": "null", "value": None}), ("'a'", {"type": "string", "value": "a"}),
@@ -899,6 +987,41 @@ class CdpLiveTests(CdpCase):
         self.client.events.clear()
         return events
 
+    def test_document_cookies_follow_the_context(self):
+        self.ok("Network.clearBrowserCookies")
+        self.addCleanup(self.ok, "Network.clearBrowserCookies")
+        self.ok("Network.setCookie", {"name": "seed", "value": "1", "url": self.base})
+        self.go("/app/start")
+        self.assertEqual(self.value("initial"), "seed=1")
+        self.assertEqual(self.value("saved"), "local=a=b; seed=1; wide=2")
+        self.assertEqual({c["name"]: c["path"] for c in self.ok("Network.getCookies")["cookies"]},
+                         {"seed": "/", "local": "/app", "wide": "/"})
+        self.ok("Network.deleteCookies", {"name": "seed", "url": self.base})
+        self.assertEqual(self.value("document.cookie = 'wide=3; Path=/'; document.cookie"), "local=a=b; wide=3")
+        self.go("/two")
+        self.assertTrue(self.site.seen[-1][2] == "wide=3")
+        self.assertEqual(self.value("document.cookie"), "wide=3")
+        self.assertEqual(self.value("document.cookie = 'wide=; Max-Age=0'; document.cookie"), "")
+        self.assertEqual(self.ok("Network.getCookies")["cookies"], [])
+
+    def test_document_cookies_respect_protected_entries(self):
+        self.ok("Network.clearBrowserCookies")
+        self.addCleanup(self.ok, "Network.clearBrowserCookies")
+        self.go("/cookie")
+        self.go("/two")
+        self.ok("Network.setCookie", {"name": "tls", "value": "yes", "domain": "127.0.0.1", "secure": True})
+        self.assertEqual(self.value("""for (const row of ['server=changed', 'server=; Max-Age=0',
+            'fake=1; hTtPoNlY', 'tls=no', 'new=1; Secure', 'foreign=1; Domain=other.test',
+            'old=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT']) document.cookie = row;
+            document.cookie"""), "")
+        self.assertEqual({c["name"]: c["value"] for c in self.ok("Network.getAllCookies")["cookies"]},
+                         {"server": "1", "tls": "yes"})
+        self.assertEqual(self.value("""for (let i = 0; i < 80; i++) document.cookie = 'pair' + i + '=v';
+            document.cookie.split('; ').length"""), 48)
+        rows = self.ok("Network.getAllCookies")["cookies"]
+        self.assertEqual(len(rows), 50)
+        self.assertTrue(any(c["name"] == "server" and c["httpOnly"] for c in rows))
+
     def test_console_calls_are_events(self):
         self.evaluate("console.log('early', 1)")
         self.ok("Runtime.enable")
@@ -917,8 +1040,123 @@ class CdpLiveTests(CdpCase):
         self.evaluate("console.log('unheard')")
         self.assertEqual(self.told(), [])
 
+    def console_calls(self):
+        return [e["params"] for e in self.told() if e["method"] == "Runtime.consoleAPICalled"]
+
+    def test_console_counts_reset_on_clear_and_discard(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.count(); console.count(); console.clear(); console.count()")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()],
+                         ["default: 1", "default: 2", "console.clear", "default: 1"])
+        self.ok("Runtime.discardConsoleEntries")
+        self.evaluate("console.count()")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], ["default: 1"])
+
+    def test_console_discard_before_enable(self):
+        self.evaluate("console.log('discarded')")
+        self.ok("Runtime.discardConsoleEntries")
+        self.ok("Runtime.discardConsoleEntries")
+        self.evaluate("console.warn('kept')")
+        self.ok("Runtime.enable")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], ["kept"])
+        self.ok("Runtime.enable")
+        self.assertEqual(self.console_calls(), [])
+
+    def test_console_replay_is_per_session(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.log('first')")
+        first, = self.console_calls()
+        self.ok("Runtime.disable")
+        self.evaluate("console.log('second')")
+        self.assertEqual(self.console_calls(), [])
+        other = self.client.ok("Target.attachToTarget", {"targetId": self.target, "flatten": True})["sessionId"]
+        for session in (other, self.session):
+            self.client.ok("Runtime.enable", session=session)
+            events = self.told()
+            context = next(e["params"]["context"]["id"] for e in events if e["method"] == "Runtime.executionContextCreated")
+            calls = [e for e in events if e["method"] == "Runtime.consoleAPICalled"]
+            self.assertEqual([e["params"]["args"][0]["value"] for e in calls], ["first", "second"])
+            self.assertEqual(calls[0]["params"]["timestamp"], first["timestamp"])
+            self.assertEqual({(e["sessionId"], e["params"]["executionContextId"]) for e in calls}, {(session, context)})
+
+    def test_console_clear_preserves_live_events_and_bindings(self):
+        self.ok("Runtime.enable")
+        self.ok("Runtime.addBinding", {"name": "tell"})
+        self.evaluate("console.log('before'); tell('once'); console.clear(); console.info('after')")
+        events = self.told()
+        self.assertEqual([e["params"].get("type", e["params"].get("payload")) for e in events
+                          if e["method"] in ("Runtime.consoleAPICalled", "Runtime.bindingCalled")], ["log", "once", "clear", "info"])
+        self.ok("Runtime.disable")
+        self.ok("Runtime.enable")
+        replay = self.told()
+        self.assertFalse(any(e["method"] == "Runtime.bindingCalled" for e in replay))
+        self.assertEqual([e["params"]["args"][0]["value"] for e in replay
+                          if e["method"] == "Runtime.consoleAPICalled"], ["console.clear", "after"])
+
+    def test_console_discard_releases_only_console_objects(self):
+        self.ok("Runtime.enable")
+        other = self.evaluate("({kept: 1})", objectGroup="other")["result"]["objectId"]
+        self.evaluate("console.log({a: 1})")
+        obj = self.console_calls()[0]["args"][0]["objectId"]
+        direct = self.connect(f"/devtools/page/{self.target}")
+        direct.ok("Runtime.enable")
+        replay = direct.until("Runtime.consoleAPICalled")["params"]["args"][0]["objectId"]
+        self.ok("Runtime.disable")
+        self.ok("Runtime.getProperties", {"objectId": obj, "ownProperties": True})
+        self.ok("Runtime.discardConsoleEntries")
+        self.fails(self.client, "Runtime.getProperties", {"objectId": obj}, self.session, -32000)
+        self.fails(direct, "Runtime.getProperties", {"objectId": replay}, None, -32000)
+        self.ok("Runtime.getProperties", {"objectId": other, "ownProperties": True})
+        self.ok("Runtime.enable")
+        self.assertEqual(self.console_calls(), [])
+
+    def test_console_buffer_is_bounded_and_page_local(self):
+        client, _, session = self.page(self.base + "/scripted")
+        client.ok("Runtime.evaluate", {"expression": "console.log('other')"}, session)
+        self.evaluate("for (let i = 0; i < 2500; i++) console.log(i)")
+        self.ok("Runtime.enable")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], list(range(1500, 2500)))
+        self.ok("Runtime.disable")
+        self.ok("Runtime.discardConsoleEntries")
+        client.ok("Runtime.enable", session=session)
+        self.assertEqual([e["params"]["args"][0]["value"] for e in client.events
+                          if e["method"] == "Runtime.consoleAPICalled"], ["other"])
+        self.evaluate("console.log('before reload')")
+        self.ok("Page.reload")
+        self.ok("Runtime.enable")
+        self.assertEqual(self.console_calls(), [])
+
+    def test_console_live_batch_exceeds_replay_limit(self):
+        self.ok("Runtime.enable")
+        self.evaluate("for (let i = 0; i < 2500; i++) console.log(i)")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], list(range(2500)))
+        self.ok("Runtime.disable")
+        self.ok("Runtime.enable")
+        self.assertEqual([c["args"][0]["value"] for c in self.console_calls()], list(range(1500, 2500)))
+
+    def test_console_methods_and_empty_arguments(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.log(); console.warn(); console.assert(false); console.trace(); console.group();"
+                      "console.groupCollapsed('abc'); console.groupEnd(); console.dirxml(3);"
+                      "console.count('x'); console.count('x'); console.countReset('x'); console.count('x')")
+        self.assertEqual([(c["type"], [a["value"] for a in c["args"]]) for c in self.console_calls()],
+                         [("assert", ["console.assert"]), ("trace", ["console.trace"]), ("startGroup", ["console.group"]),
+                          ("startGroupCollapsed", ["abc"]), ("endGroup", ["console.groupEnd"]), ("dirxml", [3]),
+                          ("count", ["x: 1"]), ("count", ["x: 2"]), ("count", ["x: 1"])])
+
+    def test_console_timers(self):
+        self.ok("Runtime.enable")
+        self.evaluate("console.time('t'); console.timeLog('t', 2); console.timeEnd('t'); console.timeEnd('t')")
+        calls = self.console_calls()
+        self.assertEqual([c["type"] for c in calls], ["log", "timeEnd", "warning"])
+        self.assertEqual(calls[0]["args"][1]["value"], 2)
+        for c in calls[:2]:
+            self.assertRegex(c["args"][0]["value"], r"^t: [0-9.]+ ms$")
+
     def test_bindings_report_their_calls(self):
         self.ok("Runtime.enable")
+        for method in ("Runtime.addBinding", "Runtime.removeBinding"):
+            self.fails(self.client, method, {"name": ""}, self.session, -32602)
         self.ok("Runtime.addBinding", {"name": "tell"})
         for step in ("now", "after a load"):
             with self.subTest(step=step):
@@ -1042,6 +1280,86 @@ class PrivateNetworkServerTests(ServerCase):
         done = subprocess.run([BINARY, "serve", "--port", str(self.server.port)], capture_output=True, text=True, timeout=15)
         self.assertEqual(done.returncode, 1)
         self.assertIn("cannot listen", done.stderr)
+
+
+class ServeFlagsTests(unittest.TestCase):
+    def start(self, *args):
+        server = Running("serve", *args)
+        self.addCleanup(server.stop)
+        return server
+
+    def test_ready_file_identifies_the_bound_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = pathlib.Path(directory) / "ready"
+            target = ready.with_name("other")
+            target.write_bytes(b"unchanged")
+            ready.symlink_to(target)
+            server = self.start("--ready-file", str(ready))
+            self.assertEqual(target.read_bytes(), b"unchanged")
+            info = json.loads(ready.read_bytes())
+            self.assertEqual(info, {"pid": server.process.pid, "host": "127.0.0.1", "port": server.port,
+                                    "websocket_path": "/devtools/browser"})
+            client = Socket(info["port"], info["websocket_path"])
+            self.addCleanup(client.close)
+            self.assertIn("product", client.ok("Browser.getVersion"))
+
+    def test_ready_file_errors(self):
+        with tempfile.TemporaryDirectory() as directory, socket.create_server(("127.0.0.1", 0)) as busy:
+            ready = pathlib.Path(directory) / "private-name"
+            for port, path in [(busy.getsockname()[1], ready), (0, ready / "missing")]:
+                done = subprocess.run([BINARY, "serve", "--port", str(port), "--ready-file", str(path)],
+                                      capture_output=True, timeout=10)
+                self.assertEqual(done.returncode, 1)
+                self.assertNotIn(b"private-name", done.stdout + done.stderr)
+                self.assertNotIn(b"listening", done.stderr)
+                self.assertFalse(ready.exists())
+
+    def test_serve_only_and_invalid_values(self):
+        for args in [("webdriver", "--max-connections", "1"), ("mcp", "--http", "--ready-file", "unused"),
+                     ("serve", "--ready-file"), ("serve", "--max-connections"), ("serve", "--max-connections", "-1"),
+                     ("serve", "--max-connections", "private-value"), ("serve", "--max-connections", str(2**64))]:
+            with self.subTest(args=args):
+                done = subprocess.run([BINARY, args[0], "--port", "0", *args[1:]], capture_output=True, timeout=5)
+                self.assertEqual(done.returncode, 2)
+                self.assertNotIn(b"private-value", done.stdout + done.stderr)
+
+    def test_limit_counts_only_open_websockets(self):
+        server = self.start("--max-connections", "1")
+        self.assertEqual(server.request("GET", "/devtools/browser")[0], 400)
+        first = Socket(server.port, "/devtools/browser")
+        self.addCleanup(first.close)
+        self.assertIn(" 101 ", first.head)
+        self.assertEqual(server.json("GET", "/json/version")[0], 200)
+        self.assertEqual(server.request("GET", "/devtools/browser", headers={"Origin": "null"})[0], 403)
+        refused = Socket(server.port, "/devtools/browser")
+        self.addCleanup(refused.close)
+        self.assertIn(" 503 ", refused.head)
+        self.assertTrue(refused.file.read().strip())
+        self.assertIn("product", first.ok("Browser.getVersion"))
+        first.close()
+        deadline = time.monotonic() + 5
+        while True:
+            next_client = Socket(server.port, "/devtools/browser")
+            self.addCleanup(next_client.close)
+            if " 101 " in next_client.head:
+                break
+            next_client.close()
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.assertIn("product", next_client.ok("Browser.getVersion"))
+
+    def test_zero_and_large_limits(self):
+        for limit in (0, 65):
+            with self.subTest(limit=limit):
+                server = self.start("--max-connections", str(limit))
+                for _ in range(limit):
+                    client = Socket(server.port, "/devtools/browser")
+                    self.addCleanup(client.close)
+                    self.assertIn(" 101 ", client.head)
+                extra = Socket(server.port, "/devtools/browser")
+                self.addCleanup(extra.close)
+                self.assertIn(" 503 ", extra.head)
+                self.assertEqual(server.json("GET", "/json/version")[0], 200)
 
 
 class DefaultBuildServerTests(unittest.TestCase):

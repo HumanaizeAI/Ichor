@@ -15,6 +15,7 @@ priv struct ServeConfig {
     policy: BrowserPolicy
     webdriver: bool
     browser: str
+    connections: std.sync.Semaphore
 }
 
 /// `status` and `body` of one JSON reply.
@@ -50,8 +51,18 @@ test "only loopback hosts without an origin are served" {
 }
 
 /// Serves CDP, or WebDriver, on 127.0.0.1 until the process ends. Returns 1 when it cannot listen.
-pub fn serve_main(port: u16, policy: BrowserPolicy, webdriver: bool) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.tasks.Tasks } {
+pub fn serve_main(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.tasks.Tasks } {
+    let webdriver = o.command == "webdriver"
+    let port = (o.port ?? (if webdriver { 4444 } else { 9222 })).to_u16()
+    // The CLI's numeric diagnostic would echo the rejected argument.
+    let requested = cli.read_u64(o.max_connections ?? "128") catch {
+        cli.ValueError => {
+            std.sys.Stdio.eprintln("ichor: --max-connections requires a nonnegative integer")
+            return 2
+        },
+    }
+    let policy = BrowserPolicy { allow_private: o.allow_private_network, trusted: o.trusted_origin.clone() ?? "" }
     try {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -61,17 +72,34 @@ pub fn serve_main(port: u16, policy: BrowserPolicy, webdriver: bool) -> u8
         shared.keep_cookies = !webdriver
         // A page notes its console calls from the start, for the first client that asks.
         if !webdriver && !shared.trusted.is_empty() { shared.opening = ",\"cdp\":${cdp_wishes([], "")}" }
-        let config = ServeConfig { port: actual, policy: move shared, webdriver, browser: browser_id() }
+        // Each dispatch has at most 64 workers. Keep capacity for discovery and refusals even at the limit.
+        let available = std.num.max(1, std.tasks.Tasks.carrier_limit() / (SERVE_WORKERS + 1))
+        let limit = std.num.min(requested, available * SERVE_WORKERS - 1)
+        let groups = if webdriver { 1 } else { limit / SERVE_WORKERS + 1 }
+        let config = ServeConfig { port: actual, policy: move shared, webdriver, browser: browser_id(), connections: std.sync.Semaphore.new(limit) }
         let store = std.sync.Mutex.new(BrowserState { default_context: browser_id() })
+        defer { let _ = std.sync.Mutex.into_inner(move store) }
         if webdriver {
             std.sys.Stdio.eprintln("WebDriver listening on http://127.0.0.1:$actual")
         } else {
-            let _ = browser_open(store, "about:blank", "", policy, CDP_TIMEOUT)
+            if browser_open(store, "about:blank", "", policy, CDP_TIMEOUT) is .Err(_) {
+                std.sys.Stdio.eprintln("ichor: cannot initialize browser")
+                return 1
+            }
+            if o.ready_file is .Some(path) {
+                let ready = "{\"pid\":${std.os.current_pid()},\"host\":\"127.0.0.1\",\"port\":$actual,\"websocket_path\":\"/devtools/browser\"}"
+                std.sys.Fs.write_atomic(path, ready) catch {
+                    std.sys.IoError => {
+                        std.sys.Stdio.eprintln("ichor: cannot write --ready-file")
+                        return 1
+                    },
+                }
+            }
             std.sys.Stdio.eprintln("DevTools listening on ws://127.0.0.1:$actual/devtools/browser/${config.browser}")
         }
-        // One connection per worker, which also bounds how many clients can connect at once.
-        std.tasks.for_n_unordered(SERVE_WORKERS, SERVE_WORKERS, |worker| serve_worker(listener, store, config, worker + 1))
-        let _ = std.sync.Mutex.into_inner(move store)
+        std.tasks.for_n_unordered(groups, groups, |group| {
+            std.tasks.for_n_unordered(SERVE_WORKERS, SERVE_WORKERS, |worker| serve_worker(listener, store, config, group * SERVE_WORKERS + worker + 1))
+        })
         0
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -235,6 +263,8 @@ priv fn serve_upgrade(mut socket: http.Socket, move rx: std.bytes.Bytes, request
     if !upgrade || !http.write_websocket_upgrade(mut tx, key, "", http.date_header(std.sys.Clock.wall())) {
         return serve_refuse(mut socket, 400, "expected a WebSocket upgrade\n")?
     }
+    if !config.connections.try_acquire_one() { return serve_refuse(mut socket, 503, "too many connections\n")? }
+    defer config.connections.release(1)
     socket.write_all(tx.view_of(), serve_deadline(SERVE_WRITE))?
     let c = CdpClient { owner: worker, policy: config.policy.clone(), sessions: [CdpSession { id: "", target: page }] }
     defer cdp_release(store, worker)

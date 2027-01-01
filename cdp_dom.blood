@@ -210,7 +210,8 @@ priv fn cdp_dom(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at: 
             .Ok("{\"object\":{$body,\"objectId\":\"$object\"}}")
         },
         "DOM.focus" | "DOM.setAttributeValue" | "DOM.removeAttribute" | "DOM.removeNode" => cdp_edit(store, mut c, at, v, where, method, params),
-        "DOM.getBoxModel" | "DOM.getContentQuads" | "DOM.scrollIntoViewIfNeeded" => {
+        "DOM.scrollIntoViewIfNeeded" => cdp_scroll(store, mut c, at, v.id, .Some(where), params),
+        "DOM.getBoxModel" | "DOM.getContentQuads" => {
             let answer: Option<Result<str, str>> = browser_read(store, v.id, |mut doc| match cdp_locate(doc, where) {
                 .Some(id) => cdp_geometry(doc, id, method, width, height),
                 .None => .Err(CDP_NO_NODE),

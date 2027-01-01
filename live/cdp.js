@@ -5,7 +5,8 @@
 const MAX_HANDLES = 10_000;
 const handles = new Map(); // Object id -> { value, group }.
 let handleCount = 0;
-class ClientError extends Error {} // Pages cannot reach this class, so they cannot forge one.
+// Pages cannot reach this class, so they cannot forge one. The private field test runs no trap of a thrown Proxy.
+class ClientError extends Error { #own; static is(e) { return e === Object(e) && #own in e; } }
 const failWith = message => { throw new ClientError(message); };
 const heldBy = id => handles.get(id) ?? failWith('Could not find object with given id');
 /** Runs one command. What goes wrong here is the client's error, sent as { failed }, and stays hidden from the page. */
@@ -15,12 +16,14 @@ const replying = work => {
     if (value !== undefined) Object.assign(answer, { type: 'object', value: JSON.stringify(value) });
   } catch (e) { Object.assign(answer, refusal(e)); }
 };
-const refusal = e => ({ type: 'object', value: JSON.stringify({ failed: e instanceof ClientError ? e.message : describe(e) }) });
+const refusal = e => ({ type: 'object', value: JSON.stringify({ failed: ClientError.is(e) ? e.message : describe(e) }) });
 
 const SUBTYPES = [[Node, 'node'], [Error, 'error'], [RegExp, 'regexp'], [Date, 'date'], [Map, 'map'], [Set, 'set'],
   [WeakMap, 'weakmap'], [WeakSet, 'weakset'], [Promise, 'promise'], [ArrayBuffer, 'arraybuffer'], [DataView, 'dataview'],
   [Object.getPrototypeOf(Uint8Array), 'typedarray']];
-const subtypeOf = value => Array.isArray(value) ? 'array' : SUBTYPES.find(([Type]) => value instanceof Type)?.[1];
+const subtypeOf = value => {
+  try { return Array.isArray(value) ? 'array' : SUBTYPES.find(([Type]) => value instanceof Type)?.[1]; } catch { /* A Proxy threw. */ }
+};
 const classOf = value => {
   try { const name = value.constructor?.name; if (typeof name === 'string' && name) return name; } catch { /* A page getter threw. */ }
   return 'Object';
@@ -93,13 +96,24 @@ const laterReply = pack => value => {
 function finish({ key: name = null, ...keep }, produce) {
   let value;
   try { value = produce(); } catch (e) {
-    if (e instanceof ClientError) throw e;
+    if (ClientError.is(e)) throw e;
     return packedError(keep)(e);
   }
   if (name === null) return packed(keep)(value);
   promises.set(awaited = name, null);
   const done = pack => result => { if (promises.has(name)) promises.set(name, laterReply(pack)(result)); };
-  Promise.resolve(value).then(done(packed(keep)), done(packedError(keep)));
+  const rejected = done(reason => {
+    const reply = packedError(keep)(reason), { exceptionDetails: details } = reply;
+    details.text += ' (in promise)';
+    if (details.exception.subtype === 'error') details.text += ` ${describe(reason)}`;
+    return reply;
+  });
+  // `await` reads a promise's own state, as V8's inspector does, so a `then` the page put on it is not asked.
+  (async () => {
+    let result;
+    try { result = await value; } catch (reason) { return rejected(reason); }
+    done(packed(keep))(result);
+  })();
 }
 const UNSERIALIZABLE = { __proto__: null, NaN, Infinity, '-Infinity': -Infinity, '-0': -0 };
 function argument(given) {
@@ -161,23 +175,75 @@ function propertiesOf(value, { own, accessors, keep }) {
 
 let wishes = null; // Null when no CDP client looks after this page.
 const usualNavigator = globals.navigator;
-/** What clients may want to hear about, oldest first: console calls and calls of bindings. */
-const notes = [];
-let noteCount = 0;
+// Both histories are bounded separately. Their shared sequence preserves event order.
+const bindingNotes = { count: 0, list: [] };
+const MAX_CONSOLE_BATCH = 10_000;
+let consoleNotes = [];
+let noteCount = 0, clearedThrough = 0;
 const heard = new Map(); // Session -> the last note it was told about, { log, call }.
-const note = entry => { notes.push({ ...entry, n: ++noteCount }); if (notes.length > LOG_MAX) notes.shift(); };
-const NAMES = { warn: 'warning' };
-for (const name of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'assert']) {
+const consoleCounts = new Map(), consoleTimers = new Map();
+function setConsoleLabel(labels, key, value) {
+  if (!labels.has(key) && labels.size >= LOG_MAX) labels.delete(labels.keys().next().value);
+  labels.set(key, value);
+}
+function clearConsole() {
+  clearedThrough = noteCount;
+  consoleCounts.clear();
+  for (const [id, { group }] of handles) if (/^[^/]*\/console$/.test(group)) handles.delete(id);
+}
+// Live listeners see the whole turn, including calls before console.clear(). Only the tail is replayed.
+function trimConsole() {
+  if (consoleNotes.length > LOG_MAX) consoleNotes = consoleNotes.slice(-LOG_MAX);
+  if (clearedThrough) consoleNotes = consoleNotes.filter(entry => entry.n > clearedThrough);
+  clearedThrough = 0;
+}
+function consoleNote(type, args) {
+  if (consoleNotes.push({ n: ++noteCount, type, args, time: Date.now() }) > MAX_CONSOLE_BATCH) consoleNotes.shift();
+}
+const NAMES = { warn: 'warning', group: 'startGroup', groupCollapsed: 'startGroupCollapsed', groupEnd: 'endGroup' };
+for (const name of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'dirxml', 'assert', 'clear', 'group', 'groupCollapsed', 'groupEnd']) {
   const usual = globals.console[name];
   globals.console[name] = (...args) => {
-    usual(...args);
-    if (wishes && !(name === 'assert' && args[0])) note({ type: NAMES[name] ?? name, args: name === 'assert' ? args.slice(1) : args, time: Date.now() });
+    if (!wishes) return usual?.(...args);
+    if (name === 'assert' && args.shift()) return;
+    if (name === 'clear') clearConsole();
+    if (!args.length) {
+      if (!['assert', 'trace', 'clear', 'group', 'groupCollapsed', 'groupEnd'].includes(name)) return;
+      args.push('console.' + name);
+    }
+    consoleNote(NAMES[name] ?? name, args);
+  };
+}
+globals.console.count = (label = 'default') => {
+  if (!wishes) return;
+  const key = String(label), count = (consoleCounts.get(key) ?? 0) + 1;
+  setConsoleLabel(consoleCounts, key, count);
+  consoleNote('count', [key + ': ' + count]);
+};
+globals.console.countReset = (label = 'default') => {
+  if (!wishes) return;
+  const key = String(label);
+  if (!consoleCounts.delete(key)) consoleNote('warning', ["Count for '" + key + "' does not exist"]);
+};
+for (const name of ['time', 'timeLog', 'timeEnd']) {
+  globals.console[name] = (label = 'default', ...args) => {
+    if (!wishes) return;
+    const key = String(label), start = consoleTimers.get(key), now = Date.now();
+    if (name === 'time') {
+      if (start !== undefined) consoleNote('warning', ["Timer '" + key + "' already exists"]);
+      else setConsoleLabel(consoleTimers, key, now);
+    } else if (start === undefined) consoleNote('warning', ["Timer '" + key + "' does not exist"]);
+    else {
+      const text = key + ': ' + (now - start) + ' ms';
+      if (name === 'timeLog') consoleNote('log', [text, ...args]);
+      else { consoleTimers.delete(key); consoleNote('timeEnd', [text]); }
+    }
   };
 }
 function addBinding(name) {
   const value = (...args) => {
     if (args.length !== 1 || typeof args[0] !== 'string') throw new TypeError('Invalid arguments: should be exactly one string.');
-    note({ binding: name, payload: args[0] });
+    keep(bindingNotes, { n: ++noteCount, binding: name, payload: args[0] });
   };
   try { Object.defineProperty(globalThis, name, { value, configurable: true, enumerable: true, writable: true }); } catch { /* The page keeps its own. */ }
 }
@@ -210,9 +276,9 @@ const paused = new Map(); // Request id -> { session, request, told }.
 let heldCount = 0;
 const wildcard = pattern => new RegExp(`^${pattern.replace(/\\([*?])|([*?])|([\\^$.+()[\]{}|/])/g, (_, quoted, wild, other) => quoted ? `\\${quoted}` : wild === '*' ? '[^]*' : wild ? '[^]' : `\\${other}`)}$`);
 const fits = (pattern, url) => wildcard(pattern).test(url);
-function depart({ id, url }) {
+function depart({ id, url, module }) {
   const { agent = '', headers = [] } = wishes ?? {};
-  outgoing.push({ id, url, ...agent && { agent }, ...headers.length > 0 && { headers } });
+  outgoing.push({ id, url, ...module && { module }, ...agent && { agent }, ...headers.length > 0 && { headers } });
 }
 /** Answers a request without the host. Its sender may still be running, so the answer comes later. */
 const answerLater = (id, response) => { Promise.resolve().then(() => commands.response({ id, ...response })); };
@@ -227,14 +293,22 @@ function leave(request) {
 /** Grows when `events` has something new for a client. */
 const news = () => noteCount + heldCount;
 /** What one session has not heard yet, as [method, params as JSON], and whether the page has loaded. */
-function events({ session, prefix, frame, context, console: wants }) {
+function events({ session, prefix, frame, context, console: wants, replay }) {
   const keep = { prefix, group: `${session}/console` }, from = heard.get(session) ?? { log: 0, call: 0 };
   const names = bindingsOf(session), rows = [];
   const add = (method, params) => { rows.push([method, JSON.stringify(params)]); };
   const shown = value => { try { return remote(value, keep); } catch { return { type: typeof value, description: '' }; } };
+  if (wants && replay) trimConsole();
+  const logs = wants ? consoleNotes.filter(e => replay || e.n > from.log) : [];
+  const calls = bindingNotes.list.filter(e => e.n > from.call && names.includes(e.binding));
+  const notes = calls.length ? logs.concat(calls).sort((a, b) => a.n - b.n) : logs;
   for (const { n, type, args, time, binding, payload } of notes) {
-    if (binding === undefined) { if (wants && n > from.log) add('Runtime.consoleAPICalled', { type, args: args.map(shown), executionContextId: context, timestamp: time }); }
-    else if (n > from.call && names.includes(binding)) add('Runtime.bindingCalled', { name: binding, payload, executionContextId: context });
+    if (binding !== undefined) add('Runtime.bindingCalled', { name: binding, payload, executionContextId: context });
+    else {
+      const values = args.map(shown);
+      if (n <= clearedThrough) for (const value of values) handles.delete(value.objectId);
+      add('Runtime.consoleAPICalled', { type, args: values, executionContextId: context, timestamp: time });
+    }
   }
   heard.set(session, { log: wants ? noteCount : from.log, call: noteCount });
   for (const [id, entry] of paused) {
@@ -303,7 +377,7 @@ class MediaQueryList extends EventTarget {
 }
 const updateMedia = MediaQueryList.update;
 delete MediaQueryList.update;
-const mediaChanged = () => { for (const list of mediaLists) updateMedia(list); };
+const mediaChanged = () => { for (const list of mediaLists) updateMedia(list); lookAgain(); };
 const matchMedia = text => {
   const list = new MediaQueryList(lower(`${text}`).trim());
   mediaLists.push(list);
@@ -359,6 +433,7 @@ function touch({ type, points, modifiers: held = 0 }) {
 
 const remoteCommands = {
   setup({ cdp }) { setUp(cdp); },
+  discardConsole() { clearConsole(); consoleNotes.length = 0; },
   touch,
   /** What a client decided about a paused request. */
   decide({ id, session, what, url, ...response }) {
@@ -407,6 +482,7 @@ const remoteCommands = {
   },
   /** The opposite of `place`. */
   resolve({ prefix, group, ...at }) { replying(() => ({ object: remote(elementAt(at), { prefix, group }) })); },
+  scrollPage({ x, y }) { replying(() => { scrollPage(x, y); return {}; }); },
   edit({ what, ...at }) {
     replying(() => {
       const element = elementAt(at);

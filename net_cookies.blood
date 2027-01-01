@@ -93,6 +93,56 @@ priv fn cookie_header(c: Cookies, url: std.url.Url, now: i64) -> Option<str> {
     c.hosts[at].jar.cookie_header(url.host, url.path, url.scheme == "https", now)
 }
 
+/// A copy that holds only the cookies of the host of `url`, for the scripts of that page.
+priv fn cookie_view(c: Cookies, url: str) -> Cookies {
+    let view = Cookies { key: c.key }
+    if c.hosts.is_empty() { return view }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return view }
+    if host_index(c, parsed.host) is .Some(at) { view.hosts.push(c.hosts[at].clone()) }
+    view
+}
+
+/// What `document.cookie` reads at `url`: never an HttpOnly cookie.
+priv fn script_cookie_text(c: Cookies, url: std.url.Url, now: i64) -> str {
+    let .Some(at) = host_index(c, url.host) else { return "" }
+    let pairs: Vec<str> = []
+    for cookie in c.hosts[at].jar.matching_cookies(url.host, url.path, url.scheme == "https", now) {
+        if !cookie.http_only { pairs.push("${cookie.name}=${cookie.value}") }
+    }
+    std.text.join(pairs, "; ")
+}
+
+/// Applies one `document.cookie` write and returns the name and path it was for. A script cannot
+/// set, replace or delete an HttpOnly cookie, nor push another cookie out of a full host.
+priv fn script_cookie(mut c: Cookies, url: std.url.Url, text: str, now: i64) -> Option<str> {
+    if text.len() > 4096 { return .None }
+    // A trial with a lifetime shows which cookie the text names, also when it deletes one.
+    let trial = Cookies { key: c.key }
+    if !store_cookie(mut trial, url, "$text; Max-Age=60", now) || trial.hosts.is_empty() { return .None }
+    let named = host_cookies(trial.hosts[0], now)
+    if named.len() != 1 || named[0].http_only { return .None }
+    if host_index(c, url.host) is .Some(at) {
+        let held = host_cookies(c.hosts[at], now)
+        let known = false
+        for cookie in held {
+            if cookie.name != named[0].name || cookie.path != named[0].path { continue }
+            if cookie.http_only { return .None }
+            known = true
+        }
+        if !known && held.len() >= MAX_HOST_COOKIES { return .None }
+    }
+    if !store_cookie(mut c, url, text, now) { return .None }
+    .Some("${named[0].name};${named[0].path}")
+}
+
+/// Commits what the scripts of the page at `url` wrote. The jar may have changed since the page
+/// read it, so every write passes the same checks again.
+priv fn script_cookies(mut c: Cookies, url: str, writes: Vec<str>, now: i64) {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return }
+    if parsed.scheme != "http" && parsed.scheme != "https" { return }
+    for text in writes { let _ = script_cookie(mut c, parsed, text, now) }
+}
+
 /// Every live cookie of one host, oldest first. Secure ones are included because this list goes
 /// to the user, not to a server.
 priv fn host_cookies(h: HostCookies, now: i64) -> Vec<http.StoredCookie> {

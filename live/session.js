@@ -1,11 +1,11 @@
 // A page that stays alive between commands, for trusted pages opened over CDP. web.js includes
 // this file before it runs any script. The host sends one JSON command at a time and gets one
 // JSON reply. It performs the `requests` in a reply and returns each as a `response` command.
-if (expression === null) {
-const born = Date.now();
+{
 const TIMER_BUDGET_MS = 50; // Real time one command may spend on timers that keep coming due.
 const view = { width: 1280, height: 720 };
 const scrolled = { x: 0, y: 0 }; // How far the page is scrolled. Boxes are kept in page coordinates.
+observedView = () => ({ ...view, x: scrolled.x, y: scrolled.y, boxes: layOut });
 let answer = {}, target = null;
 // Awaited promises by the host's key: null while pending, then the result. `awaited` is the current command's key.
 const promises = new Map();
@@ -20,13 +20,13 @@ const LOG_MAX = 1000;
 /** What scripts logged and requested. Only the newest entries are kept, and `count` never goes down. */
 const consoleLog = { count: 0, list: [] }, network = { count: 0, list: [] };
 const keep = (log, entry) => { log.count++; if (log.list.push(entry) > LOG_MAX) log.list.shift(); };
-const request = (url, done, kind = 'Script') => {
+const request = (url, done, kind = 'Script', module = false) => {
   waiting.set(++requestId, response => {
     const { ok, status = ok ? 200 : 0, body = '' } = response;
     keep(network, { method: 'GET', url, status, bytes: new TextEncoder().encode(body).length });
     done(response);
   });
-  leave({ id: requestId, url, kind });
+  leave({ id: requestId, url, kind, module });
 };
 const absolute = url => withText('resolve', 0, document.baseURI, `${url}`.trim());
 
@@ -77,7 +77,17 @@ const fetch = async (input, init = {}) => {
   const url = absolute(input?.url ?? input);
   const method = `${init?.method ?? input?.method ?? 'GET'}`.toUpperCase();
   if (method !== 'GET') throw new TypeError(`fetch supports only GET, not ${method}`);
-  const { ok, status, body } = await new Promise(done => request(url, done, 'Fetch'));
+  const signal = init?.signal;
+  const data = abortSignals.get(signal);
+  if (signal != null && !data) throw new TypeError('expected an AbortSignal');
+  if (data && data.reason !== undefined) throw data.reason;
+  const { ok, status, body } = await new Promise((resolve, reject) => {
+    data?.steps.add(reject);
+    request(url, response => {
+      data?.steps.delete(reject);
+      resolve(response);
+    }, 'Fetch');
+  });
   if (!ok && status === undefined) throw new TypeError('Failed to fetch');
   return Object.assign(new Response(body ?? '', { status: status ?? 200 }), { url, type: 'basic' });
 };
@@ -104,8 +114,34 @@ loadScript = element => {
     runLoaded(element, response, url);
   });
 };
+let prepareModule;
+pageInitializers.push(install => { prepareModule = moduleLoader(request, install); });
+loadModule = (element, queue) => {
+  const entry = { run: null };
+  if (queue) queue.push(entry); else loading++;
+  const ready = execute => {
+    const run = () => {
+      const event = type => element.dispatchEvent(new Event(type));
+      if (!execute) { event('error'); return; }
+      try {
+        execute().then(() => { if (element.hasAttribute('src')) event('load'); }, report);
+      } catch (error) { report(error); }
+    };
+    if (queue) entry.run = () => { run(); settle(); };
+    else { loading--; run(); }
+  };
+  prepareModule(element).then(ready, () => ready(null));
+};
 function prepare() {
+  if (!hasScript) return;
   for (const element of elementsIn(0, 'script')) {
+    if (isModule(element)) {
+      if (!started.has(idOf(element))) {
+        started.add(idOf(element));
+        loadModule(element, element.async ? null : deferred);
+      }
+      continue;
+    }
     const external = element.hasAttribute('src') && CLASSIC.test(element.getAttribute('type') ?? '');
     if (!external) { blocking.push({ element, run: () => { startScript(element); settle(); } }); continue; }
     if (started.has(idOf(element))) continue;
@@ -132,7 +168,7 @@ function advance() {
     readyState = 'complete';
     window.dispatchEvent(new Event('load'));
     settle();
-    if (active === null) document.querySelector('[autofocus]')?.focus();
+    if (active === null && hasAutofocus) document.querySelector('[autofocus]')?.focus();
   }
 }
 
@@ -198,14 +234,19 @@ let active = null, valueAtFocus = '';
 const isText = e => e instanceof HTMLTextAreaElement ||
   e instanceof HTMLInputElement && !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/i.test(e.type);
 const isEditable = e => e.hasAttribute('contenteditable') && lower(e.getAttribute('contenteditable')) !== 'false';
-const isDisabled = e => /^(button|input|select|textarea|option)$/.test(e.localName) &&
-  (e.hasAttribute('disabled') || e.closest('fieldset[disabled]') !== null);
+function isDisabled(e) {
+  if (!/^(button|input|select|textarea|option)$/.test(e.localName)) return false;
+  if (e.hasAttribute('disabled')) return true;
+  for (let id = parentElementOf(idOf(e)); id !== null; id = parentElementOf(id)) {
+    if (tagOf(id) === 'fieldset' && attrOf(id, 'disabled') !== null) return true;
+  }
+  return false;
+}
 const canFocus = e => e.isConnected && !isDisabled(e) && (/^(button|select|textarea)$/.test(e.localName) ||
   e.localName === 'input' && lower(e.type) !== 'hidden' || /^(a|area)$/.test(e.localName) && e.hasAttribute('href') ||
   e.hasAttribute('tabindex') || isEditable(e));
 const focused = () => active?.isConnected ? active : null;
-function commit() {
-  const element = focused();
+function commit(element = focused()) {
   if (!element || !isText(element) || element.value === valueAtFocus) return;
   valueAtFocus = element.value;
   fire(element, new Event('change', { bubbles: true }));
@@ -213,7 +254,7 @@ function commit() {
 function moveFocus(next) {
   const old = focused();
   if (old === next) return;
-  commit();
+  commit(old);
   active = null;
   if (old) {
     fire(old, new FocusEvent('blur', { relatedTarget: next }));
@@ -251,6 +292,7 @@ function edit(text, inputType, before = 0, after = 0) {
     if (limit !== null && /^\d+$/.test(limit)) text = text.slice(0, Math.max(0, +limit - (value.length - (end - start))));
     if (text === '' && start === end) return false;
     element.value = value.slice(0, start) + text + value.slice(end);
+    userEdited.add(element);
     setSelection(element, start + text.length, start + text.length);
   } else if (isEditable(element) && text !== '') {
     if (!fire(element, event('beforeinput'))) return false;
@@ -265,23 +307,33 @@ function edit(text, inputType, before = 0, after = 0) {
 
 const ownerOf = e => e.hasAttribute('form') ? document.getElementById(e.getAttribute('form')) : e.closest('form');
 const isSubmit = e => e.localName === 'button' ? !/^(button|reset)$/i.test(e.type) : e.localName === 'input' && /^(submit|image)$/i.test(e.type);
+const FORM_TAGS = { __proto__: null, button: true, fieldset: true, input: true, select: true, textarea: true };
+function formControls(form) {
+  const out = [];
+  for (const id of idsIn(0)) {
+    if (!FORM_TAGS[tagOf(id)]) continue;
+    const e = wrap(id);
+    if (ownerOf(e) === form) out.push(e);
+  }
+  return out;
+}
 class HTMLFormElement extends HTMLElement {
   get elements() {
-    const list = listOf([...document.querySelectorAll('button, fieldset, input, select, textarea')].filter(e => ownerOf(e) === this));
+    const list = listOf(formControls(this));
     for (const e of list) for (const key of [e.id, e.name]) if (key && !(key in list)) Object.defineProperty(list, key, { value: e });
     return list;
   }
   get length() { return this.elements.length; }
-  get method() { return lower(this.getAttribute('method') ?? '') === 'post' ? 'post' : 'get'; }
+  get method() { const method = lower(this.getAttribute('method') ?? ''); return method === 'post' || method === 'dialog' ? method : 'get'; }
   set method(value) { this.setAttribute('method', value); }
   get noValidate() { return this.hasAttribute('novalidate'); }
   set noValidate(value) { this.toggleAttribute('novalidate', !!value); }
-  checkValidity() { return this.elements.map(e => e.checkValidity?.() ?? true).every(Boolean); }
-  reportValidity() { return this.checkValidity(); }
+  checkValidity() { return validateControls(this.elements, false); }
+  reportValidity() { return validateControls(this.elements, true); }
   requestSubmit(submitter = null) {
     if (submitter !== null && (!isSubmit(need(submitter) && submitter) || ownerOf(submitter) !== this)) throw new TypeError('not a submit button of this form');
     if (!this.isConnected) return;
-    if (!this.noValidate && !submitter?.hasAttribute('formnovalidate') && !this.checkValidity()) return;
+    if (!this.noValidate && !submitter?.hasAttribute('formnovalidate') && !this.reportValidity()) return;
     if (fire(this, new SubmitEvent('submit', { ...bubbling, submitter }))) send(this, submitter);
   }
   submit() { send(this, null); }
@@ -321,6 +373,7 @@ class FormData {
   }
 }
 function send(form, submitter) {
+  if (form.method === 'dialog') { form.closest('dialog')?.close(submitter ? submitter.value : ''); return; }
   if (form.method === 'post') { failures.push(new Error(answer.refused = 'submitting a form with POST is not supported')); return; }
   const query = new URLSearchParams(new FormData(form, submitter)).toString();
   answer.navigate = absolute(form.getAttribute('action') || document.URL).replace(/[?#][^]*$/, '') + '?' + query;
@@ -373,7 +426,7 @@ const BLOCK = /^(html|body|address|article|aside|blockquote|center|dd|details|di
 const FONT = { __proto__: null, h1: 32, h2: 24, h3: 18.72, h4: 16, h5: 13.28, h6: 10.72 };
 const MARGIN = { __proto__: null, h1: 21.44, h2: 19.92, h3: 18.72, h4: 21.28, h5: 22.18, h6: 24.98, p: 16, ul: 16, ol: 16, dl: 16, pre: 16, blockquote: 16, figure: 16, hr: 8 };
 const MAX_DEPTH = 300; // Deeper elements get no box.
-let boxes = new Map(), boxesFor = '';
+let boxes = new Map(), boxesFor = '', hitOrder = null;
 const px = text => { const m = /^\s*(\d+(?:\.\d+)?)(?:px)?\s*$/.exec(text ?? ''); return m ? +m[1] : null; };
 function look(id) {
   const tag = tagOf(id), style = attrOf(id, 'style') === null ? null : styleOf(wrap(id));
@@ -473,8 +526,8 @@ let renders = true;
 function rendered() {
   if (!renders) return null;
   try {
-    const found = Object.entries(JSON.parse(call('layout', 0, view.width, view.height)));
-    return new Map(found.map(([id, [x, y, width, height]]) => [+id, { x, y, width, height }]));
+    const found = Object.entries(JSON.parse(call('layout', 1, view.width, view.height)));
+    return new Map(found.map(([id, [x, y, width, height, ...content]]) => [+id, { x, y, width, height, content }]));
   } catch (e) {
     if (/unknown DOM operation/.test(e?.message)) renders = false;
     return null;
@@ -484,6 +537,7 @@ function layOut() {
   const key = `${version} ${view.width} ${view.height}`;
   if (key === boxesFor) return boxes;
   boxesFor = key;
+  hitOrder = null;
   boxes = rendered();
   if (boxes) return boxes;
   boxes = new Map();
@@ -514,6 +568,7 @@ function scrollPage(x, y) {
   const next = { x: within(x, size.width - view.width), y: within(y, size.height - view.height) };
   if (next.x === scrolled.x && next.y === scrolled.y) return;
   Object.assign(scrolled, next);
+  lookAgain();
   if (!scrollSent) return;
   scrollSent = false; // Several moves in one task give one event.
   addTimer(() => { scrollSent = true; fire(document, new Event('scroll', { bubbles: true })); }, 0, [], false);
@@ -524,16 +579,16 @@ const scrollTo = (x, y) => scrollPage(...scrollArgs(x, y, scrolled));
 const scrollBy = (x, y) => { const [dx, dy] = scrollArgs(x, y, { x: 0, y: 0 }); scrollPage(scrolled.x + (+dx || 0), scrolled.y + (+dy || 0)); };
 function hit(x, y) {
   if (!(x >= 0 && y >= 0 && x < view.width && y < view.height)) return null;
-  let found = null;
   x += scrolled.x;
   y += scrolled.y;
-  const order = layOut();
+  const layout = layOut();
   // Later elements lie above earlier ones, and children above their parent.
-  for (const id of idsIn(0)) {
-    const b = order.get(id);
-    if (b && x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height) found = id;
+  hitOrder ??= idsIn(0).filter(id => layout.has(id));
+  for (let i = hitOrder.length - 1; i >= 0; i--) {
+    const id = hitOrder[i], b = layout.get(id);
+    if (x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height) return wrap(id);
   }
-  return found === null ? document.documentElement : wrap(found);
+  return document.documentElement;
 }
 
 // Install
@@ -576,7 +631,8 @@ define(Element, {
   },
 });
 define(HTMLElement, {
-  focus() { if (canFocus(this)) moveFocus(this); },
+  // moveFocus checks the target after blur. Only preflight when focus could be lost.
+  focus() { if (!active || canFocus(this)) moveFocus(this); },
   blur() { if (focused() === this) moveFocus(null); },
   get offsetWidth() { return Math.round(rectOf(this).width); },
   get offsetHeight() { return Math.round(rectOf(this).height); },
@@ -595,24 +651,11 @@ for (const Type of [HTMLInputElement, HTMLTextAreaElement]) {
     select() { setSelection(this, 0, this.value.length); },
   });
 }
-for (const Type of [HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLButtonElement]) {
-  define(Type, {
-    get form() { return ownerOf(this); },
-    // Of the validation rules, only `required` is checked.
-    checkValidity() {
-      if (!this.required || isDisabled(this) || this.hasAttribute('readonly')) return true;
-      const kind = this instanceof HTMLInputElement ? lower(this.type) : '';
-      const filled = kind === 'checkbox' ? this.checked : kind === 'radio'
-        ? [...document.querySelectorAll('input[type=radio i]')].some(e => e.name === this.name && ownerOf(e) === ownerOf(this) && e.checked) : this.value !== '';
-      if (!filled) fire(this, new Event('invalid', { cancelable: true }));
-      return filled;
-    },
-    reportValidity() { return this.checkValidity(); },
-  });
-}
+//! live/validity.js
+//! live/resize.js
 for (const [name, value] of Object.entries({
   fetch, Headers, Response, FormData, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, InputEvent,
-  FocusEvent, SubmitEvent, HTMLFormElement, DOMRect, scrollTo, scroll: scrollTo, scrollBy,
+  FocusEvent, SubmitEvent, HTMLFormElement, ValidityState, DOMRect, ResizeObserver, ResizeObserverEntry, scrollTo, scroll: scrollTo, scrollBy,
 })) Object.defineProperty(window, name, { value, writable: true, configurable: true });
 for (const [name, get] of Object.entries({
   innerWidth: () => view.width, innerHeight: () => view.height, devicePixelRatio: () => 1,
@@ -641,7 +684,9 @@ function mouse({ type, x, y, button = 'none', buttons = 0, clickCount = 0, modif
     for (const e of entered.reverse()) if (!left.includes(e)) fire(e, new MouseEvent('mouseenter', { ...quiet, relatedTarget: old }));
   }
   if (!target) { if (type === 'mouseReleased') pressed = null; return; }
-  const usable = !target.closest('button, input, select, textarea') || !isDisabled(target.closest('button, input, select, textarea'));
+  let control = target;
+  while (control && !/^(button|input|select|textarea)$/.test(control.localName)) control = control.parentElement;
+  const usable = !control || !isDisabled(control);
   const both = (up, name) => { fire(target, new PointerEvent('pointer' + up, pointer)); return !usable || fire(target, new MouseEvent(name, init)); };
   if (type === 'mouseMoved') both('move', 'mousemove');
   else if (type === 'mouseWheel') { if (fire(target, new WheelEvent('wheel', { ...init, deltaX, deltaY }))) scrollBy(deltaX, deltaY); }
@@ -663,12 +708,17 @@ function mouse({ type, x, y, button = 'none', buttons = 0, clickCount = 0, modif
     if (clickCount === 2 && shared.isConnected) fire(shared, new MouseEvent('dblclick', init));
   } else throw new Error('unknown mouse event type');
 }
+/** The last modal dialog in document order stands for the top of the top layer. */
+function closeTopDialog() {
+  [...document.querySelectorAll('dialog')].filter(d => d.matches(':modal')).at(-1)?.requestClose();
+}
 function key({ type, key: name = '', code = '', text = '', autoRepeat = false, modifiers: held = 0 }) {
   const at = focused() ?? document.body ?? document.documentElement;
   if (!at) return;
   const init = { ...bubbling, view: window, key: name, code, repeat: autoRepeat, ...modifiers(held) };
   if (type === 'keyUp') { fire(at, new KeyboardEvent('keyup', init)); return; }
   if (type !== 'char' && !fire(at, new KeyboardEvent('keydown', init))) return;
+  if (name === 'Escape') { closeTopDialog(); return; } // The default action of Escape asks the top modal dialog to close.
   if (type === 'rawKeyDown' && !/^(Backspace|Delete|Tab)$/.test(name)) return;
   if (name === 'Backspace') edit('', 'deleteContentBackward', 1, 0);
   else if (name === 'Delete') edit('', 'deleteContentForward', 0, 1);
@@ -781,7 +831,7 @@ const optionFor = (element, wanted) => {
 };
 const choose = (element, option) => { if (element.multiple) option.selected = true; else element.selectedIndex = element.options.indexOf(option); };
 function putText(element, text, more) {
-  if (hasValue(element)) element.value = more ? element.value + text : text;
+  if (hasValue(element)) { element.value = more ? element.value + text : text; userEdited.add(element); }
   else if (isEditable(element)) { if (more) element.append(text); else element.textContent = text; }
   else if (element instanceof HTMLSelectElement && !more) choose(element, optionFor(element, text) ?? refuse(`Option not found: ${text}`));
   else refuse(`${element.localName} is not a form field`);
@@ -924,13 +974,18 @@ function runTimers() {
   const end = Date.now() + TIMER_BUDGET_MS;
   while (Date.now() < end && nextTimer(realTime()));
 }
-return text => {
+dispatch = (text, url) => {
+  if (url !== undefined) bindPage(url);
   const command = JSON.parse(text);
-  if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, requests: [], timer: null });
+  if (command.op === 'events') return JSON.stringify({ value: events(command), waiting: false, version, scrolled, requests: [], timer: null });
+  if (command.op !== 'response') trimConsole();
   // A response continues the command that asked for it, so its result stays in the reply.
   if (command.op !== 'response') { answer = { value: 'null', type: 'undefined', errors: [] }; awaited = null; }
-  for (const side of ['width', 'height']) if (command[side] > 0) view[side] = command[side];
-  mediaChanged();
+  let resized = false;
+  for (const side of ['width', 'height']) {
+    if (command[side] > 0 && command[side] !== view[side]) { view[side] = command[side]; resized = true; }
+  }
+  if (resized) mediaChanged();
   clock = Math.max(clock, realTime());
   try {
     if (!commands[command.op]) throw new Error('unknown command');
@@ -951,7 +1006,7 @@ return text => {
   const { finish, value: result, ...rest } = answer;
   const value = finish ? finish() : result;
   if (finish) Object.assign(rest, { type: 'object', text: undefined }); // The text is in the value.
-  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, version, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next, news: news() });
+  const reply = JSON.stringify({ ...rest, waiting: awaited !== null, version, scrolled, requests: outgoing.splice(0), loaded: stage === 'loaded', timer: next, news: news() });
   return `{"value":${value},${reply.slice(1)}`;
 };
 }

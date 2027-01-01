@@ -1,18 +1,31 @@
 // Web APIs for trusted pages, written for Ichor. Blood owns the page: `dom` performs every
 // read and change, and a node here is only an index into Blood's list.
-// The last function runs the page and returns the result as a string.
-(function (dom, runScript, microtasks, onReject, pageUrl, expression) {
+// The static build snapshots the Web APIs before the returned function binds a page.
+(function () {
 'use strict';
+let dom, runScript, microtasks, cloneValue, cryptoBytes, pageUrl, born;
+const pageInitializers = [];
 const NONE = 0xffffffff;
 const VIRTUAL_MS = 5000; // Timers due later than this after load do not run.
 const wrappers = []; // By index.
 const started = new Set(); // Scripts that ran, or that innerHTML created and so never run.
 const CHANGES = { __proto__: null, insert: true, remove: true, setText: true, setData: true, setAttr: true, removeAttr: true };
 let version = 0; // Counts changes to the page.
+let anyListeners = false, hasOnAttr = false, hasScript = true, hasAutofocus = true;
+let record = null; // live/observers.js sets this while a page observes changes.
+let onChange = null; // range.js moves live ranges: returns what to do once the change worked.
 const call = (op, a = 0, b = 0, c = NONE, s = '', t = '') => {
-  if (CHANGES[op]) version++;
+  let done = null;
+  if (op === 'setAttr' && /^on/i.test(s)) anyListeners = true;
+  else if (op === 'parse') anyListeners = true;
+  if (CHANGES[op]) {
+    version++;
+    done = onChange?.(op, a, b, c);
+  }
   try {
-    return dom(op, a, b, c, s, t);
+    const result = record && CHANGES[op] ? record(op, a, b, c, s, t) : dom(op, a, b, c, s, t);
+    done?.();
+    return result;
   } catch (e) {
     const [, name, message] = /^(\w+Error): ([^]*)$/.exec(e?.message) ?? [];
     throw name ? new DOMException(message, name) : e;
@@ -45,11 +58,12 @@ function describe(error) {
   try { return `${error}`; } catch { return 'an error with no text form'; }
 }
 let onerrorHandler = null;
+let documentUrl = 'about:blank'; // live/navigation.js changes it.
 
 const rejected = new Map();
-onReject((promise, handled, reason) => {
+const rejectedPromise = (promise, handled, reason) => {
   if (handled) rejected.delete(promise); else rejected.set(promise, reason);
-});
+};
 function settle() {
   microtasks();
   while (rejected.size) {
@@ -65,6 +79,8 @@ function settle() {
   }
 }
 
+// Events now inside a passive listener, where preventDefault has no effect.
+const passiveEvents = new WeakSet();
 class Event {
   #type; #bubbles; #cancelable; #composed; #prevented = false;
   target = null; currentTarget = null; eventPhase = 0; isTrusted = false; timeStamp = clock;
@@ -84,7 +100,7 @@ class Event {
     return (paths.get(this) ?? []).filter(n => shadowsAround(n).every(s => near.includes(s) || !closed.has(s)));
   }
   get defaultPrevented() { return this.#prevented; }
-  preventDefault() { if (this.#cancelable) this.#prevented = true; }
+  preventDefault() { if (this.#cancelable && !passiveEvents.has(this)) this.#prevented = true; }
   stopPropagation() { this.cancelBubble = true; }
   stopImmediatePropagation() { this.cancelBubble = this.stopped = true; }
 }
@@ -100,24 +116,49 @@ class ErrorEvent extends Event {
 const USER_INPUT = /^(blur|focus(in|out)?|(dbl|aux)?click|contextmenu|(mouse|pointer)(down|up|move|over|out)|wheel|key(down|up|press)|(before)?input)$/;
 const paths = new WeakMap(); // The path of each event being dispatched.
 const listeners = new WeakMap();
+const abortSignals = new WeakMap();
 class EventTarget {
   addEventListener(type, callback, options) {
     if (!callback) return;
     const o = typeof options === 'object' && options ? options : { capture: options };
-    const capture = !!o.capture;
+    const capture = !!o.capture, signal = o.signal;
+    const data = abortSignals.get(signal);
+    if (signal !== undefined && !data) throw new TypeError('expected an AbortSignal');
+    if (data && data.reason !== undefined) return;
     if (!listeners.has(this)) listeners.set(this, []);
     const list = listeners.get(this);
     if (list.some(l => l.type === `${type}` && l.callback === callback && l.capture === capture)) return;
-    list.push({ type: `${type}`, callback, capture, once: !!o.once });
+    anyListeners = true;
+    // Wheel listeners on the window, document or body are passive unless a listener asks otherwise.
+    const rootWheel = `${type}` === 'wheel' && (this === window || this === document || this === document.documentElement || this === document.body);
+    const passive = o.passive === undefined ? rootWheel : !!o.passive;
+    const listener = { type: `${type}`, callback, capture, once: !!o.once, passive };
+    list.push(listener);
+    if (data) {
+      const remove = () => EventTarget.prototype.removeEventListener.call(this, listener.type, callback, capture);
+      data.steps.add(remove);
+      listener.cleanup = () => data.steps.delete(remove);
+    }
   }
   removeEventListener(type, callback, options) {
     const capture = !!(typeof options === 'object' && options ? options.capture : options);
     const list = listeners.get(this) ?? [];
     const at = list.findIndex(l => l.type === `${type}` && l.callback === callback && l.capture === capture);
-    if (at >= 0) list.splice(at, 1)[0].removed = true;
+    if (at >= 0) {
+      const [listener] = list.splice(at, 1);
+      listener.removed = true;
+      listener.cleanup?.();
+    }
   }
   dispatchEvent(event) {
     if (!(event instanceof Event)) throw new TypeError('dispatchEvent needs an Event');
+    if (!anyListeners && !hasOnAttr && (this instanceof Node || (this === window && typeof window['on' + event.type] !== 'function'))) {
+      event.target = this;
+      event.currentTarget = null;
+      event.eventPhase = 0;
+      event.cancelBubble = event.stopped = false;
+      return !event.defaultPrevented;
+    }
     const path = [this], related = event.relatedTarget;
     if (this instanceof Node) {
       const { composed } = event;
@@ -164,6 +205,7 @@ class EventTarget {
   }
 }
 function inlineHandler(target, type) {
+  if (type === 'abort' && abortSignals.has(target)) return null; // Registered in listener order by onabort.
   // window.onerror takes other arguments, so report() calls it.
   if (target === window && type === 'error') return null;
   const own = target['on' + type];
@@ -203,6 +245,7 @@ const defineHandlers = Type => {
         return handler;
       },
       set(value) {
+        if (typeof value === 'function') anyListeners = true;
         if (!handlers.has(this)) handlers.set(this, new Map());
         handlers.get(this).set(name, typeof value === 'function' ? value : null);
       },
@@ -221,7 +264,12 @@ function notify(target, event, capture) {
     if (event.stopped) return;
     if (l.removed || l.type !== event.type || l.capture !== capture) continue;
     if (l.once) target.removeEventListener(l.type, l.callback, l.capture);
-    attempt(() => typeof l.callback === 'function' ? l.callback.call(target, event) : l.callback.handleEvent(event));
+    if (l.passive) passiveEvents.add(event);
+    try {
+      attempt(() => typeof l.callback === 'function' ? l.callback.call(target, event) : l.callback.handleEvent(event));
+    } finally {
+      if (l.passive) passiveEvents.delete(event);
+    }
   }
 }
 
@@ -320,25 +368,27 @@ const besideOf = (id, step) => elementFrom(call(step, id), step);
 const childrenOf = id => { const found = call('children', id); return found === '' ? [] : found.split(' ').map(Number); };
 const childElementsOf = id => childrenOf(id).filter(tagOf);
 const need = node => { if (!(node instanceof Node)) throw new TypeError('argument is not a Node'); return idOf(node); };
-/** Indexes of the elements under `id` with this tag, and with this class unless it is ''. An array
-    given as `parents` receives the index of each one's parent, as text, for comparing only. */
-const idsIn = (id, tag = '*', name = '', parents = null) => {
-  const found = withText(parents ? 'placed' : 'elements', id, tag, name);
-  if (found === '') return [];
+/** Visit the matching elements in tree order until visit returns true. With placement,
+    Blood prefixes each run of siblings with their parent's index. */
+const visitElements = (id, tag, name, placed, visit) => {
+  const found = withText(placed ? 'placed' : 'elements', id, tag, name);
+  if (found === '') return;
   const parts = found.split(' ');
-  const ids = [];
   const plain = tag !== '*' && PLAIN_TAG.test(tag);
-  let parent;
   for (let i = 0; i < parts.length;) {
-    if (parents && parts[i][0] === ':') parent = parts[i++];
+    const newParent = placed && parts[i][0] === ':';
+    if (newParent) i++;
     const n = +parts[i++];
-    ids.push(n);
     if (tag === '*') {
       const name = parts[i++];
       types[n] ??= name;
     } else if (plain) types[n] = tag;
-    if (parents) parents.push(parent);
+    if (visit(n, newParent)) break;
   }
+};
+const idsIn = (id, tag = '*', name = '') => {
+  const ids = [];
+  visitElements(id, tag, name, false, n => { ids.push(n); });
   return ids;
 };
 /** The first of idsIn(id, tag, name), or null. */
@@ -358,6 +408,8 @@ const elementsIn = (id, tag) => idsIn(id, tag).map(wrap);
 const hosts = new Map(); // The host's index for each shadow root's index.
 const shadows = new Map(); // The ShadowRoot for each host's index.
 const closed = new Set(); // Indexes of closed shadow roots.
+let custom = null; // Installed by live/elements.js when the page defines its first custom element.
+const templateContents = new Set();
 const hostOf = root => root instanceof Node && hosts.has(idOf(root)) ? wrap(hosts.get(idOf(root))) : null;
 /** Indexes of the shadow roots around a node, from the inside out. */
 const shadowsAround = node => {
@@ -413,7 +465,10 @@ class Node extends EventTarget {
   get textContent() { return this === document ? null : call('textContent', this.#id); }
   set textContent(value) {
     if (this === document) return;
-    withText('setText', this.#id, value ?? '');
+    const text = `${value ?? ''}`;
+    const removed = custom?.move(this.#id, null, true);
+    withText('setText', this.#id, text);
+    removed?.();
   }
   getRootNode(options) { return wrap(options?.composed ? topOf(this.#id) : call('root', this.#id)); }
   hasChildNodes() { return this.firstChild !== null; }
@@ -426,7 +481,9 @@ class Node extends EventTarget {
       const host = wrap(hosts.get(root));
       if (inserted.some(n => n.contains(host))) throw new DOMException('a node cannot contain itself', 'HierarchyRequestError');
     }
+    const moved = custom?.move(id, this.#id);
     const scripts = call('insert', this.#id, id, before == null ? NONE : need(before));
+    moved?.();
     if (inserted) inserted.forEach(runInserted);
     else if (tagOf(id) === 'script') runInserted(node);
     else if (scripts !== null) scripts.split(' ').map(n => wrap(+n)).forEach(startScript);
@@ -435,7 +492,9 @@ class Node extends EventTarget {
   appendChild(node) { return this.insertBefore(node, null); }
   removeChild(node) {
     if (need(node) === null || node.parentNode !== this) throw new DOMException('not a child of this node', 'NotFoundError');
+    const removed = custom?.move(idOf(node), null);
     call('remove', idOf(node));
+    removed?.();
     return node;
   }
   replaceChild(node, old) {
@@ -465,21 +524,16 @@ class Node extends EventTarget {
         if (root?.clonable) attach(id, root).append(...root.childNodes.map(n => n.cloneNode(true)));
       });
     }
+    if (custom && !templateContents.has(topOf(this.#id))) custom.upgradeTree(made);
     return copy;
-  }
-  normalize() {
-    for (let n = this.firstChild, next; n; n = next) {
-      next = n.nextSibling;
-      if (!(n instanceof Text)) n.normalize();
-      else if (n.data === '') n.remove();
-      else while (next instanceof Text) { n.data += next.data; next.remove(); next = n.nextSibling; }
-    }
   }
   append(...nodes) { this.insertBefore(gather(nodes), null); }
   prepend(...nodes) { this.insertBefore(gather(nodes), this.firstChild); }
   replaceChildren(...nodes) {
     const added = gather(nodes);
+    const removed = custom?.move(this.#id, null, true);
     call('setText', this.#id); // Removes every child.
+    removed?.();
     this.insertBefore(added, null);
   }
   get children() { return listOf(childElementsOf(this.#id).map(wrap)); }
@@ -487,15 +541,22 @@ class Node extends EventTarget {
   get firstElementChild() { return wrap(elementFrom(call('first', this.#id), 'next')); }
   get lastElementChild() { return wrap(elementFrom(call('last', this.#id), 'prev')); }
   querySelector(selector) {
-    const list = parseSelector(selector);
-    const { tag, name, tests, id } = list[0][0];
-    if (list.length === 1 && list[0].length === 1) { // Blood can answer these alone.
-      if (id !== null) return wrap(withText('byId', this.#id, id));
-      if (tests.length === 0) return wrap(firstIn(this.#id, tag ?? '*', name));
+    if (typeof selector === 'string' && /^#[A-Za-z_][A-Za-z0-9_-]*$/.test(selector)) {
+      return wrap(withText('byId', this.#id, selector.slice(1)));
     }
-    return select(this, selector, true)[0] ?? null;
+    const list = parseSelector(selector);
+    if (list.length === 1) {
+      const steps = list[0], { tag, name, tests, id } = steps.at(-1);
+      if (steps.length === 1 && id !== null) return wrap(withText('byId', this.#id, id));
+      // Check the first candidate before asking Blood for the whole subtree.
+      const first = firstIn(this.#id, tag ?? '*', name);
+      if (first === null || (steps.length === 1 && !tests.length)) return wrap(first);
+      siblings.clear();
+      if (matchesFrom(first, steps, steps.length - 1, null, true)) return wrap(first);
+    }
+    return select(this, list, true)[0] ?? null;
   }
-  querySelectorAll(selector) { return select(this, selector, false); }
+  querySelectorAll(selector) { return select(this, parseSelector(selector), false); }
   getElementsByTagName(tag) { return listOf(elementsIn(this.#id, lower(tag))); }
   getElementsByTagNameNS(space, name) {
     space = space === '' ? null : space;
@@ -516,6 +577,7 @@ class Node extends EventTarget {
   replaceWith(...nodes) {
     const parent = this.parentNode;
     if (!parent) return;
+    if (!custom && !nodes.includes(this)) { parent.replaceChild(gather(nodes), this); return; }
     const mark = wrap(withText('comment', 0, ''));
     parent.replaceChild(mark, this);
     parent.replaceChild(gather(nodes), mark);
@@ -529,7 +591,11 @@ class Node extends EventTarget {
 const gather = nodes => {
   if (nodes.length === 1) return nodes[0] instanceof Node ? nodes[0] : document.createTextNode(nodes[0]);
   const fragment = document.createDocumentFragment();
-  for (const n of nodes) call('insert', idOf(fragment), movable(n instanceof Node ? n : document.createTextNode(n)));
+  for (const n of nodes) {
+    const node = n instanceof Node ? n : document.createTextNode(n);
+    if (custom) fragment.appendChild(node);
+    else call('insert', idOf(fragment), movable(node));
+  }
   return fragment;
 };
 const words = s => `${s}`.split(/[\t\n\f\r ]+/).filter(Boolean);
@@ -581,15 +647,17 @@ class ShadowRoot extends DocumentFragment {
   cloneNode() { throw new DOMException('a shadow root cannot be cloned', 'NotSupportedError'); }
 }
 // The elements that may have a shadow root: these, and any with a valid custom element name.
-const HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span|[a-z][^\sA-Z/>]*-[^\sA-Z/>]*)$/;
+const HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
 const NOT_CUSTOM = /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/;
+const CUSTOM_NAME = /^[a-z][-.0-9_a-z\u00b7\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u037d\u037f-\u1fff\u200c-\u200d\u203f-\u2040\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\u{10000}-\u{effff}]*$/u;
+const customName = name => name.includes('-') && CUSTOM_NAME.test(name) && !NOT_CUSTOM.test(name);
 /** Gives the element `host` a shadow root. `init` may be another ShadowRoot. */
 function attach(host, init) {
   const { clonable, delegatesFocus, mode, serializable, slotAssignment = 'named' } = init ?? {};
   const settings = { clonable: !!clonable, delegatesFocus: !!delegatesFocus, mode: `${mode}`, serializable: !!serializable, slotAssignment: `${slotAssignment}` };
   if (!/^(open|closed)$/.test(settings.mode)) throw new TypeError("mode must be 'open' or 'closed'");
   if (!/^(named|manual)$/.test(settings.slotAssignment)) throw new TypeError("slotAssignment must be 'named' or 'manual'");
-  if (!HOST.test(tagOf(host)) || NOT_CUSTOM.test(tagOf(host))) throw new DOMException('this element cannot have a shadow root', 'NotSupportedError');
+  if (!HOST.test(tagOf(host)) && !customName(tagOf(host))) throw new DOMException('this element cannot have a shadow root', 'NotSupportedError');
   if (shadows.has(host)) throw new DOMException('this element already has a shadow root', 'NotSupportedError');
   const id = call('fragment');
   const root = new ShadowRoot(KEY, id, settings);
@@ -600,9 +668,49 @@ function attach(host, init) {
   return root;
 }
 
-class DOMTokenList {
-  #element;
-  constructor(element) { this.#element = element; }
+// Index access for DOMTokenList. The base constructor returns the proxy, so the subclass's private
+// fields live on the object that receives method calls.
+class IndexedTokens {
+  constructor(read) {
+    const index = k => typeof k === 'string' && k.length <= 10 && String(k >>> 0) === k && +k < NONE;
+    const present = k => index(k) && +k < read().length;
+    return new Proxy(this, {
+      get(target, k, receiver) {
+        if (index(k)) {
+          const tokens = read();
+          if (+k < tokens.length) return tokens[k];
+        }
+        return Reflect.get(target, k, receiver);
+      },
+      has: (target, k) => present(k) || Reflect.has(target, k),
+      ownKeys: target => Object.keys(read()).concat(Reflect.ownKeys(target)),
+      getOwnPropertyDescriptor(target, k) {
+        if (!present(k)) return Reflect.getOwnPropertyDescriptor(target, k);
+        return { value: read()[k], enumerable: true, configurable: true, writable: false };
+      },
+      set: (target, k, v, receiver) => !index(k) && Reflect.set(target, k, v, receiver),
+      defineProperty: (target, k, d) => !index(k) && Reflect.defineProperty(target, k, d),
+      deleteProperty: (target, k) => !present(k) && Reflect.deleteProperty(target, k),
+      preventExtensions: () => false
+    });
+  }
+}
+
+class DOMTokenList extends IndexedTokens {
+  #element; #raw; #items;
+  constructor(element) {
+    super(() => this.#tokens);
+    this.#element = element;
+  }
+  // The ordered set of tokens, rebuilt only when the class attribute text changes.
+  get #tokens() {
+    const text = this.#text;
+    if (text !== this.#raw) {
+      this.#items = [...new Set(words(text))];
+      this.#raw = text;
+    }
+    return this.#items;
+  }
   // Not through className, which is an object on SVG elements.
   get #text() { return attrOf(idOf(this.#element), 'class') ?? ''; }
   set #text(value) { this.#element.setAttribute('class', value); }
@@ -615,10 +723,14 @@ class DOMTokenList {
   #check(names) {
     for (const n of names) if (!/^[^\t\n\f\r ]+$/.test(n)) throw new DOMException('invalid token', 'InvalidCharacterError');
   }
-  get length() { return new Set(words(this.#text)).size; }
+  get length() { return this.#tokens.length; }
   get value() { return this.#text; }
   set value(v) { this.#text = v; }
-  item(i) { return [...this][i] ?? null; }
+  item(i) {
+    if (!arguments.length) throw new TypeError('item requires an index');
+    const n = i >>> 0, tokens = this.#tokens;
+    return n < tokens.length ? tokens[n] : null;
+  }
   contains(name) { return hasWord(attrOf(idOf(this.#element), 'class') ?? '', `${name}`); }
   add(...names) { this.#check(names); this.#edit(l => names.forEach(n => l.add(`${n}`))); }
   remove(...names) { this.#check(names); if (this.#element.hasAttribute('class')) this.#edit(l => names.forEach(n => l.delete(`${n}`))); }
@@ -635,9 +747,12 @@ class DOMTokenList {
     this.#text = [...new Set(words(this.#text).map(n => n === `${old}` ? `${name}` : n))].join(' ');
     return true;
   }
-  forEach(f) { [...this].forEach(f); }
   toString() { return this.value; }
-  [Symbol.iterator]() { return new Set(words(this.#text)).values(); }
+}
+// Array iteration reads the live length and indexed properties at each step, so a callback that
+// edits the class attribute is seen by the rest of the walk, as in a browser.
+for (const key of ['keys', 'values', 'entries', 'forEach', Symbol.iterator]) {
+  Object.defineProperty(DOMTokenList.prototype, key, { value: Array.prototype[key], configurable: true, writable: true });
 }
 
 // Inline styles only. Declarations are kept as written, there is no cascade or validation.
@@ -704,6 +819,7 @@ const parseInto = (element, html) => {
     outer.replaceWith(...outer.childNodes);
   } else fragment = wrap(withText('parse', 0, html));
   elementsIn(idOf(fragment), 'script').forEach(s => started.add(idOf(s)));
+  if (custom && !(element instanceof HTMLTemplateElement) && !element.isConnected) custom.upgradeTree(idOf(fragment));
   return fragment;
 };
 // Pages use few different names, so each is checked and changed to lowercase once.
@@ -738,26 +854,33 @@ class Element extends Node {
   get namespaceURI() { return this.#space; }
   getAttribute(name) { return attrOf(idOf(this), lower(name)); }
   setAttribute(name, value) {
+    this.#setAttribute(name, value);
+  }
+  #setAttribute(name, value, space) {
     name = attributeName(`${name}`);
     value = `${value}`; // This can run page code, so it comes before the cached class is dropped.
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
+    const changed = custom?.attribute(this, name, space ?? attributeSpace(this, name));
+    if (space != null) (this.#spaces ??= new Map()).set(name, space);
     call('setAttr', idOf(this), 0, NONE, name, value);
+    changed?.(value);
   }
   removeAttribute(name) {
     name = lower(name);
     if (name === 'class') classes[idOf(this)] = undefined;
     if (name.startsWith('on')) { handlers.get(this)?.delete(name); compiled.get(this)?.delete(name); }
-    this.#spaces?.delete(name);
+    const changed = custom?.attribute(this, name, attributeSpace(this, name));
     call('removeAttr', idOf(this), 0, NONE, name);
+    this.#spaces?.delete(name);
+    changed?.(null);
   }
   setAttributeNS(space, name, value) {
     [space, name] = checkName(space, name);
     const local = name.slice(name.indexOf(':') + 1);
     // One attribute per namespace and local name. The first prefix stays.
     name = this.#named(space, local) ?? lower(name);
-    this.setAttribute(name, value);
-    if (space !== null) (this.#spaces ??= new Map()).set(name, space);
+    this.#setAttribute(name, value, space);
   }
   /** The stored name of the attribute with this namespace and local name, or undefined. */
   #named(space, local) {
@@ -820,6 +943,11 @@ class Element extends Node {
   click() { this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true, composed: true })); }
 }
 class HTMLElement extends Element {
+  constructor(key, id) {
+    if (key === KEY) super(key, id);
+    else if (custom) return custom.construct(new.target);
+    else throw new TypeError('Illegal constructor');
+  }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
 }
@@ -867,12 +995,13 @@ const reflectType = (Type, names, fallback) => reflect(Type, ['type'], e => {
 }, setText);
 
 // As in browsers, a value or checked state set by a script does not change the HTML.
+const userEdited = new WeakSet();
 let inputChecked, optionSelected; // For :checked, whatever a page does to the properties.
 class HTMLInputElement extends HTMLElement {
   #value = null; #checked = null;
   static { inputChecked = e => e.#checked ?? e.hasAttribute('checked'); }
   get value() { return this.#value ?? this.getAttribute('value') ?? (/^(checkbox|radio)$/i.test(this.type) ? 'on' : ''); }
-  set value(v) { this.#value = `${v ?? ''}`; }
+  set value(v) { this.#value = `${v ?? ''}`; userEdited.delete(this); }
   get defaultValue() { return asText(this, 'value'); }
   set defaultValue(v) { this.setAttribute('value', v); }
   get checked() { return inputChecked(this); }
@@ -884,7 +1013,7 @@ class HTMLTextAreaElement extends HTMLElement {
   #value = null;
   get type() { return 'textarea'; }
   get value() { return this.#value ?? this.textContent; }
-  set value(v) { this.#value = `${v ?? ''}`; }
+  set value(v) { this.#value = `${v ?? ''}`; userEdited.delete(this); }
 }
 class HTMLOptionElement extends HTMLElement {
   #selected = null;
@@ -912,7 +1041,11 @@ class HTMLButtonElement extends HTMLElement {
 }
 reflectType(HTMLButtonElement, ['submit', 'reset', 'button'], 'submit');
 class HTMLTemplateElement extends HTMLElement {
-  get content() { return wrap(call('content', idOf(this))); }
+  get content() {
+    const id = call('content', idOf(this));
+    templateContents.add(id);
+    return wrap(id);
+  }
 }
 class HTMLScriptElement extends HTMLElement {
   get text() { return this.textContent; }
@@ -944,7 +1077,7 @@ class Document extends Node {
     if (!title) this.head?.append(title = this.createElement('title'));
     if (title) title.textContent = value;
   }
-  get URL() { return pageUrl || 'about:blank'; }
+  get URL() { return documentUrl; }
   get documentURI() { return this.URL; }
   get baseURI() {
     const href = elementsIn(0, 'base').map(e => e.getAttribute('href')).find(h => h !== null);
@@ -975,26 +1108,68 @@ class Document extends Node {
     const given = tag;
     if (!/^[A-Za-z][^\s/>\0]*$/.test(tag)) throw new DOMException('invalid tag name', 'InvalidCharacterError');
     tag = lower(tag);
-    if (PLAIN_TAG.test(tag) && plainTags.size < 1000) plainTags.set(given, { name: tag, Type: ELEMENTS[tag] ?? HTMLElement });
+    if (tag.includes('-')) {
+      const node = custom?.create(tag);
+      if (node) return node;
+    } else if (PLAIN_TAG.test(tag) && plainTags.size < 1000) plainTags.set(given, { name: tag, Type: ELEMENTS[tag] ?? HTMLElement });
     return makeElement(learnTag(withText('element', 0, tag), tag), HTML, tag);
   }
   createElementNS(space, name) {
     [space, name] = checkName(space, name);
     if (space !== HTML) foreign = true;
+    else if (custom) {
+      const node = custom.create(name);
+      if (node) return node;
+    }
     const tag = lower(name);
     return makeElement(learnTag(withText('element', 0, tag), tag), space, name);
   }
   createTextNode(text) { return makeNode(withText('text', 0, text), 3, Text); }
   createComment(text) { return makeNode(withText('comment', 0, text), 8, Comment); }
   createDocumentFragment() { return makeNode(call('fragment'), 11, DocumentFragment); }
-  importNode(node, deep) { return node.cloneNode(deep); }
+  importNode(node, deep) {
+    const copy = node.cloneNode(deep);
+    if (custom && templateContents.has(topOf(idOf(node)))) custom.upgradeTree(idOf(copy));
+    return copy;
+  }
   createEvent() { throw new DOMException('use the Event constructor', 'NotSupportedError'); }
 }
 
 // Selectors: type, *, id, class, attribute, the pseudo-classes below and all four combinators.
 const NAME = String.raw`(?:[-\w\u0080-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\[^])+`;
-const TOKEN = new RegExp(String.raw`([#.]?)(${NAME})|(\*)|\[\s*(${NAME})\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|(${NAME}))\s*([iIsS])?\s*)?\]|:(${NAME})(\()?`, 'y');
-const plain = s => s.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([^]))/g, (_, hex, c) => hex ? String.fromCodePoint(parseInt(hex, 16) || 0xfffd) : c);
+const TOKEN = new RegExp(String.raw`([#.]?)(${NAME})|(\*)|\[\s*(${NAME})\s*(?:([~|^$*]?=)\s*(?:"((?:[^"\\]|\\[^])*)"|'((?:[^'\\]|\\[^])*)'|(${NAME}))\s*([iIsS])?\s*)?\]|:(${NAME})(\()?`, 'y');
+// Decodes CSS escapes. Hex past U+10FFFF, NUL and surrogates become U+FFFD, as CSS specifies.
+const plain = s => s.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([^]))/g, (_, hex, c) => {
+  if (!hex) return c;
+  const n = parseInt(hex, 16);
+  return String.fromCodePoint(!n || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) ? 0xfffd : n);
+});
+// CSS.escape: the CSSOM algorithm. Its output parses back to the same text through plain().
+const CSS = {
+  [Symbol.toStringTag]: 'CSS',
+  escape(value) {
+    if (!arguments.length) throw new TypeError('CSS.escape requires a string');
+    const s = `${value}`;
+    if (s === '-') return '\\-';
+    return s.replace(/^[0-9]|(?<=^-)[0-9]|[^\w\u0080-\uffff-]/g, c => {
+      const n = c.charCodeAt(0);
+      if (!n) return '\ufffd';
+      if (n < 32 || n === 127 || (n >= 48 && n <= 57)) return `\\${n.toString(16)} `;
+      return `\\${c}`;
+    });
+  },
+};
+// Removes surrounding white space, except a trailing space that an odd run of backslashes escapes.
+const trimSelector = s => {
+  let end = s.length;
+  while (end > 0 && /\s/.test(s[end - 1])) {
+    let slashes = 0;
+    for (let i = end - 2; i >= 0 && s[i] === '\\'; i--) slashes++;
+    if (slashes % 2) break;
+    end--;
+  }
+  return s.slice(0, end).trimStart();
+};
 const nth = formula => {
   const m = /^\s*(?:(even)|(odd)|([+-]?\d*)n\s*(?:([+-])\s*(\d+))?|([+-]?\d+))\s*$/i.exec(formula);
   if (!m) return null;
@@ -1064,7 +1239,7 @@ function parseSelector(source, relative = false) {
   const cacheKey = relative + source;
   if (selectors.has(cacheKey)) return selectors.get(cacheKey);
   const bad = () => { throw new DOMException(`'${source}' is not a valid selector`, 'SyntaxError'); };
-  const text = source.trim();
+  const text = trimSelector(source);
   const list = [];
   let steps = [], at = 0, link = relative ? ' ' : null;
   const lead = /[>+~]\s*/y;
@@ -1093,12 +1268,13 @@ function parseSelector(source, relative = false) {
         if (!step.name && CAN_ASK.test(c)) step.name = c;
         else step.tests.push(e => hasWord(attrOf(e, 'class') ?? '', c));
       }
-      else if (attr) step.tests.push(attributeTest(lower(plain(attr)), op, dq ?? sq ?? (bare && plain(bare)), flag));
+      else if (attr) step.tests.push(attributeTest(lower(plain(attr)), op, plain(dq ?? sq ?? bare ?? ''), flag));
       else if (open) {
         const start = at;
         let depth = 1, quote = '';
         for (; at < text.length && depth; at++) {
           const c = text[at];
+          if (c === '\\') { at++; continue; }
           if (quote) { if (c === quote) quote = ''; }
           else if (c === '"' || c === "'") quote = c;
           else if (c === '(') depth++;
@@ -1143,37 +1319,32 @@ function matchesAny(id, list, scope = null) {
   for (const steps of list) if (matchesFrom(id, steps, steps.length - 1, scope)) return true;
   return false;
 }
-function select(root, selector, first) {
-  const list = parseSelector(selector);
+function select(root, list, first) {
   siblings.clear();
   const found = new NodeList();
-  const last = list[0].at(-1);
   // Only elements with the last step's tag and class can match, so ask Blood for just those.
   const one = list.length === 1 ? list[0] : null;
-  // idsIn already checked the last tag and class. For child and descendant
+  const last = one?.at(-1);
+  const simple = one?.length === 1 && !last.tests.length;
+  // Blood already checked the last tag and class. For child and descendant
   // selectors the remaining answer is identical for siblings in this query.
   const byParent = one && !last.tests.length && (last.link === ' ' || last.link === '>');
-  const parents = byParent ? [] : null;
-  const ids = one ? idsIn(idOf(root), last.tag ?? '*', last.name, parents) : idsIn(idOf(root));
-  let previous, matches;
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
+  let matches;
+  visitElements(idOf(root), last?.tag ?? '*', last?.name ?? '', byParent, (id, newParent) => {
     if (byParent) {
-      const parent = parents[i];
-      if (parent !== previous) {
-        previous = parent;
-        matches = matchesFrom(id, one, one.length - 1, null, true);
-      }
-      if (!matches) continue;
-    } else if (!(one ? matchesFrom(id, one, one.length - 1, null, true) : matchesAny(id, list))) continue;
+      if (newParent) matches = matchesFrom(id, one, one.length - 1, null, true);
+    } else if (!one) matches = matchesAny(id, list);
+    else matches = simple || matchesFrom(id, one, one.length - 1, null, true);
+    if (!matches) return false;
     found[found.length] = wrappers[id] ?? wrap(id);
-    if (first) break;
-  }
+    return first;
+  });
   return found;
 }
 
-// Inline classic scripts run. External and module scripts get an error event instead,
-// because a trusted page loads nothing over the network.
+// Only persistent sessions have a resource loader and module bindings.
+const isModule = element => element instanceof HTMLScriptElement && lower(element.type.trim()) === 'module';
+let loadModule = null;
 const CLASSIC = /^\s*(|(?:text|application)\/(?:x-)?(?:java|ecma)script)\s*$/i;
 let scriptNumber = 0;
 let loadScript = null; // How live/session.js loads an external script. Without it none are loaded.
@@ -1183,6 +1354,11 @@ function startScript(element) {
   if (!(element instanceof HTMLScriptElement || element instanceof SVGScriptElement)) return;
   if (started.has(id) || !element.isConnected) return;
   const type = element.getAttribute('type') ?? '';
+  if (loadModule && isModule(element)) {
+    started.add(id);
+    loadModule(element);
+    return;
+  }
   if (loadScript && element instanceof HTMLScriptElement && element.hasAttribute('src') && CLASSIC.test(type)) {
     started.add(id);
     loadScript(element);
@@ -1240,23 +1416,27 @@ function nextTimer(limit) {
 
 defineHandlers(Document);
 const window = globalThis;
-const document = wrap(0);
-foreign = firstIn(0, 'svg', '') !== null || firstIn(0, 'math', '') !== null;
-const [, protocol = '', authority = '', pathname = '', search = '', hash = ''] =
-  /^([^:/?#]+:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(document.URL) ?? [];
-const host = authority.replace(/^.*@/, '');
-const [, hostname = '', port = ''] = /^(.*?)(?::(\d*))?$/.exec(host) ?? [];
-const location = Object.freeze({
-  href: document.URL, protocol, host, hostname, port, pathname, search, hash,
-  origin: host ? `${protocol}//${host}` : 'null', toString() { return this.href; },
-});
+const document = makeNode(0, 9, Document);
+const urlParts = () => {
+  const [, protocol = '', authority = '', pathname = '', search = '', hash = ''] =
+    /^([^:/?#]+:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(documentUrl) ?? [];
+  const host = authority.replace(/^.*@/, '');
+  const [, hostname = '', port = ''] = /^(.*?)(?::(\d*))?$/.exec(host) ?? [];
+  return { href: documentUrl, protocol, host, hostname, port, pathname, search, hash,
+    origin: host ? `${protocol}//${host}` : 'null' };
+};
+const location = { toString() { return this.href; } };
+for (const name of Object.keys(urlParts())) {
+  Object.defineProperty(location, name, { get: () => urlParts()[name], enumerable: true });
+}
+Object.freeze(location);
 const silent = () => {};
 const globals = {
-  window, self: window, top: window, parent: window, frames: window, document, location,
+  window, self: window, top: window, parent: window, frames: window, document, location, CSS,
   navigator: Object.freeze({ userAgent: 'ichor/0.1.0', language: 'en-US', languages: Object.freeze(['en-US']), onLine: false }),
   console: Object.fromEntries(['log', 'info', 'warn', 'error', 'debug', 'trace', 'table', 'dir', 'assert', 'group',
     'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'count'].map(n => [n, silent])),
-  performance: { now: () => clock, timeOrigin: Date.now(), mark: silent, measure: silent },
+  performance: { now: () => clock, timeOrigin: 0, mark: silent, measure: silent },
   setTimeout: (f, delay, ...args) => addTimer(f, delay, args, false),
   setInterval: (f, delay, ...args) => addTimer(f, delay, args, true),
   clearTimeout: id => { timers.delete(id); },
@@ -1293,10 +1473,36 @@ const asResult = value => {
   return JSON.stringify(value) ?? 'null';
 };
 
-// scripts/build-live puts live/session.js here. When there is no expression it returns the function
-// that performs commands, and the code below never runs.
+let savedInstallModules;
+const bindPage = url => {
+  pageUrl = url;
+  documentUrl = url || 'about:blank';
+  born = globals.performance.timeOrigin = Date.now();
+  const flags = call('flags');
+  foreign = !!(flags & 1);
+  hasOnAttr = !!(flags & 2);
+  hasScript = !!(flags & 4);
+  hasAutofocus = !!(flags & 8);
+  for (const init of pageInitializers) init(savedInstallModules);
+};
+
+// The session build supplies the command handler here.
+let dispatch;
 //! live/session.js
 
+return (nativeDom, run, drain, onReject, clone, bytes, url, expression, installModules) => {
+  dom = nativeDom;
+  runScript = run;
+  microtasks = drain;
+  cloneValue = clone;
+  cryptoBytes = bytes;
+  savedInstallModules = installModules;
+  onReject(rejectedPromise);
+  if (url !== '' || !dispatch) bindPage(url);
+  return dispatch ?? evaluate(expression);
+};
+
+function evaluate(expression) {
 for (const script of elementsIn(0, 'script')) {
   startScript(script);
   settle();
@@ -1320,4 +1526,5 @@ if (state === 'pending') throw new Error('the expression returned a promise that
 if (state === 'failed') throw result;
 failFast();
 return asResult(result);
-})
+}
+})()

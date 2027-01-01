@@ -50,6 +50,10 @@ PAGES = {
              "for (const type of ['keydown', 'keypress', 'keyup']) document.addEventListener(type, (e) => log.push([type, e.target.id, e.key, e.code, e.shiftKey, e.repeat]));"
              "get('form').addEventListener('submit', (e) => { e.preventDefault(); log.push('submit ' + get('name').value); });"
              "get('pad').addEventListener('wheel', (e) => log.push(['wheel', e.deltaX, e.deltaY, e.clientX, e.ctrlKey]));</script>",
+    "/wheel": "<body style='margin:0'><div id=field style='width:4000px;height:6000px'></div>"
+              "<script>globalThis.log = []; const field = document.getElementById('field');"
+              "field.addEventListener('wheel', e => log.push([e.clientX, e.clientY, e.pageX, e.pageY, scrollX, scrollY]));</script>",
+    "/resize": "<style>body{margin:0}#box{width:40px;height:20px;padding:3px;border:2px solid}</style><div id=box></div>",
     "/paint": "<body style='margin:0;background:#0000ff'><div id=box style='width:50px;height:40px;background:#ff0000'></div>"
               "<script>const made = document.createElement('div'); made.setAttribute('style', 'width:50px;height:40px;background:#ffff00'); document.body.append(made);</script></body>",
 }
@@ -274,6 +278,25 @@ class SessionTests(SessionCase):
         tab.ok("Page.navigateToHistoryEntry", {"entryId": first})
         self.assertEqual(tab.value("[count, bump()]"), [0, 2])
 
+    def test_navigation_binds_a_fresh_runtime(self):
+        tab = self.tab("/count")
+        seen = set()
+        for path in ("/mark", "/count") * 4:
+            tab.value(f"globalThis.privateData = Document.prototype.token = '{SECRET}'; "
+                      "performance.timeOrigin = -1; document.body.textContent = privateData; 0")
+            start = time.time_ns() // 1_000_000
+            tab.goto(self.site.base + path)
+            self.assertTrue(tab.value("typeof privateData === 'undefined' && !('token' in document) && "
+                                      "document.URL === location.href && document.location === location && "
+                                      "Object.isFrozen(location) && window === globalThis && document.defaultView === window"))
+            self.assertEqual(tab.value("[location.pathname, document.body.firstElementChild.textContent]"),
+                             [path, "ran" if path == "/mark" else "0"])
+            origin, now, seed = tab.value("[performance.timeOrigin, Date.now(), [Math.random(), Math.random()]]")
+            self.assertLessEqual(start, origin)
+            self.assertLessEqual(origin, now)
+            self.assertNotIn(tuple(seed), seen)
+            seen.add(tuple(seed))
+
     def test_tabs_are_separate_and_close_alone(self):
         one, two = self.tab("/count"), self.tab("/count")
         one.value("count = 1")
@@ -334,6 +357,108 @@ class SessionTests(SessionCase):
                 tab.goto(self.site.base + "/mark")
                 self.assertEqual(tab.markup("#mark"), '<p id="mark">ran</p>')
 
+    def test_constraint_submission(self):
+        tab = self.tab("/form")
+        self.assertEqual(tab.value("""(() => {
+            const form = get('form'), a = get('name'), b = get('other');
+            a.type = 'email'; a.value = 'invalid';
+            b.setAttribute('pattern', '[0-9]{2}'); b.value = 'prefix12';
+            form.addEventListener('invalid', e => { log.push([e.target.id, e.cancelable, e.bubbles]); e.preventDefault() }, true);
+            form.addEventListener('submit', e => log.push(e.submitter?.id || 'form'));
+            form.requestSubmit();
+            return log;
+        })()"""), [["name", True, False], ["other", True, False]])
+        self.assertEqual(tab.value("""(() => {
+            log.length = 0;
+            const form = get('form'), a = get('name'), b = get('other'), go = get('go');
+            a.value = 'x@example.org'; b.value = '12';
+            b.setCustomValidity('taken');
+            go.click();
+            go.formNoValidate = true;
+            form.requestSubmit(go);
+            form.noValidate = true;
+            form.requestSubmit();
+            const ok = form.reportValidity();
+            b.setCustomValidity('');
+            form.noValidate = false;
+            form.requestSubmit();
+            return [ok, log];
+        })()"""), [False, ["go click", ["other", True, False], "go", "form", ["other", True, False], "form"]])
+
+    def test_constraint_edits(self):
+        tab = self.tab("/form")
+        tab.value("get('name').setAttribute('minlength', '3'); get('name').focus(); 1")
+        tab.ok("Input.insertText", {"text": "xy"})
+        self.assertEqual(tab.value("get('form').checkValidity()"), False)
+        self.assertTrue(tab.value("get('name').validity.tooShort"))
+        tab.ok("Input.insertText", {"text": "z"})
+        self.assertTrue(tab.value("get('form').checkValidity()"))
+        self.assertTrue(tab.value("get('name').value = 'x'; get('name').checkValidity()"))
+
+    def check_page(self, tab, markup, setup, cases):
+        """Replace the body, run `setup` as globals, then check each expression in order."""
+        tab.value(f"document.body.innerHTML = {json.dumps(markup)}; {setup}; 1")
+        for expression, want in cases:
+            with self.subTest(expression=expression):
+                self.assertEqual(tab.value(expression), want)
+
+    def test_control_validity(self):
+        tab = self.tab("/form")
+        self.check_page(tab, """<form><input type=email multiple required><input type=number min=0.1 max=1 step=0.2>
+            <input type=url><textarea required></textarea><button>send</button></form>""",
+            "var [mail, n, link, note, button] = document.querySelectorAll('input,textarea,button'); var state = mail.validity",
+            [
+            ("[typeof state, typeof mail.setCustomValidity, typeof document.forms[0].checkValidity]",
+             ["object", "function", "function"]),
+            ("[state === mail.validity, state instanceof ValidityState, state.valueMissing, state.valid]", [True, True, True, False]),
+            ("(mail.value = 'ok@example.org, bad', [state.valueMissing, state.typeMismatch, !!mail.validationMessage])", [False, True, True]),
+            ("(mail.value = 'a@b, c@d', [state.valid, mail.validationMessage])", [True, ""]),
+            ("(mail.pattern = '.+@b', state.patternMismatch)", True),
+            ("(mail.pattern = '[', state.valid)", True),
+            ("(n.value = '0.3', n.validity.valid)", True),
+            ("(n.value = '0.4', n.validity.stepMismatch)", True),
+            ("(n.step = 'any', n.validity.valid)", True),
+            ("(n.value = '-1', n.validity.rangeUnderflow)", True),
+            ("(n.value = '2', n.validity.rangeOverflow)", True),
+            ("(link.value = '/relative', link.validity.typeMismatch)", True),
+            ("(link.value = 'https://example.org/', link.checkValidity())", True),
+            ("(note.setCustomValidity('review'), [note.validationMessage, note.validity.customError, note.validity.valueMissing])",
+             ["review", True, True]),
+            ("(note.disabled = true, [note.willValidate, note.validationMessage, note.checkValidity(), note.validity.customError])",
+             [False, "", True, True]),
+            ("(note.disabled = false, note.setCustomValidity(''), note.value = 'ok', note.reportValidity())", True),
+            ("(button.setCustomValidity('wait'), [button.checkValidity(), button.validity.customError])", [False, True]),
+            ("(button.type = 'button', [button.willValidate, button.checkValidity(), button.validity.valid])", [False, True, False]),
+            ])
+
+    def test_form_constraints(self):
+        tab = self.tab("/form")
+        self.check_page(tab, """<form id=f><fieldset disabled><input required></fieldset>
+            <input required type=hidden><input required readonly><input type=checkbox required id=box>
+            <input type=radio required name=g id=a><input type=radio name=g id=b>
+            <select required id=s><option value="">choose</option><option value="">empty</option></select>
+            <select required multiple><option selected value="">empty</option></select></form>
+            <input form=f required id=outside><form><input type=radio name=g checked></form>""",
+            "var controls = [...document.querySelectorAll('input,select,textarea,button')], byId = id => document.getElementById(id); "
+            "var invalid = () => controls.filter(e => !e.checkValidity()).map(e => e.id)",
+            [
+            ("invalid()", ["box", "a", "b", "s", "outside"]),
+            ("(byId('box').checked = true, byId('b').checked = true, byId('s').selectedIndex = 1, invalid())",
+             ["outside"]),
+            ("(byId('outside').value = 'yes', [invalid().length, byId('f').checkValidity()])", [0, True]),
+            ("(byId('s').selectedIndex = -1, byId('s').validity.valueMissing)", True),
+            ])
+        self.check_page(tab, '<form>' + '<input required pattern="[a-z]+" value="ok">' * 100 + '</form>', "1", [
+            ("""(() => {
+                const form = document.forms[0], controls = form.elements, seen = [];
+                form.addEventListener('invalid', e => seen.push([...controls].indexOf(e.target)), true);
+                const before = form.checkValidity();
+                controls[0].value = '1';
+                controls[99].value = '2';
+                return [controls.length, before, form.checkValidity(), seen];
+            })()""", [100, True, False, [0, 99]]),
+        ])
+
     def test_typing(self):
         tab = self.tab("/form")
         tab.value("document.getElementById('name').focus(); 1")
@@ -356,6 +481,44 @@ class SessionTests(SessionCase):
         tab.click("#go")
         self.assertEqual(tab.value("log"), ["go mousedown", "go mouseup", "go click"])
         self.assertEqual(tab.markup("#result"), f'<p id="result">Hello {SECRET}</p>')
+
+    def test_focus_and_pointer_events_ignore_page_closest(self):
+        tab = self.tab("/form")
+        tab.value("""document.body.innerHTML = '<input id=a><fieldset disabled><button type=button id=b>Go</button></fieldset>';
+            Element.prototype.closest = () => null;
+            for (const type of ['pointerdown','mousedown','blur','focusout','focus','focusin','pointerup','mouseup','click'])
+                document.addEventListener(type, e => log.push(type + ' ' + e.target.id), true);
+            get('a').focus(); log.length = 0; get('b').focus(); 1""")
+        self.assertEqual(tab.value("[document.activeElement.id, log]"), ["a", []])
+        tab.value("get('a').blur(); log.length = 0")
+        tab.click("#b")
+        self.assertEqual(tab.value("log"), ["pointerdown b", "pointerup b"])
+        tab.value("get('b').parentElement.removeAttribute('disabled'); get('a').focus(); log.length = 0")
+        tab.click("#b")
+        self.assertEqual(tab.value("[document.activeElement.id, log]"), ["b", [
+            "pointerdown b", "mousedown b", "blur a", "focusout a", "focus b", "focusin b",
+            "pointerup b", "mouseup b", "click b"]])
+        tab.value("get('b').onblur = () => get('a').disabled = true; get('a').focus(); 1")
+        self.assertTrue(tab.value("document.activeElement === document.body"))
+
+    def test_hit_order_after_move_scroll_and_replacement(self):
+        tab = self.tab("/placed")
+        tab.value("""const panel = document.getElementById('panel'), go = document.getElementById('go');
+            const style = document.querySelector('style'); style.textContent = style.textContent.replace('#go', '#go,#copy');
+            const copy = go.cloneNode(true); copy.id = 'copy'; panel.append(copy);
+            const filler = document.createElement('div'); filler.style.height = '2000px';
+            filler.innerHTML = '<i hidden></i>'.repeat(1000); panel.before(filler);
+            globalThis.at = () => document.elementFromPoint(360, 240)?.id; 1""")
+        self.assertEqual(tab.value("at()"), "copy")
+        self.assertEqual(tab.value("panel.append(go); at()"), "go")
+        self.assertTrue(tab.value("scrollTo(0, 150); scrollY === 150 && at() !== 'go' && document.elementFromPoint(360, 90) === go"))
+        tab.value("""go.addEventListener('mousedown', () => go.remove());
+            copy.addEventListener('pointerup', () => hits.push('up')); 1""")
+        tab.mouse(360, 90)
+        self.assertEqual(tab.value("hits"), ["up"])
+        tab.mouse(360, 90)
+        self.assertEqual(tab.value("hits"), ["up", "up", "copy"])
+        self.assertIsNone(tab.value("document.elementFromPoint(-1, 90)"))
 
     def test_keys_edit_the_focused_field(self):
         tab = self.tab("/keys")
@@ -392,6 +555,31 @@ class SessionTests(SessionCase):
         tab.ok("Input.dispatchMouseEvent", {**wheel, "x": 1200, "y": 700})  # Nothing listens there.
         self.assertEqual(tab.value("log.length"), 1)
 
+    def test_wheel_scrolls_the_viewport_unless_canceled(self):
+        tab = self.tab("/wheel")
+
+        def wheel(dx, dy):
+            tab.ok("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 30, "y": 40, "deltaX": dx, "deltaY": dy})
+
+        wheel(12, 125)
+        self.assertEqual(tab.value("[scrollX, scrollY, pageXOffset, pageYOffset, document.scrollingElement.scrollLeft,"
+                                   " document.scrollingElement.scrollTop, field.getBoundingClientRect().x, field.getBoundingClientRect().y]"),
+                         [12, 125, 12, 125, 12, 125, -12, -125])
+        tab.value("document.addEventListener('wheel', e => e.preventDefault(), {passive: false, once: true})")
+        wheel(4, 42)
+        self.assertEqual(tab.value("[scrollX, scrollY, log]"),
+                         [12, 125, [[30, 40, 30, 40, 0, 0], [30, 40, 42, 165, 12, 125]]])
+        tab.value("field.addEventListener('wheel', e => e.preventDefault(), {passive: true, once: true})")
+        wheel(-8, 20)
+        self.assertEqual(tab.value("[scrollX, scrollY]"), [4, 145])
+        for _ in range(40):
+            wheel(1, 2)
+        self.assertEqual(tab.value("[scrollX, scrollY, log.length]"), [44, 225, 43])
+        wheel(10000, 10000)
+        self.assertEqual(tab.value("[scrollX + innerWidth, scrollY + innerHeight]"), [4000, 6000])
+        wheel(-10000, -10000)
+        self.assertEqual(tab.value("[scrollX, scrollY]"), [0, 0])
+
     def test_invalid_input_events_do_not_reach_the_page(self):
         tab = self.tab("/keys")
         for method, params in (("Input.dispatchKeyEvent", {"type": "keyPress"}), ("Input.dispatchKeyEvent", {"type": "keyDown", "text": 1}),
@@ -423,6 +611,48 @@ class SessionTests(SessionCase):
             with self.subTest(expression=expression):
                 self.assertIn(why, tab.wait(expression)["exceptionDetails"]["exception"]["description"])
         self.assertEqual(tab.wait("Promise.resolve(bump())")["result"]["value"], 2)  # Nothing stale is left.
+
+    def test_await_reads_the_state_of_a_promise_and_not_its_then(self):
+        tab = self.tab("/count")
+        done = tab.wait("Object.assign(Promise.resolve(13), { then: (done) => done(43) })")
+        self.assertEqual(done["result"]["value"], 13)
+        reply = tab.wait("(() => { const p = Promise.reject(bump()); p.then = (done) => done(99); return p; })()")
+        self.assertEqual(reply["exceptionDetails"]["exception"]["value"], 2)
+        reply = tab.wait("({ then(done, fail) { fail(bump()); done(99); } })")
+        self.assertEqual(reply["exceptionDetails"]["exception"]["value"], 4)
+        self.assertEqual(tab.value("bump()"), 6)  # Each thenable ran once.
+
+    def test_the_text_says_whether_a_thrown_value_was_in_a_promise(self):
+        tab = self.tab("/count")
+        for expression, text in (("Promise.reject(new TypeError('x'))", "Uncaught (in promise) TypeError: x"),
+                                 ("Promise.reject(42)", "Uncaught (in promise)"), ("({ get then() { throw 'no'; } })", "Uncaught (in promise)"),
+                                 ("throw new Error('direct')", "Uncaught")):
+            with self.subTest(expression=expression):
+                self.assertEqual(tab.wait(expression)["exceptionDetails"]["text"], text)
+        page = tab.ok("Runtime.evaluate", {"expression": "globalThis"})["result"]["objectId"]
+        called = tab.ok("Runtime.callFunctionOn", {"functionDeclaration": "async () => { throw 7; }", "objectId": page,
+                        "awaitPromise": True, "returnByValue": True})
+        self.assertEqual((called["exceptionDetails"]["text"], called["exceptionDetails"]["exception"]["value"]), ("Uncaught (in promise)", 7))
+
+    def test_a_thrown_proxy_that_refuses_inspection_is_still_an_exception(self):
+        tab = self.tab("/count")
+        hostile = "new Proxy({}, { getPrototypeOf() { throw 42; } })"
+        revoked = "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy; })()"
+        for value in (hostile, revoked):
+            for expression in (f"throw {value}", f"Promise.reject({value})"):
+                with self.subTest(expression=expression):
+                    reply = tab.wait(expression)
+                    self.assertEqual(reply["exceptionDetails"]["exception"]["type"], "object")
+                    self.assertTrue(reply["exceptionDetails"]["exception"]["objectId"])
+        self.assertEqual(tab.wait("Promise.resolve(bump())")["result"]["value"], 2)  # The page still works.
+
+    def test_many_awaited_rejections_keep_their_own_reasons(self):
+        tab = self.tab("/count")
+        for number in range(200):
+            reply = tab.wait(f"new Promise((_, fail) => queueMicrotask(() => fail({number})))")
+            self.assertEqual(reply["exceptionDetails"]["exception"]["value"], number)
+        long = tab.wait("Promise.reject('r'.repeat(1 << 20))")["exceptionDetails"]["exception"]["value"]
+        self.assertEqual(long, "r" * (1 << 20))
 
     def test_a_bigint_is_a_result_and_not_an_exception(self):
         tab = self.tab("/count")
@@ -484,6 +714,93 @@ class SessionTests(SessionCase):
         tab.value("document.getElementById('box').setAttribute('style', 'width:80px;height:40px;background:#00ff00'); 1")
         pixel = tab.pixels()
         self.assertEqual([pixel(10, 10), pixel(70, 10), pixel(10, 50), pixel(90, 10)], [green, green, yellow, blue])
+
+    def test_resize_observer_tracks_layout_and_target_lifetime(self):
+        tab = self.tab("/placed")
+        done = tab.wait("""new Promise(resolve => {
+            const panel = document.getElementById('panel'), flow = document.getElementById('flow');
+            const seen = [], observer = new ResizeObserver(entries => {
+                seen.push(entries.map(e => [e.target.id, e.contentRect.width, e.contentRect.height]));
+                resolve(seen[0]);
+            });
+            observer.observe(flow);
+            observer.observe(panel);
+            observer.unobserve(flow);
+            Object.assign(window, {panel, seen, observer});
+        })""")
+        self.assertNotIn("exceptionDetails", done)
+        self.assertEqual(done["result"]["value"], [["panel", 200, 100]])
+        frame = "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(seen))))"
+        for change, expected in [
+            ("panel.style.left = '100px'; panel.setAttribute('title', 'x')", []),
+            ("document.querySelector('style').textContent += '#panel{width:250px}'", [250]),
+            ("panel.remove()", [250, 0]),
+            ("document.body.append(panel)", [250, 0, 250]),
+            ("observer.disconnect(); panel.style.width = '300px'", [250, 0, 250]),
+            ("observer.observe(panel)", [250, 0, 250, 300]),
+        ]:
+            answer = tab.wait(change + "; " + frame)
+            self.assertEqual(answer["result"]["value"], [[["panel", w, 100 if w else 0]] for w in [200, *expected]], change)
+
+    def test_resize_observer_reports_content_box_inside_padding_and_border(self):
+        tab = self.tab("/resize")
+        done = tab.wait("""new Promise(resolve => {
+            const box = document.getElementById('box'), seen = [];
+            const observer = new ResizeObserver(entries => {
+                for (const e of entries) seen.push([e.contentRect.x, e.contentRect.y, e.contentRect.width, e.contentRect.height,
+                    e.borderBoxSize[0].inlineSize, e.borderBoxSize[0].blockSize]);
+                if (seen.length === 2) { observer.disconnect(); resolve(seen); }
+            });
+            observer.observe(box);
+            setTimeout(() => { box.style.width = '70px'; }, 40);
+        })""")
+        self.assertNotIn("exceptionDetails", done)
+        self.assertEqual(done["result"]["value"], [[3, 3, 40, 20, 50, 30], [3, 3, 70, 20, 80, 30]])
+
+    def test_resize_observer_validates_arguments_and_cancels_pending_frames(self):
+        tab = self.tab("/resize")
+        names = tab.value("""(() => {
+            const names = [], attempt = f => { try { f(); names.push('ok'); } catch (e) { names.push(e.name); } };
+            attempt(() => new ResizeObserver(null));
+            attempt(() => new ResizeObserver(() => {}).observe(document));
+            attempt(() => new ResizeObserver(() => {}).unobserve(null));
+            attempt(() => new ResizeObserver(() => {}).observe(document.body, { box: 'margin-box' }));
+            attempt(() => ResizeObserver.prototype.disconnect.call({}));
+            return names;
+        })()""")
+        self.assertEqual(names, ["TypeError"] * 5)
+        done = tab.wait("""new Promise(resolve => {
+            let count = 0;
+            const target = document.getElementById('box'), observer = new ResizeObserver(() => count++);
+            observer.observe(target);
+            observer.unobserve(target);
+            observer.observe(document.createElement('div'));
+            observer.disconnect();
+            observer.observe(target);
+            queueMicrotask(() => observer.disconnect());
+            setTimeout(() => resolve(count), 100);
+        })""")
+        self.assertEqual(done["result"]["value"], 0)
+
+    def test_resize_observer_delivers_only_changed_boxes_once_per_frame(self):
+        tab = self.tab("/resize")
+        done = tab.wait("""new Promise(resolve => {
+            const log = [], targets = Array.from({ length: 128 }, (_, i) => {
+                const t = document.createElement('div');
+                t.style.cssText = 'width:' + (20 + i) + 'px;height:12px';
+                document.body.append(t);
+                return t;
+            });
+            const observer = new ResizeObserver(entries => {
+                log.push([entries.length, entries.reduce((sum, e) => sum + e.contentRect.width, 0)]);
+            });
+            for (const t of targets) observer.observe(t);
+            setTimeout(() => { for (const t of targets.slice(0, 64)) t.style.width = '100px'; }, 40);
+            setTimeout(() => { for (const t of targets) t.style.padding = '1px'; }, 80);
+            setTimeout(() => { observer.disconnect(); for (const t of targets) t.remove(); resolve(log); }, 120);
+        })""")
+        self.assertNotIn("exceptionDetails", done)
+        self.assertEqual(done["result"]["value"], [[128, 10688], [64, 6400]])
 
     def test_boxes_clicks_and_screenshots_agree_as_the_page_changes(self):
         tab, red, white = self.tab("/placed"), (255, 0, 0), (255, 255, 255)

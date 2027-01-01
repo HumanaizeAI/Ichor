@@ -22,6 +22,11 @@ pub fn live_step_for(_handle: u64, _source: str, _url: str, _command: str, _allo
     .Err(LIVE_REFUSED.clone())
 }
 
+/// live_step_for with the cookies that the page's scripts see.
+priv fn live_step_with(_handle: u64, _source: str, _url: str, _command: str, _allow_private: bool, _jar: Option<Cookies>, _limit_ms: u64 = 10_000) -> Result<LiveUpdate, str> {
+    .Err(LIVE_REFUSED.clone())
+}
+
 /// Ends a page session. An unknown handle is ignored.
 pub fn live_close(_handle: u64, _save_code: bool = true) {}
 

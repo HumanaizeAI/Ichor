@@ -32,6 +32,15 @@ pub struct LiveDom {
     url: str = ""
     sent: str = ""
     version: str = "null"
+    // The document's ids as (value, tree order, node), sorted. Valid while `lookups` is 2.
+    ids: Vec<(str, u64, u64)> = []
+    // getElementById calls since the ids last changed, up to 2.
+    lookups: u64 = 0
+    // The cookies that scripts see, and their accepted writes as (cookie, text). See cookies.blood.
+    jar: Option<Cookies> = .None
+    wrote: Vec<(str, str)> = []
+    // Bit 0: svg/math, bit 1: on* attr, bit 2: script, bit 3: autofocus attr.
+    flags: u64 = 0
 }
 
 pub enum LiveReply { Null, Node(u64), Text(str), Fail(str) }
@@ -42,9 +51,15 @@ pub fn LiveDom.add(mut d: LiveDom, kind: LiveKind, tag: str, text: str) -> u64 {
     d.nodes.len() - 1
 }
 
+/// Forgets the id index when moving `id` can change it. Text and empty elements without an id cannot.
+priv fn LiveDom.moved(mut d: LiveDom, id: u64) {
+    if d.nodes[id].first != NIL || d.attr(id, "id") is .Some(_) { d.lookups = 0 }
+}
+
 priv fn LiveDom.unlink(mut d: LiveDom, id: u64) {
     let parent = d.nodes[id].parent
     if parent == NIL { return }
+    d.moved(id)
     let prev = d.nodes[id].prev
     let next = d.nodes[id].next
     if prev == NIL { d.nodes[parent].first = next } else { d.nodes[prev].next = next }
@@ -56,6 +71,7 @@ priv fn LiveDom.unlink(mut d: LiveDom, id: u64) {
 
 /// Links a detached node under `parent`, before `before` or at the end when that is NIL.
 priv fn LiveDom.link(mut d: LiveDom, parent: u64, id: u64, before: u64) {
+    d.moved(id)
     let prev = if before == NIL { d.nodes[parent].last } else { d.nodes[before].prev }
     d.nodes[id].parent = parent
     d.nodes[id].prev = prev
@@ -84,6 +100,7 @@ pub fn LiveDom.from_page(move tree: HtmlTree) -> LiveDom {
     for node in move nodes {
         let HtmlNode { kind, tag, text, attrs, parent, first, last, prev, next, .. } = move node
         if kind is .Svg | .MathMl {
+            d.flags = d.flags | 1
             // Scripts look names up in lowercase, and innerHTML has no other case either.
             tag = std.text.ascii_lower_str(tag)
             for i in 0..attrs.len() { attrs[i].name = std.text.ascii_lower_str(attrs[i].name) }
@@ -91,8 +108,13 @@ pub fn LiveDom.from_page(move tree: HtmlTree) -> LiveDom {
         let id = d.nodes.len()
         if kind == .Comment { comments.push(id) }
         if kind == .Html && tag == "template" && first != 0 { templates.push(id) }
+        if kind == .Html && tag == "script" { d.flags = d.flags | 4 }
         d.bytes += tag.len() + text.len()
-        for attr in attrs { d.bytes += attr.name.len() + attr.value.len() }
+        for attr in attrs {
+            d.bytes += attr.name.len() + attr.value.len()
+            if attr.name.len() >= 2 && std.text.eq_ignore_ascii_case(attr.name[0..2], "on") { d.flags = d.flags | 2 }
+            if std.text.eq_ignore_ascii_case(attr.name, "autofocus") { d.flags = d.flags | 8 }
+        }
         d.nodes.push(LiveNode {
             kind: match kind { .Document => .Document, .Text => .Text, .Comment => .Comment, _ => .Element },
             tag, text, attrs,
@@ -125,7 +147,10 @@ pub fn LiveDom.from_page(move tree: HtmlTree) -> LiveDom {
 }
 
 /// Copies a parsed fragment under `parent`. The parser caps nesting, which bounds the recursion.
-pub fn LiveDom.import(mut d: LiveDom, tree: html.Tree, parent: u64) { d.import_children(tree, 0, parent) }
+pub fn LiveDom.import(mut d: LiveDom, tree: html.Tree, parent: u64) {
+    d.lookups = 0
+    d.import_children(tree, 0, parent)
+}
 
 priv fn LiveDom.import_children(mut d: LiveDom, tree: html.Tree, from: u64, parent: u64) {
     for child in tree.children(from) {
@@ -272,7 +297,21 @@ priv fn LiveDom.has_class(d: LiveDom, id: u64, class: str) -> bool {
     has_token(d.nodes[id].attrs[i].value, class)
 }
 
-priv fn LiveDom.by_id(d: LiveDom, root: u64, value: str) -> LiveReply {
+/// The first element under `root` with this id. One lookup walks the tree and stops at the match.
+/// A second one with no change between them indexes the document, so a changing page stays linear.
+priv fn LiveDom.by_id(mut d: LiveDom, root: u64, value: str) -> LiveReply {
+    if value.is_empty() { return .Null }
+    if root == 0 && d.lookups > 0 {
+        if d.lookups == 1 { d.index_ids() }
+        let low: u64 = 0
+        let high = d.ids.len()
+        while low < high {
+            let mid = low + (high - low) / 2
+            if d.ids[mid].0.cmp(value) == .Less { low = mid + 1 } else { high = mid }
+        }
+        return if low < d.ids.len() && d.ids[low].0 == value { .Node(d.ids[low].2) } else { .Null }
+    }
+    if root == 0 { d.lookups = 1 }
     let at = d.step(root, root, false)
     while at != NIL {
         if d.attr(at, "id") is .Some(i) {
@@ -281,6 +320,19 @@ priv fn LiveDom.by_id(d: LiveDom, root: u64, value: str) -> LiveReply {
         at = d.step(root, at, d.nodes[at].kind == .Fragment)
     }
     .Null
+}
+
+priv fn LiveDom.index_ids(mut d: LiveDom) {
+    let ids: Vec<(str, u64, u64)> = []
+    let at = d.step(0, 0, false)
+    while at != NIL {
+        if d.attr(at, "id") is .Some(i) { ids.push((d.nodes[at].attrs[i].value.clone(), ids.len(), at)) }
+        at = d.step(0, at, d.nodes[at].kind == .Fragment)
+    }
+    ids.sort_by { (a: (str, u64, u64), b: (str, u64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    d.ids = move ids
+    d.lookups = 2
 }
 
 priv fn LiveDom.open(d: LiveDom, mut out: str, id: u64) {
@@ -400,13 +452,16 @@ priv fn node_type(kind: LiveKind) -> u64 {
 pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: str) -> LiveReply {
     let none: u64 = 0xffff_ffff
     // Its b and c are the viewport width and height, so the node checks below do not apply.
-    if op == "layout" { return .Text(d.geometry(b, c)) }
+    if op == "layout" { return .Text(d.sized_geometry(b, c, a == 1)) }
     let size = d.nodes.len()
     if a >= size || b >= size || (c != none && c >= size) { return .Fail("Error: no such node") }
     if size >= LIVE_MAX_NODES || d.bytes + s.len() + t.len() > LIVE_MAX_BYTES {
         return .Fail("QuotaExceededError: the page is too large")
     }
     match op {
+        "cookie" => .Text(d.cookie(std.num.parse_i64(s) ?? 0)),
+        "setCookie" => { d.set_cookie(s, std.num.parse_i64(t) ?? 0); .Null },
+        "flags" => .Node(d.flags),
         "element" => .Node(d.add(.Element, s, "")),
         "text" => .Node(d.add(.Text, "", s)),
         "comment" => .Node(d.add(.Comment, "", s)),
@@ -464,6 +519,7 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
         "byId" => d.by_id(a, s),
         "attr" => if d.attr(a, s) is .Some(i) { .Text(d.nodes[a].attrs[i].value.clone()) } else { .Null },
         "setAttr" => {
+            if s == "id" { d.lookups = 0 }
             d.bytes += s.len() + t.len()
             if d.attr(a, s) is .Some(i) {
                 d.bytes -= s.len() + d.nodes[a].attrs[i].value.len()
@@ -474,6 +530,7 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
             .Null
         },
         "removeAttr" => {
+            if s == "id" { d.lookups = 0 }
             if d.attr(a, s) is .Some(i) {
                 d.bytes -= s.len() + d.nodes[a].attrs[i].value.len()
                 let _ = try d.nodes[a].attrs.remove(i)

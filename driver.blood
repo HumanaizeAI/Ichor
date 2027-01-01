@@ -1,16 +1,19 @@
 namespace ichor
 
-// W3C WebDriver over HTTP. Each session owns one page, and its window handle is the tab id. Pages from the
+// W3C WebDriver over HTTP. Each session owns its windows, and a window handle is a tab id. Pages from the
 // trusted origin answer from their live document. Any other page is static, so it can be read but not used.
 
-/// A session that no client uses for this long is closed, because it holds a page and perhaps a script engine.
+/// A session that no client uses for this long is closed, because it holds pages and perhaps script engines.
 priv const DRIVER_IDLE_NS: u64 = 600_000_000_000
 /// The longest pause between looks at a page that a command waits for.
 priv const DRIVER_POLL_MS: u64 = 50
 
 priv struct DriverSession {
     id: str
+    /// The current window, or "" after the client closed it.
     tab: str
+    /// Every open window of the session, oldest first.
+    tabs: Vec<str> = []
     load_ms: u64 = 300_000
     script_ms: Option<u64> = .Some(30_000)
     wait_ms: u64 = 0
@@ -53,7 +56,7 @@ priv fn driver_verbs(parts: [str]) -> str {
             "back" | "forward" | "refresh" | "element" | "elements" => "POST",
             _ => "",
         },
-        4 => match "${parts[2]}/${parts[3]}" { "window/handles" | "element/active" => "GET", "execute/sync" => "POST", _ => "" },
+        4 => match "${parts[2]}/${parts[3]}" { "window/handles" | "element/active" => "GET", "execute/sync" | "window/new" => "POST", _ => "" },
         5 => match (parts[2].clone(), parts[4].clone()) {
             ("element", "text" | "name" | "rect" | "enabled" | "selected" | "displayed" | "shadow") => "GET",
             ("element", "element" | "elements" | "click" | "clear" | "value") | ("shadow", "element" | "elements") => "POST",
@@ -101,7 +104,10 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
         return driver_error("unknown command", "no such command")
     }
     if !std.text.split_whitespace(verbs).contains(method) { return driver_error("unknown method", "use $verbs") }
-    if parts.len() == 2 { return driver_end(store, session, "null") }
+    if parts.len() == 2 { return driver_end(store, session.id, "null") }
+    // Timeouts and the window commands still work after the current window closes.
+    if parts[2] == "window" { return driver_window(store, session, method, parts, params) }
+    if parts[2] != "timeouts" && session.tab.is_empty() { return driver_error("no such window", "the window is closed") }
     // A page may have changed since the last command, for example through its timers.
     if parts[2] is "title" | "source" | "screenshot" && driver_is_live(store, session) {
         if driver_step(store, config, session, "{\"op\":\"tick\"}", DRIVER_STEP_MS) is .Err(reply) { return reply.clone() }
@@ -133,19 +139,69 @@ priv fn driver_request(store: view std.sync.Mutex<BrowserState>, config: ServeCo
             .Ok(data) => driver_ok("\"$data\""),
             .Err(reason) => driver_error("unable to capture screen", reason),
         },
-        "window" => {
-            if parts.len() == 4 { return driver_ok("[\"${session.tab}\"]") }
-            if method == "GET" { return driver_ok("\"${session.tab}\"") }
-            if method == "DELETE" { return driver_end(store, session, "[]") }
-            if cdp_text(params, "handle") != session.tab { return driver_error("no such window", "no such window") }
-            driver_ok("null")
-        },
         _ => if driver_is_live(store, session) {
             match driver_live(store, config, session, parts, params) { .Ok(reply) | .Err(reply) => reply.clone() }
         } else {
             driver_read(store, session, |doc| driver_element(doc, parts, params))
         },
     }
+}
+
+/// Lists, opens, switches and closes the windows of one session. No command reaches another session's windows.
+priv fn driver_window(store: view std.sync.Mutex<BrowserState>, session: DriverSession, method: str, parts: [str], params: std.json.Value) -> ServeReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    if parts.len() == 4 && parts[3] == "handles" { return driver_ok(driver_handles(session.tabs)) }
+    if parts.len() == 4 {
+        if params.get_view("type") is .Some(kind) && !kind.is_null() && kind.as_str() is .None {
+            return driver_error("invalid argument", "type must be a string or null")
+        }
+        if session.tab.is_empty() { return driver_error("no such window", "the window is closed") }
+        let tab = match browser_open(store, "about:blank", "", BrowserPolicy { allow_private: false, trusted: "" }, CDP_TIMEOUT) {
+            .Ok(tab) => tab.clone(),
+            .Err(reason) => return driver_error("unknown error", reason),
+        }
+        let kept = store.with(|mut s: BrowserState| -> bool {
+            let .Some(i) = s.drivers.find_index(|d| d.id == session.id) else { return false }
+            s.drivers[i].tabs.push(tab.clone())
+            true
+        })
+        // Another request may have ended the session while the page opened.
+        if !kept {
+            let _ = browser_remove(store, |t| t.view.id == tab)
+            return driver_error("invalid session id", "no such session")
+        }
+        return driver_ok("{\"handle\":\"$tab\",\"type\":\"tab\"}")
+    }
+    if method == "POST" {
+        let given: Option<str> = if params.get_view("handle") is .Some(value) { value.as_str() } else { .None }
+        let .Some(handle) = given else { return driver_error("invalid argument", "handle must be a string") }
+        let found = store.with(|mut s: BrowserState| -> bool {
+            let .Some(i) = s.drivers.find_index(|d| d.id == session.id) else { return false }
+            if !s.drivers[i].tabs.contains(handle) { return false }
+            s.drivers[i].tab = handle.clone()
+            true
+        })
+        return if found { driver_ok("null") } else { driver_error("no such window", "no such window") }
+    }
+    if session.tab.is_empty() { return driver_error("no such window", "the window is closed") }
+    if method == "GET" { return driver_ok("\"${session.tab}\"") }
+    let left = store.with(|mut s: BrowserState| -> Vec<str> {
+        let .Some(i) = s.drivers.find_index(|d| d.id == session.id) else { return [] }
+        s.drivers[i].tabs.retain(|t| t != session.tab)
+        s.drivers[i].tab = ""
+        let left = s.drivers[i].tabs.clone()
+        // The session ends with its last window.
+        if left.is_empty() { s.drivers.retain(|d| d.id != session.id) }
+        left
+    })
+    let _ = browser_remove(store, |t| t.view.id == session.tab)
+    driver_ok(driver_handles(left))
+}
+
+priv fn driver_handles(tabs: [str]) -> str {
+    let out = "["
+    for i in 0..tabs.len() { out = "$out${if i == 0 { "" } else { "," }}\"${tabs[i]}\"" }
+    "$out]"
 }
 
 /// A capability this server can honor. The specification says that any other makes the match fail.
@@ -193,7 +249,7 @@ priv fn driver_new(store: view std.sync.Mutex<BrowserState>, params: std.json.Va
     let .Some(picked) = chosen else { return driver_error("session not created", "no matching capabilities, browserName is \"ichor\"") }
     let now = std.sys.Clock.now()
     let idle = store.with(|mut s: BrowserState| -> Vec<DriverSession> { s.drivers.filter(|d| driver_idle(d, now)) })
-    for old in idle { let _ = driver_end(store, old, "null") }
+    for old in idle { let _ = driver_end(store, old.id, "null") }
     let session = DriverSession { id: browser_id(), tab: "", used: now }
     for source in [always, picked] {
         if source.get_view("timeouts") is .Some(value) {
@@ -204,13 +260,19 @@ priv fn driver_new(store: view std.sync.Mutex<BrowserState>, params: std.json.Va
         .Ok(tab) => tab.clone(),
         .Err(reason) => return driver_error("session not created", reason),
     }
+    session.tabs.push(session.tab.clone())
     store.with(|mut s: BrowserState| -> () { s.drivers.push(session.clone()) })
     driver_ok("{\"sessionId\":\"${session.id}\",\"capabilities\":{\"browserName\":\"ichor\",\"browserVersion\":\"0.1.0\",\"platformName\":\"any\",\"acceptInsecureCerts\":false,\"pageLoadStrategy\":\"normal\",\"setWindowRect\":false,\"strictFileInteractability\":false,\"unhandledPromptBehavior\":\"dismiss and notify\",\"proxy\":{},\"userAgent\":\"ichor/0.1.0\",\"timeouts\":${driver_timeouts_json(session)}}}")
 }
 
-priv fn driver_end(store: view std.sync.Mutex<BrowserState>, session: DriverSession, value: str) -> ServeReply {
-    store.with(|mut s: BrowserState| -> () { s.drivers.retain(|d| d.id != session.id) })
-    let _ = browser_remove(store, |t| t.view.id == session.tab)
+priv fn driver_end(store: view std.sync.Mutex<BrowserState>, id: str, value: str) -> ServeReply {
+    let tabs = store.with(|mut s: BrowserState| -> Vec<str> {
+        let .Some(i) = s.drivers.find_index(|d| d.id == id) else { return [] }
+        let tabs = s.drivers[i].tabs.clone()
+        s.drivers.retain(|d| d.id != id)
+        tabs
+    })
+    let _ = browser_remove(store, |t| tabs.contains(t.view.id))
     driver_ok(value)
 }
 
@@ -258,7 +320,11 @@ priv fn driver_set_timeouts(store: view std.sync.Mutex<BrowserState>, session: D
         .Err(e) => driver_error("invalid argument", e),
         .Ok(next) => {
             store.with(|mut s: BrowserState| -> () {
-                if s.drivers.find_index(|d| d.id == session.id) is .Some(i) { s.drivers[i] = next.clone() }
+                let .Some(i) = s.drivers.find_index(|d| d.id == session.id) else { return }
+                // Only the timeouts: another request may have changed the windows since this one started.
+                s.drivers[i].script_ms = next.script_ms
+                s.drivers[i].load_ms = next.load_ms
+                s.drivers[i].wait_ms = next.wait_ms
             })
             driver_ok("null")
         },

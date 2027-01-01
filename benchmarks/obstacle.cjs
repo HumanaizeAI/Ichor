@@ -27,14 +27,15 @@ function validate(task, source) {
     && rows.every((m, i) => m[1] === (asyncList ? items[i] : "Item " + i));
 }
 
-function fixtures() {
+function fixtures(all = false) {
   const read = file => execFileSync("git", ["-C", ".tools/ob-bench", "show",
     pin + ":obstacle-course/" + file], {maxBuffer: 4000000});
   const manifest = JSON.parse(read("manifest.json"));
-  const pages = tasks.map(t => manifest.stages.find(s => s.name === t));
+  const pages = all ? manifest.stages : tasks.map(t => manifest.stages.find(s => s.name === t));
   const files = new Map();
   for (const file of [...pages.map(p => p.file), "data/items.json", "vendor/react.min.js",
-    "vendor/react-dom.min.js", "vendor/preact.umd.js", "vendor/vue.global.js"]) {
+    "vendor/react-dom.min.js", "vendor/preact.umd.js", "vendor/vue.global.js",
+    ...(all ? ["data/articles.json", "modules/lazy.js", "modules/util.js"] : [])]) {
     files.set("/" + file, read(file));
   }
   const server = http.createServer((req, res) => {

@@ -102,7 +102,7 @@ STORAGE = [
 
 def script(cases):
     return HEX + BYTES + DUMP + RUN % ",".join(
-        "() => " + (code if code.startswith("{ ") else f"({code})") for code, _ in cases)
+        "() => " + (code if code.startswith(("{ ", "{\n")) else f"({code})") for code, _ in cases)
 
 
 class PlatformTests(unittest.TestCase):
@@ -125,8 +125,110 @@ class PlatformTests(unittest.TestCase):
     def test_encoding(self):
         self.check(ENCODING, self.evaluate(script(ENCODING)))
 
+    def test_shift_jis_decoder(self):
+        cases = [
+            ("['csshiftjis','ms932','ms_kanji','shift-jis',' Shift_JIS\\t','sjis','windows-31j','x-sjis']"
+             ".map(label => new TextDecoder(label).encoding)", ["shift_jis"] * 8),
+            ("new TextDecoder('shift jis')", "!RangeError"),
+            ("D([0x5c,0x7e,0x80,0xa1,0xdf,0x81,0x60,0x93,0xfa,0x96,0x7b,0xf0,0x40,0xf9,0xfc],{},'sjis')",
+             "\\~\x80｡ﾟ～日本\ue000\ue757"),
+            ("D([0x82,0x22,0x81,0x7f,0x81,0xad,0xa0,0xfd,0x82],{},'sjis')", '�"�\x7f����'),
+            ("D([0x81,0xad],{fatal:true},'sjis')", "!TypeError"),
+            ("{ const d = new TextDecoder('sjis'); const s = (...b) => d.decode(Uint8Array.from(b), {stream:true});"
+             " return [s(0x82),s(),s(0xa0,0x82),s(0x20,0x82),d.decode(),s(65),d.decode()]; }",
+             ["", "", "あ", "� ", "�", "A", ""]),
+            ("{ const d = new TextDecoder('sjis', {fatal:true}); d.decode(Uint8Array.of(0x81), {stream:true});"
+             " return d.decode(); }", "!TypeError"),
+            ("{ const b = new Uint8Array(65538).fill(0x83); return new TextDecoder('sjis')"
+             ".decode(new DataView(b.buffer,1,65536)) === 'ャ'.repeat(32768); }", True),
+        ]
+        self.check(cases, self.evaluate(script(cases)))
+
     def test_url_search_params(self):
         cases = PARAMS + PARAMS_NOT_NODE
+        self.check(cases, self.evaluate(script(cases)))
+
+    def test_url(self):
+        cases = [
+            ("""{
+                const u = new URL(' HTTPS://a:b@EXAMPLE.test:0080/a b?q=é#☃ ');
+                return [u.protocol, u.username === 'a' && u.password === 'b', u.hostname, u.port,
+                        u.host, u.origin, u.pathname, u.search, u.hash];
+            }""", ["https:", True, "example.test", "80", "example.test:80",
+                   "https://example.test:80", "/a%20b", "?q=%C3%A9", "#%E2%98%83"]),
+            ("new URL('../%2e/d//e?#', new URL('https://A:443/a/b/c?old#f')).href", "https://a/a/d//e?#"),
+            ("new URL('//B:80', 'http://a/').href", "http://b/"),
+            ("new URL('#x', 'data:text/plain,ok?a').href", "data:text/plain,ok?a#x"),
+            ("new URL('/a', 'data:text/plain,ok')", "!TypeError"),
+            ("new URL('https://é.例え。テスト/🍞\\ud800').href",
+             "https://xn--9ca.xn--r8jz45g.xn--zckzah/%F0%9F%8D%9E%EF%BF%BD"),
+            ("new URL('https://%65XAMPLE.test').hostname", "example.test"),
+            ("new URL('http://0x7f.1').href", "http://127.0.0.1/"),
+            ("new URL('http://[2001:0db8::0:1]:8080').host", "[2001:db8::1]:8080"),
+            ("new URL('file://localhost/C|/a/../../b').href", "file:///C:/b"),
+            ("new URL('D|/x', 'file://host/a/b').href", "file://host/D:/x"),
+            ("new URL('https://xn--9ca.test').hostname", "xn--9ca.test"),
+            ("['xn--', 'xn--a', 'xn--abc-'].some(x => URL.canParse('https://' + x))", False),
+            ("typeof urlTools", "undefined"),
+            ("new URL('blob:https://example.test/id').origin", "https://example.test"),
+            ("new URL('urn:example:é').origin", "null"),
+            ("new URL('http://h:65536')", "!TypeError"),
+            ("new URL('https://ok', 'invalid')", "!TypeError"),
+            ("new URL('/relative')", "!TypeError"),
+            ("URL.canParse()", "!TypeError"),
+            ("URL.parse(Symbol())", "!TypeError"),
+            ("['https://', 'https://a b', 'http://[::1', 'http://a:12x', 'http://300.0.0.1', "
+             "'https://%2f.test'].every(x => !URL.canParse(x) && URL.parse(x) === null)", True),
+            ("""{
+                const u = URL.parse('x', 'https://a:8080/');
+                u.host = 'B:80';
+                u.protocol = 'http';
+                u.username = 'a@';
+                u.password = 'b:';
+                const escaped = u.username === 'a%40' && u.password === 'b%3A';
+                u.username = u.password = '';
+                u.hostname = 'bad host';
+                u.port = '99999';
+                u.pathname = 'a/../b?#';
+                u.search = 'x=#';
+                u.hash = 'a b';
+                try { u.href = '/relative'; } catch (e) {
+                    return [escaped, e instanceof TypeError, String(u), u.toJSON(), URL.canParse(u)];
+                }
+            }""", [True, True, "http://b/b%3F%23?x=%23#a%20b", "http://b/b%3F%23?x=%23#a%20b", True]),
+        ]
+        self.check(cases, self.evaluate(script(cases)))
+
+    def test_url_live_params(self):
+        cases = [
+            ("""{
+                const u = new URL('https://a/?z=a%20~&a=1&a=2#h');
+                const p = u.searchParams, copy = new URLSearchParams(p), before = u.search;
+                p.sort();
+                const sorted = u.search;
+                URLSearchParams.prototype.set.call(p, 'a', '+');
+                p.append('z', '3');
+                p.delete('z', '3');
+                const after = u.href;
+                const it = p.keys();
+                it.next();
+                u.search = '??a=b+c&new=2';
+                const changed = [p.get('?a'), it.next().value];
+                u.href = 'http://b/?#';
+                const empty = [u.href, p.size, u.search, u.hash];
+                p.delete('absent');
+                return [p === u.searchParams, p instanceof URLSearchParams, copy.size, before,
+                        sorted, after, changed, empty, u.href];
+            }""", [True, True, 3, "?z=a%20~&a=1&a=2", "?a=1&a=2&z=a+%7E",
+                   "https://a/?a=%2B&z=a+%7E#h", ["b c", "new"], ["http://b/?#", 0, "", ""], "http://b/#"]),
+            ("""{
+                const u = new URL('https://a/' + 'x/../'.repeat(4096));
+                const p = u.searchParams;
+                u.search = 'k=1&'.repeat(4096);
+                p.set('k', '2');
+                return [p.size, u.href];
+            }""", [1, "https://a/?k=2"]),
+        ]
         self.check(cases, self.evaluate(script(cases)))
 
     def test_storage(self):

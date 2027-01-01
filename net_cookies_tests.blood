@@ -1,0 +1,19 @@
+namespace ichor
+
+test "scripts cannot read, change or evict protected cookies" {
+    let url = std.url.parse("http://a.test/app/page") catch { std.Malformed { .. } => return }
+    let c = Cookies { key: std.crypto.SipKey.from_bytes([1; 16]) }
+    assert store_cookie(mut c, url, "server=1; HttpOnly; Path=/", 10)
+    for text in ["server=2; Path=/", "server=; Path=/; Max-Age=0", "x=1; HttpOnly", "x=1; Secure", "x=1; Domain=other.test", "bare"] {
+        assert script_cookie(mut c, url, text, 10) is .None
+    }
+    assert script_cookie_text(c, url, 10) == ""
+    assert script_cookie(mut c, url, "local=a=b", 10) == .Some("local;/app")
+    assert script_cookie(mut c, url, "wide=2; Path=/", 10) == .Some("wide;/")
+    assert script_cookie_text(c, url, 10) == "local=a=b; wide=2"
+    for i in 0..80 { let _ = script_cookie(mut c, url, "pair$i=v; Path=/", 10) }
+    assert host_cookies(c.hosts[0], 10).len() == MAX_HOST_COOKIES
+    assert host_cookies(c.hosts[0], 10)[0].name == "server"
+    assert script_cookie(mut c, url, "wide=; Path=/; Max-Age=0", 10) is .Some(_)
+    assert !script_cookie_text(c, url, 10).contains("wide=")
+}

@@ -313,6 +313,19 @@ class ActLiveTests(ActCase):
                 self.assertTrue(failed and "scripts do not run on this page" in text, text)
             self.ok("Found '#mark'", "wait_for", selector="#mark")
 
+    def test_document_cookies_share_session_state(self):
+        self.go("/store")
+        self.assertFalse(self.call("set_cookie", name="first", value="one", domain="127.0.0.1")[0])
+        self.js("document.cookie", "first=one")
+        self.js("(document.cookie = 'next=two', document.cookie)", "first=one; next=two")
+        self.assertEqual({row["name"] for row in json.loads(self.call("storage_state")[1])["cookies"]},
+                         {"first", "next"})
+        self.assertFalse(self.call("tab_new", url=self.site.base + "/store")[0])
+        self.js("document.cookie", "first=one; next=two")
+        self.assertFalse(self.call("clear_cookies")[0])
+        self.call("tab_switch", tab_id="tab-1")
+        self.js("document.cookie", "")
+
     def test_web_storage_outlives_a_page(self):
         self.go("/store")
         self.js("JSON.parse(seen)", [None, None])

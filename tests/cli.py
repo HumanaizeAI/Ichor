@@ -103,6 +103,9 @@ class Handler(BaseHTTPRequestHandler):
             headers["Content-Encoding"] = "gzip"
         elif path == "/bad-utf8":
             body = b"\xff" + SECRET.encode()
+        elif path == "/shift-jis":
+            headers["Content-Type"] = "text/html"
+            body = SHIFT_JIS_PAGE
         elif path == "/redirect":
             status, headers["Location"] = 302, "/docs/article"
         elif path not in PAGES:
@@ -153,7 +156,18 @@ class Case(unittest.TestCase):
         self.assertNotIn(SECRET, result.stderr.decode())
 
 
+SHIFT_JIS_TEXT = "東京・大阪 ｶﾀｶﾅ ①髙" * 2048
+SHIFT_JIS_PAGE = ('<meta name="description" content="test"><META charset="Shift_JIS"><p>'
+                  + SHIFT_JIS_TEXT + '</p>').encode("cp932")
+
+
 class Cli(Case):
+    def test_shift_jis_meta(self):
+        original = self.fetch("/shift-jis", "--dump", "original")
+        self.assertEqual((original.returncode, original.stderr), (0, b""))
+        self.assertTrue(original.stdout == SHIFT_JIS_PAGE)
+        self.assertTrue(self.ok(self.fetch("/shift-jis", "--dump", "text")) == SHIFT_JIS_TEXT + "\n")
+
     def test_dump_modes(self):
         for mode, want in EXPECTED.items():
             with self.subTest(mode=mode):

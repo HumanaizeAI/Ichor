@@ -2,7 +2,7 @@ namespace ichor
 
 /// Loads a script or data file for a page the user opened with --trusted-origin.
 /// `allow_private` must be the user's --allow-private-network flag. `agent` and `headers` come from the CDP client.
-pub fn live_resource(base: str, target: str, allow_private: bool, agent: str, headers: Vec<(str, str)>) -> Result<str, str>
+pub fn live_resource(base: str, target: str, allow_private: bool, agent: str, headers: Vec<(str, str)>, module_script: bool) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    load_resource(base, target, allow_private, agent, headers)
+    load_resource(base, target, allow_private, agent, headers, module_script)
 }

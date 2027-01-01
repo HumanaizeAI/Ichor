@@ -48,7 +48,7 @@ priv fn worker_navigate(mut w: Worker, command: std.json.Value) -> Result<str, s
         return .Ok("{\"title\":\"\",\"url\":\"about:blank\",\"status\":null}")
     }
     let fetched = fetch_page(url, w.policy.allow_private, "ichor/0.1.0", WORKER_TIMEOUT, false)?
-    let doc = browser_doc(fetched, "")?
+    let doc = browser_doc(fetched, "", browser_trusts(w.policy, fetched.url))?
     let page = browser_start(move doc, fetched, w.policy)?
     let done = "{\"title\":${std.json.encode(page.title)},\"url\":${std.json.encode(page.url)},\"status\":${page.status}}"
     browser_forget(std.mem.replace(mut w.page, move page))

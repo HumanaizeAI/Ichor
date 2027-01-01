@@ -174,6 +174,84 @@ class PageTests(DriverCase):
             self.assertEqual(self.error("GET", f"/element/{box}/{what}"), (404, "stale element reference"))
 
 
+class WindowTests(DriverCase):
+    def handles(self):
+        return self.value("GET", "/window/handles")
+
+    def open(self):
+        new = self.value("POST", "/window/new", {"type": "tab"})
+        self.assertEqual(new["type"], "tab")
+        return new["handle"]
+
+    def switch(self, handle):
+        self.assertIsNone(self.value("POST", "/window", {"handle": handle}))
+        self.assertEqual(self.value("GET", "/window"), handle)
+
+    def test_new_windows_keep_their_own_pages(self):
+        first = self.value("GET", "/window")
+        self.go("/look")
+        box = self.find("#box")
+        second = self.open()
+        self.assertNotEqual(first, second)
+        self.assertEqual([self.value("GET", "/window"), self.handles()], [first, [first, second]])
+        self.switch(second)
+        self.assertEqual(self.value("GET", "/url"), "about:blank")
+        self.assertEqual(self.error("GET", f"/element/{box}/text")[0], 404)
+        self.go("/next")
+        self.switch(first)
+        self.assertEqual(self.value("GET", "/title"), "Look")
+        self.assertEqual(self.value("GET", f"/element/{box}/name"), "div")
+        self.switch(second)
+        self.assertEqual(self.value("GET", "/title"), "Next")
+
+    def test_closing_windows(self):
+        first = self.value("GET", "/window")
+        second = self.open()
+        self.assertEqual(self.value("DELETE", "/window"), [second])
+        for method, path, body in (("GET", "/window", None), ("DELETE", "/window", None), ("GET", "/title", None), ("GET", "/url", None),
+                                   ("POST", "/url", {"url": self.site.base + "/next"}), ("POST", "/refresh", {}), ("POST", "/back", {}),
+                                   ("POST", "/window/new", {}), ("GET", "/screenshot", None)):
+            self.assertEqual(self.error(method, path, body), (404, "no such window"), path)
+        self.assertEqual(self.handles(), [second])
+        self.assertIn("pageLoad", self.value("GET", "/timeouts"))
+        self.assertEqual(self.error("POST", "/window", {"handle": first}), (404, "no such window"))
+        self.switch(second)
+        self.assertEqual(self.value("DELETE", "/window"), [])
+        self.assertEqual(self.error("GET", "/window/handles"), (404, "invalid session id"))
+
+    def test_bad_window_requests(self):
+        first = self.value("GET", "/window")
+        for body in ({}, {"handle": 7}, {"handle": None}):
+            self.assertEqual(self.error("POST", "/window", body), (400, "invalid argument"), body)
+        for handle in ("", "nonsense"):
+            self.assertEqual(self.error("POST", "/window", {"handle": handle}), (404, "no such window"), handle)
+        self.assertEqual(self.error("POST", "/window/new", {"type": 7}), (400, "invalid argument"))
+        for method, path in (("GET", "/window/new"), ("POST", "/window/handles")):
+            self.assertEqual(self.error(method, path, {} if method == "POST" else None), (405, "unknown method"), path)
+        for body in ({}, {"type": None}, {"type": "window"}):
+            self.assertEqual(self.value("POST", "/window/new", body)["type"], "tab")
+        self.assertEqual(self.value("GET", "/window"), first)
+        self.assertEqual(len(self.handles()), 4)
+
+    def test_windows_belong_to_one_session_and_are_bounded(self):
+        first = self.value("GET", "/window")
+        status, reply = self.server.json("POST", "/session", {"capabilities": {}})
+        self.assertEqual(status, 200, reply)
+        other = "/session/" + reply["value"]["sessionId"]
+        self.addCleanup(self.server.request, "DELETE", other)
+        status, reply = self.server.json("POST", other + "/window", {"handle": first})
+        self.assertEqual((status, reply["value"]["error"]), (404, "no such window"))
+        made = [self.open() for _ in range(62)]
+        self.assertEqual(self.handles(), [first] + made)
+        self.assertEqual(len(set(made)), 62)
+        self.assertEqual(self.error("POST", "/window/new", {}), (500, "unknown error"))
+        self.assertFalse(self.server.json("GET", "/status")[1]["value"]["ready"])
+        self.assertEqual(self.server.json("DELETE", self.path)[0], 200)
+        self.assertTrue(self.server.json("GET", "/status")[1]["value"]["ready"])
+        status, reply = self.server.json("GET", other + "/window/handles")
+        self.assertEqual((status, len(reply["value"])), (200, 1))
+
+
 class WebDriverLiveTests(DriverCase):
     live = True
     trusted = True
@@ -342,6 +420,19 @@ class WebDriverLiveTests(DriverCase):
         self.assertEqual(self.error("POST", f"/shadow/{host}/element", {"using": CSS, "value": "b"}), (404, "no such shadow root"))
         self.run_script("document.getElementById('host').remove()")
         self.assertEqual(self.error("POST", f"/shadow/{root}/element", {"using": CSS, "value": "b"}), (404, "detached shadow root"))
+
+    def test_windows_keep_their_own_scripts(self):
+        self.go("/app")
+        first = self.value("GET", "/window")
+        self.run_script("globalThis.kept = arguments[0]", SECRET)
+        second = self.value("POST", "/window/new", {})["handle"]
+        self.value("POST", "/window", {"handle": second})
+        self.assertEqual(self.error("POST", "/execute/sync", {"script": "return 1", "args": []}), (500, "unsupported operation"))
+        self.go("/app")
+        self.assertEqual(self.run_script("return typeof kept"), "undefined")
+        self.assertEqual(self.value("DELETE", "/window"), [first])
+        self.value("POST", "/window", {"handle": first})
+        self.assertEqual(self.run_script("return kept"), SECRET)
 
     def test_screenshot_shows_script_changes(self):
         self.go("/next")

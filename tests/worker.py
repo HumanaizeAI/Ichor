@@ -16,13 +16,30 @@ import unittest
 import cli
 
 SCRIPT = "document.title='New';document.querySelector('p').textContent='changed';console.log('hello');"
+
+
+def inventory(count):
+    rows = "".join(f'<tr data-id="{i}"><td>Item {i}</td><td><a href="/item/{i}">Details</a></td>'
+                   f'<td>{i % 79}.99</td></tr>' for i in range(count))
+    return (f'<!doctype html><title>Products</title><h1>Inventory</h1><table><tbody>{rows}</tbody></table>'
+            '<script>const items=document.querySelectorAll("tr"); '
+            'document.title=items.length+":"+items[items.length-1].getAttribute("data-id");</script>')
+
+
 PAGES = {
+    **{f"/items/{n}": inventory(n) for n in (1, 128, 5000)},
     "/mixed": "<body> A &amp; B<!--keep--><template>inert</template><p>end</p>\n</body>",
     "/script": f"<title>Old</title><p>static</p><script>{SCRIPT}</script>",
     "/query": '<title>Query</title><ul id="list"><li class="item one" data-n="1">A\n <b>b</b></li>'
               '<li class="item">C &amp; "d"</li></ul><p class="item">é</p>',
     "/long-title": "<title>" + "t" * 300 + "</title>",
     "/deep": "<div>" * 200,
+    # The implicit html and body would put a static serialization over the nesting limit.
+    "/replace-deep": ("<div>" * 127 + "</div>" * 127
+                      + "<script>document.body.innerHTML='<p>ready</p>';document.title='Ready'</script>"),
+    "/deep-after-script": "<body><script>let node = document.body;"
+                          "for (let i = 0; i < 200; i++) node = node.appendChild(document.createElement('div'));"
+                          "</script>",
 }
 STATUSES = {
     "/created": (201, {}),
@@ -274,6 +291,28 @@ class WorkerLiveTests(WorkerCase):
     def setUp(self):
         self.client = self.start("--allow-private-network", "--trusted-origin", self.base)
 
+    def test_navigation_uses_the_scripted_document(self):
+        self.assertEqual(self.ok("navigate", url=self.base + "/replace-deep")["title"], "Ready")
+        self.assertEqual(self.ok("dump_text"), "ready")
+
+    def test_repeated_navigation_replaces_the_scripted_table(self):
+        for count in (1, 128, 5000, 1):
+            url = self.base + f"/items/{count}"
+            last = count - 1
+            self.assertEqual(self.ok("navigate", url=url, waitUntil="load")["title"], f"{count}:{last}")
+            self.assertEqual(self.ok("query", selector=f'tr[data-id="{last}"]'),
+                             [{"tag": "tr", "text": f"Item {last}Details{last % 79}.99",
+                               "attributes": {"data-id": str(last)}}])
+
+    def test_failed_navigation_keeps_the_live_session(self):
+        self.ok("navigate", url=self.base + "/script")
+        self.ok("evaluate", expression="var count = 0")
+        for i, path in enumerate(("/deep", "/deep-after-script"), 1):
+            with self.subTest(path=path):
+                self.fails("HTML parse failed", "navigate", url=self.base + path)
+                self.assertEqual(self.ok("query", selector="p")[0]["text"], "changed")
+                self.assertEqual(self.ok("evaluate", expression="++count"), i)
+
     def test_evaluate_and_dump_share_the_page(self):
         self.assertEqual(self.ok("navigate", url=self.base + "/script")["title"], "New")
         self.assertEqual(self.ok("evaluate", expression="document.title"), "New")
@@ -306,9 +345,10 @@ class WorkerLiveTests(WorkerCase):
         self.assertEqual(self.ok("evaluate", expression="document.title"), "New")
         self.ok("close")
         self.fails("does not run JavaScript", "evaluate", expression="1+1")
-        for path in ("about:blank", self.base + "/plain"):
+        for path, text in (("about:blank", ""), (self.base + "/plain", "1 <b> 2")):
             self.ok("navigate", url=self.base + "/script")
             self.ok("navigate", url=path)
+            self.assertEqual(self.ok("dump_text"), text)
             self.fails("does not run JavaScript", "evaluate", expression="1+1")
 
 

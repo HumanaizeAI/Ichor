@@ -21,10 +21,19 @@ pub fn live_step(handle: u64, source: str, url: str, command: str, allow_private
 /// command share it.
 pub fn live_step_for(handle: u64, source: str, url: str, command: str, allow_private: bool, limit_ms: u64) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    live_step_with(handle, source, url, command, allow_private, .None, limit_ms)
+}
+
+/// live_step_for with the cookies that the page's scripts see from now on. `.None` keeps its own.
+priv fn live_step_with(handle: u64, source: str, url: str, command: str, allow_private: bool, jar: Option<Cookies>, limit_ms: u64 = LIVE_STEP_MS) -> Result<LiveUpdate, str>
+    needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let limit = std.num.min(limit_ms, LIVE_STEP_MAX_MS)
     let end = std.sys.Clock.now() + limit * 1_000_000
-    if handle != 0 { return live_drive(handle, command, allow_private, end, limit) }
-    let page = live_start(source, url, limit)?
+    if handle != 0 {
+        live_seed(handle, jar)
+        return live_drive(handle, command, allow_private, end, limit)
+    }
+    let page = live_start(source, url, limit, jar)?
     let done = live_drive(page, command, allow_private, end, limit)
     if done is .Err(_) { live_close(page) }
     done
@@ -37,16 +46,25 @@ pub fn live_close(handle: u64, save_code: bool = true) needs { V8 } {
 }
 
 /// The DOM's handle also names the session in live/session.inc.
-priv fn live_start(source: str, url: str, limit: u64) -> Result<u64, str> needs { V8 } {
+priv fn live_start(source: str, url: str, limit: u64, jar: Option<Cookies>) -> Result<u64, str> needs { V8 } {
     let tree = parse_html(source) catch { e => return .Err("HTML parse failed: $e") }
     let dom = LiveDom.from_page(move tree)
     dom.url = url.clone()
     let page = std.hot.box_new_shared<LiveDom>(move dom)
+    live_seed(page, jar) // Before the first script runs.
     let status = V8.session_open(std.bytes.of_str(LIVE_WEB_JS), std.bytes.of_str(url), page, limit)
     if status == 0 { return .Ok(page) }
     let reason = live_error(status, live_text(page), limit)
     live_close(page)
     .Err(reason)
+}
+
+priv fn live_seed(page: u64, jar: Option<Cookies>) {
+    let .Some(jar) = jar else { return }
+    let _ = std.hot.try_with_box_mut<LiveDom, bool>(page, |mut d| {
+        d.jar = .Some(jar.clone())
+        true
+    })
 }
 
 /// Takes the text of the last reply.
@@ -57,7 +75,7 @@ priv fn live_text(page: u64) -> str {
 /// Runs a command, then answers the page's requests until it makes no more.
 priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit: u64) -> Result<LiveUpdate, str>
     needs { V8, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? ""
+    let base = ""
     let waiting: Vec<LiveRequest> = []
     let next = command.clone()
     let answered = 0u64
@@ -72,15 +90,18 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
             if !failed.is_empty() { return .Err(failed) }
             // The DOM already lives in Blood. Serialize only the final version,
             // without copying it to JavaScript and parsing it back out of JSON.
-            let html = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| {
+            let (html, cookies) = std.hot.try_with_box_mut<LiveDom, (str, Vec<str>)>(page, |mut d| {
                 if d.version != reply.version {
                     d.sent = "<!DOCTYPE html>\n${d.html(0, false)}"
                     d.version = reply.version.clone()
                 }
-                d.sent.clone()
-            }) ?? ""
-            return .Ok(LiveUpdate { handle: page, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news })
+                let texts: Vec<str> = []
+                for write in std.mem.take(mut d.wrote) { texts.push(write.1.clone()) }
+                (d.sent.clone(), texts)
+            }) ?? ("", [])
+            return .Ok(LiveUpdate { handle: page, cookies, html: html, value: reply.value, navigate, waiting: reply.waiting, timer: reply.timer, news: reply.news, loaded: reply.loaded, scroll: reply.scroll })
         }
+        if answered == 0 { base = std.hot.try_with_box_mut<LiveDom, str>(page, |mut d| d.url.clone()) ?? "" }
         let request = waiting[answered].clone()
         answered += 1
         let loaded: Result<str, str> = if answered > LIVE_STEP_REQUESTS {
@@ -88,7 +109,7 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
         } else if std.sys.Clock.now() >= end {
             .Err("out of time")
         } else {
-            live_resource(base, request.url, allow_private, request.agent, request.headers)
+            live_resource(base, request.url, allow_private, request.agent, request.headers, request.module_script)
         }
         let result = match move loaded {
             .Ok(text) => "\"ok\":true,\"body\":${std.json.encode(text)}",
@@ -108,6 +129,7 @@ priv struct LiveRequest {
     id: str
     url: str
     agent: str
+    module_script: bool = false
     headers: Vec<(str, str)> = []
 }
 
@@ -119,6 +141,8 @@ priv struct LiveAnswer {
     waiting: bool = false
     timer: Option<u64> = .None
     news: u64 = 0
+    loaded: bool = true
+    scroll: ScrollOffset = ScrollOffset {}
     requests: Vec<LiveRequest> = []
 }
 
@@ -143,12 +167,17 @@ priv fn live_answer(text: str) -> LiveAnswer fails { std.json.Bad } {
         waiting: live_raw(root, "waiting")? == "true",
     }
     answer.news = std.num.parse_u64(live_raw(root, "news")?) ?? 0
+    answer.loaded = live_raw(root, "loaded")? != "false"
+    if root.opt_field("scrolled")? is .Some(pos) {
+        answer.scroll = ScrollOffset { x: pos.field("x")?.as_u64()?, y: pos.field("y")?.as_u64()? }
+    }
     let timer = live_raw(root, "timer")?
     if timer != "null" { answer.timer = .Some(std.num.parse_u64(timer) ?? 0) }
     if root.opt_field("requests")? is .Some(list) {
         let requests = list
         while requests.next_elem()? is .Some(one) {
             let request = LiveRequest { id: "${one.field("id")?.as_u64()?}", url: one.field("url")?.as_str()?, agent: one.opt_str("agent")? ?? LIVE_AGENT }
+            request.module_script = live_raw(one, "module")? == "true"
             if one.opt_field("headers")? is .Some(found) {
                 let pairs = found
                 while pairs.next_elem()? is .Some(pair) { request.headers.push((pair.field("name")?.as_str()?, pair.field("value")?.as_str()?)) }

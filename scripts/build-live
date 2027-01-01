@@ -124,7 +124,7 @@ def static_ffi(home, target, one_shot, web):
     vendor = target / "vendor/lib"
     vendor.mkdir(parents=True)
     source, libcxx = home / "src", home / "src/third_party/libc++/src/include"
-    flags = ["-std=c++20", "-O2", "-mmacosx-version-min=15.0", "-nostdinc++",
+    flags = ["-std=c++20", "-O2", "-fno-rtti", "-mmacosx-version-min=15.0", "-nostdinc++",
              '-DICHOR_V8_BUILD="static"', "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
              "-isystem", source / "buildtools/third_party/libc++", "-isystem", libcxx,
              "-isystem", source / "third_party/libc++abi/src/include", f"-I{source / 'v8/include'}"]
@@ -138,6 +138,7 @@ def static_ffi(home, target, one_shot, web):
             for i in range(0, len(code), 64):
                 print(",".join(map(str, code[i:i + 64])) + ",", file=out)
             print("};", file=out)
+            print(f'static constexpr char {name}_sha[] = "{hashlib.sha256(script.encode()).hexdigest()}";', file=out)
     flags.append("-DICHOR_WEB_CODE")
     subprocess.run(["c++", *flags, "-c", target / "live/v8.cc", "-o", vendor / "v8.o"], check=True)
     subprocess.run(["ar", "-rcs", vendor / "libichor_glue.a", vendor / "v8.o"], check=True)
@@ -166,12 +167,12 @@ def shared_ffi():
         abi = re.search(r"^#define NODE_MODULE_VERSION (\d+)", version, re.M)[1]
         system, libs, flags = "macos", f'"node.{abi}", "c++"', '"-L/opt/homebrew/lib"'
     else:
-        system, libs, flags = "linux", '"node", "stdc++"', '"-pthread"'
+        system, libs, flags = "linux", '"node", "crypto", "stdc++"', '"-pthread"'
     return f"""    ffi: Ffi {{
         symbols: ["ichor_v8_*", "ichor_live_*"]
         {system}: Link {{
             c_sources: ["live/v8.cc"]
-            c_flags: ["-std=c++20", "-I{NODE}"]
+            c_flags: ["-std=c++20", "-fno-rtti", "-I{NODE}"]
             libs: [{libs}]
             ld_flags: [{flags}]
         }}
@@ -256,7 +257,7 @@ def grant_v8(sources):
     Blood provides services only in main, so root files call live_step without naming V8."""
     found = [(path, code[params:end], name, needs, insert, body) for path, text in sources.items()
              for code in [blank(text)] for name, params, needs, insert, body, end in definitions(code)]
-    reached, new = set(), {"run_live", "live_step", "live_step_for", "live_close"}
+    reached, new = set(), {"run_live", "live_step", "live_step_for", "live_step_with", "live_close"}
     while new:
         callers = {name for _, code, name, *_ in found if name not in reached and any(uses(code, n) for n in new)}
         reached |= new
@@ -269,6 +270,46 @@ def grant_v8(sources):
             sources[path] = text[:body] + replace_once(text[body:], "provide { std.sys.Host,", "provide { V8, std.sys.Host,", "main")
         elif name in reached:
             sources[path] = f"{text[:needs]} V8,{text[needs:]}" if needs else f"{text[:insert]}needs {{ V8 }} {text[insert:]}"
+
+
+def web_sources(shift_jis, sessions, present):
+    apis = (ROOT / "live/platform.js").read_text(encoding="utf-8")
+    apis += '\n' + (ROOT / 'live/charset.js').read_text(encoding='utf-8')
+    index = shift_jis.split('r#"', 1)[1].split('"#', 1)[0].replace(" ", "").replace("\n", "")
+    if len(index) != 60 * 188:
+        sys.exit("build-live: invalid Shift_JIS index")
+    apis = replace_once(apis, "//! SHIFT_JIS_INDEX", index, "live/charset.js")
+    apis += '\n' + (ROOT / 'live/blob.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/urlapi.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/navigation.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/elements.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/observers.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/inputs.js').read_text(encoding='utf-8')
+    apis += "\n" + (ROOT / "live/modules.js").read_text(encoding="utf-8")
+    apis += '\n' + (ROOT / 'live/range.js').read_text(encoding='utf-8')
+    apis += '\n' + (ROOT / 'live/modern.js').read_text(encoding='utf-8')
+    apis += "\n" + (ROOT / "live/cookies.js").read_text(encoding="utf-8")
+    web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
+                       apis, "live/web.js")
+    # One-shot evaluation never enters the session command loop.
+    one_shot = web
+    if sessions:
+        session = (ROOT / "live/session.js").read_text(encoding="utf-8")
+        session = replace_once(session, "//! live/validity.js", (ROOT / "live/validity.js").read_text(encoding="utf-8"), "live/session.js")
+        if "//! live/cdp.js" in session:
+            if "cdp.js" not in present:
+                sys.exit("build-live: live/session.js includes live/cdp.js, which does not exist")
+            session = replace_once(session, "//! live/cdp.js", (ROOT / "live/cdp.js").read_text(encoding="utf-8"), "live/session.js")
+        elif "cdp.js" in present:
+            print("build-live: live/cdp.js is not used, live/session.js has no //! live/cdp.js line", file=sys.stderr)
+        if "//! live/resize.js" in session:
+            if "resize.js" not in present:
+                sys.exit("build-live: live/session.js includes live/resize.js, which does not exist")
+            session = replace_once(session, "//! live/resize.js", (ROOT / "live/resize.js").read_text(encoding="utf-8"), "live/session.js")
+        web = replace_once(web, "//! live/session.js", session, "live/web.js")
+    if '"#' in web:
+        sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")
+    return one_shot, web
 
 
 def assemble(target, home, tests=False):
@@ -296,27 +337,15 @@ def assemble(target, home, tests=False):
     if sessions:
         with open(live / "v8.cc", "a", encoding="utf-8") as glue:
             glue.write('\n#include "session.inc"\n')
-    apis = (ROOT / "live/platform.js").read_text(encoding="utf-8")
-    web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
-                       apis, "live/web.js")
-    # One-shot evaluation never enters the session command loop.
-    one_shot = web
-    if sessions:
-        session = (ROOT / "live/session.js").read_text(encoding="utf-8")
-        if "//! live/cdp.js" in session:
-            if "cdp.js" not in present:
-                sys.exit("build-live: live/session.js includes live/cdp.js, which does not exist")
-            session = replace_once(session, "//! live/cdp.js", (ROOT / "live/cdp.js").read_text(encoding="utf-8"), "live/session.js")
-        elif "cdp.js" in present:
-            print("build-live: live/cdp.js is not used, live/session.js has no //! live/cdp.js line", file=sys.stderr)
-        web = replace_once(web, "//! live/session.js", session, "live/web.js")
-    if '"#' in web:
-        sys.exit("build-live: the Web API sources contain \"#, which ends Blood's raw string")
+    one_shot, web = web_sources(sources["shift_jis.blood"], sessions, present)
+    ffi = static_ffi(home, target, one_shot, web) if home else shared_ffi()
+    if home:
+        one_shot = hashlib.sha256(one_shot.encode()).hexdigest()
+        web = hashlib.sha256(web.encode()).hexdigest()
     library = f'namespace ichor\n\nconst LIVE_EVAL_JS: str = r#"{one_shot}"#\n'
     if sessions:
         library += f'const LIVE_WEB_JS: str = r#"{web}"#\n'
     (live / "web.blood").write_text(library, encoding="utf-8")
-    ffi = static_ffi(home, target, one_shot, web) if home else shared_ffi()
     sources["package.blood"] = manifest[:-2] + ffi + "}\n"
     for name, text in sources.items():
         (target / name).write_text(text, encoding="utf-8")

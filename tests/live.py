@@ -60,6 +60,16 @@ class LiveTests(unittest.TestCase):
             # Every other library would add to the start of each command.
             self.assertEqual([x for x in libraries if not x.strip().startswith(("/usr/lib/", "/System/"))], [])
 
+    def test_web_api_sources_match_binary(self):
+        binary = BINARY.read_bytes()
+        if b"ichor-v8-build: static " in binary:
+            build = runpy.run_path(str(ROOT / "scripts/build-live"))
+            index = (ROOT / "shift_jis.blood").read_text(encoding="utf-8")
+            present = {p.name for p in (ROOT / "live").iterdir()}
+            for script in build["web_sources"](index, True, present):
+                digest = hashlib.sha256(script.encode()).hexdigest().encode()
+                self.assertTrue(digest in binary, "static V8 snapshot does not match the bundled Web APIs")
+
     def test_temporal_is_complete(self):
         if b"ichor-v8-build: shared 12." in BINARY.read_bytes():
             self.skipTest("V8 12 has no Temporal")
@@ -254,6 +264,27 @@ class LiveTests(unittest.TestCase):
         })()""", "<div id=box><p id=a class=x></p><p id=b></p><i id=c></i></div>")),
             ["a b  c", "ab", "b a", " b", " b", "db a ", "d b", "b b ", " e", True, "f f f"])
 
+    def test_query_converts_selector_once(self):
+        self.check("<p><b>first</b></p><b>second</b>", [("""(() => {
+            let calls = 0;
+            const selector = { toString() { return ++calls === 1 ? 'p > b' : 'missing'; } };
+            return [document.querySelector(selector)?.textContent, calls];
+        })()""", ["first", 1])])
+
+    def test_query_duplicate_ancestors_and_tree_order(self):
+        page = "<div id=x><i>A</i><i>B</i></div><div id=x><i>C</i><i>D</i></div><i>E</i>"
+        self.check(page, [("""(() => {
+            const [a, b] = document.querySelectorAll('#x'), snapshot = document.querySelectorAll('#x i');
+            const text = nodes => Array.from(nodes, n => n.textContent).join('');
+            const read = s => [document.querySelector(s)?.textContent, text(document.querySelectorAll(s))];
+            const before = read('#x i');
+            b.prepend(a.lastElementChild);
+            b.after(a);
+            const moved = read('#x i');
+            b.removeAttribute('id');
+            return [before, moved, read('#x > i'), read('#x i, i:first-child'), read('#missing i'), text(snapshot)];
+        })()""", [["A", "ABCD"], ["B", "BCDA"], ["A", "A"], ["B", "BA"], [None, ""], "ABCD"])])
+
     def test_first_match_agrees_with_all_matches(self):
         page = ("<div id=a class='x y'><template><p class=x></p></template><p id=b class=y>1</p><input id=c class='x z' value=v></div>"
                 "<svg class=x><linearGradient id=d class=w></linearGradient></svg><a,b id=e class=w></a,b><p id=c class=z>2</p>")
@@ -274,8 +305,54 @@ class LiveTests(unittest.TestCase):
 
     def test_first_match_does_not_read_the_whole_page(self):
         # Listing all 30,000 for each of the 30,000 queries would need 900 million steps.
-        self.assertEqual(self.value("(() => { let n = 0; for (let i = 0; i < 30000; i++) n += document.querySelector('.x').id === 'a'; return n; })()",
-                                    "<p id=a class=x></p>" + "<p class=x></p>" * 30000, "--timeout", "5"), "30000")
+        page = "<main id=m><p id=a class=x></p>" + "<p class=x></p>" * 30000 + "</main>"
+        for selector in (".x", "#m > p.x"):
+            with self.subTest(selector):
+                self.assertEqual(self.value(f"""(() => {{
+                    let n = 0;
+                    for (let i = 0; i < 30000; i++) n += document.querySelector('{selector}').id === 'a';
+                    return n;
+                }})()""", page, "--timeout", "5"), "30000")
+
+    def test_id_lookups_follow_tree_order(self):
+        page = """<main><template><b id=x></b></template><div><i id=x></i></div><p id=x></p><u id=""></u></main>"""
+        self.assertEqual(self.value("""(() => {
+            const get = id => document.getElementById(id);
+            const [template, box, p] = document.querySelector('main').children, i = box.firstChild;
+            const seen = [];
+            const check = () => { const a = get('x'); seen.push(get('x') === a && get('x') === a ? a?.localName ?? '-' : 'unstable'); };
+            check();
+            get('missing'); check();
+            p.after(box); check();
+            p.setAttribute('ID', 'X'); check();
+            if (get('X') !== p) return 'case';
+            i.removeAttribute('id'); check();
+            i.id = 'x'; check();
+            box.remove(); check();
+            if (box.querySelector('#x') !== i || get('x') !== null) return 'detached';
+            p.before(box); check();
+            box.textContent = ''; check();
+            box.innerHTML = '<em id=x></em>'; check();
+            if (get('x') === i) return 'stale';
+            const fragment = template.content;
+            if (fragment.getElementById('x') !== fragment.firstChild) return 'template';
+            box.prepend(fragment); check();
+            if (fragment.getElementById('x') !== null) return 'moved';
+            if (get('') !== null) return 'empty';
+            return seen.join(' ');
+        })()""", page), "i i p i - i - i - em b")
+
+    def test_id_lookups_scale(self):
+        page = ''.join(f'<i id=r{i}></i>' for i in range(50000))
+        self.assertEqual(self.value("""(() => {
+            let found = 0;
+            for (let i = 49999; i >= 0; --i) {
+                const key = 'r' + i;
+                found += document.getElementById(key)?.id === key;
+                if (document.getElementById('absent' + i) !== null) return 'unexpected match';
+            }
+            return found;
+        })()""", page, "--timeout", "5"), "50000")
 
     def test_shadow_roots(self):
         page = "<div id=host title=t><b id=light>light</b></div><p id=shut></p><my-card id=card></my-card><input id=n><b id=after>out</b>"
@@ -382,6 +459,61 @@ class LiveTests(unittest.TestCase):
             (".\\31 x", "c"), (".é", "c"), (".on", ""), ("p:not(.one)", "bcde"), (".one, .One, #d", "abd"))] + [
             ("document.getElementsByClassName('two one').length", 1),
             ("document.getElementsByClassName(' ').length", 0)])
+
+    def test_class_list_indices_and_iteration(self):
+        page = "<p class=' a a  b '></p>"
+        self.check(page, [
+            ("""(() => {
+              const c = document.querySelector('p').classList;
+              return [c[0], c[1], c[2] === undefined, c.item(2), c.item('01'), c['01'] === undefined,
+                      1 in c, 2 in c, Object.keys(c), Reflect.set(c, '0', 'x'),
+                      Reflect.deleteProperty(c, '1'), c.value, c.length];
+            })()""", ["a", "b", True, None, "b", True, True, False, ["0", "1"], False, False, " a a  b ", 2]),
+            ("document.querySelector('p').classList.item()", "TypeError"),
+            ("""(() => {
+              const p = document.createElement('p'), c = p.classList;
+              p.className = 'a b';
+              const it = c.values(), first = it.next().value;
+              p.setAttribute('class', 'x y z');
+              const rest = [...it], seen = [];
+              c.forEach(function (v, i, list) {
+                seen.push([v, i, list === c, this === p]);
+                if (!i) c.remove('y');
+              }, p);
+              const keys = [...c.keys()], entries = [...c.entries()];
+              p.removeAttribute('class');
+              return [first, rest, seen, keys, entries, 0 in c, [...c]];
+            })()""", ["a", ["y", "z"], [["x", 0, True, True], ["z", 1, True, True]],
+                      [0, 1], [[0, "x"], [1, "z"]], False, []]),
+            ("""(() => {
+              const p = document.createElement('p');
+              p.className = Array.from({ length: 3000 }, (_, i) => 't' + i).join(' ');
+              return [p.classList.length, p.classList[2999], p.classList.item(3000), 2999 in p.classList, 3000 in p.classList];
+            })()""", [3000, "t2999", None, True, False]),
+        ])
+
+    def test_css_escape(self):
+        page = r"""<p id="1:a) "></p><i id='a"b\c'></i><b id="�"></b><u id="a.b-c:1 é"></u>"""
+        self.check(page, [
+            ("CSS.escape()", "TypeError"),
+            (r"Object.prototype.toString.call(CSS)", "[object CSS]"),
+            (r"CSS.escape('\0\x01\x7f')", "\ufffd\\1 \\7f "),
+            (r"CSS.escape('-')", r"\-"),
+            (r"CSS.escape('-2é3')", r"-\32 é3"),
+            (r"CSS.escape('\u0080_a')", "\u0080_a"),
+            (r"CSS.escape('1:a) ')", "\\31 \\:a\\)\\ "),
+            (r"document.querySelector('#' + CSS.escape('1:a) ')).localName", "p"),
+            (r"document.querySelector('p').matches(':is(#' + CSS.escape('1:a) ') + ')')", True),
+            (r"document.querySelector('#' + CSS.escape('a.b-c:1 é')).localName", "u"),
+            (r"document.querySelector('#' + CSS.escape('a\"b\\c')).localName", "i"),
+            (r"""document.querySelector('[id="a\\"b\\\\c"]').localName""", "i"),
+            (r"""document.querySelectorAll("[id='\\31 :a) ']").length""", 1),
+            (r"document.querySelector('#\\110000').localName", "b"),
+            (r"document.querySelector('#\\0').localName", "b"),
+            (r"document.querySelectorAll('p   ').length", 1),
+            (r"document.querySelector('#a\\')", "SyntaxError"),
+            (r"document.querySelector('#' + CSS.escape('1:a) ') + ':nope')", "SyntaxError"),
+        ])
 
     def test_class_list_writes_only_real_changes(self):
         self.check("<p id=a class=' x  y '></p><p id=b></p>", [

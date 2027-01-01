@@ -63,6 +63,25 @@ test "cookies that change during a load survive its end" {
     assert host_cookies(now.hosts[0], 61).len() == 3
 }
 
+/// The cookies that the scripts of the page at `url` see, or `.None` without a context.
+priv fn browser_view(store: view std.sync.Mutex<BrowserState>, context: str, url: str) -> Option<Cookies> {
+    if context.is_empty() { return .None }
+    store.with(|mut s: BrowserState| -> Option<Cookies> {
+        let .Some(i) = s.jars.find_index(|x| x.context == context) else { return .None }
+        .Some(cookie_view(s.jars[i].cookies, url))
+    })
+}
+
+/// Commits the `document.cookie` writes of a page of `context`.
+priv fn browser_wrote(store: view std.sync.Mutex<BrowserState>, context: str, url: str, writes: Vec<str>, now: i64) {
+    if context.is_empty() || writes.is_empty() { return }
+    store.with(|mut s: BrowserState| -> () {
+        let .Some(i) = s.jars.find_index(|x| x.context == context) else { return }
+        script_cookies(mut s.jars[i].cookies, url, writes, now)
+        s.jars[i].changes += 1
+    })
+}
+
 /// Stores what a finished load did to the cookies, without undoing changes made meanwhile.
 priv fn browser_keep(store: view std.sync.Mutex<BrowserState>, context: str, before: Cookies, move after: Cookies, changes: u64, now: i64) {
     store.with(|mut s: BrowserState| -> () {
