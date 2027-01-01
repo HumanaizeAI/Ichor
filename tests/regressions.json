@@ -76,6 +76,7 @@
   "LiveTests.test_one_call_changes_keep_dom_rules",
   "LiveTests.test_platform_apis_are_ready_before_page_scripts",
   "LiveTests.test_queries_see_every_change",
+  "LiveTests.test_query_converts_selector_once",
   "LiveTests.test_scripts_inside_svg_run_once",
   "LiveTests.test_sibling_positions_do_not_cost_a_scan_each",
   "LiveTests.test_sibling_queries_recheck_parent_and_mutations",

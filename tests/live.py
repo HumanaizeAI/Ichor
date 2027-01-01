@@ -254,6 +254,27 @@ class LiveTests(unittest.TestCase):
         })()""", "<div id=box><p id=a class=x></p><p id=b></p><i id=c></i></div>")),
             ["a b  c", "ab", "b a", " b", " b", "db a ", "d b", "b b ", " e", True, "f f f"])
 
+    def test_query_converts_selector_once(self):
+        self.check("<p><b>first</b></p><b>second</b>", [("""(() => {
+            let calls = 0;
+            const selector = { toString() { return ++calls === 1 ? 'p > b' : 'missing'; } };
+            return [document.querySelector(selector)?.textContent, calls];
+        })()""", ["first", 1])])
+
+    def test_query_duplicate_ancestors_and_tree_order(self):
+        page = "<div id=x><i>A</i><i>B</i></div><div id=x><i>C</i><i>D</i></div><i>E</i>"
+        self.check(page, [("""(() => {
+            const [a, b] = document.querySelectorAll('#x'), snapshot = document.querySelectorAll('#x i');
+            const text = nodes => Array.from(nodes, n => n.textContent).join('');
+            const read = s => [document.querySelector(s)?.textContent, text(document.querySelectorAll(s))];
+            const before = read('#x i');
+            b.prepend(a.lastElementChild);
+            b.after(a);
+            const moved = read('#x i');
+            b.removeAttribute('id');
+            return [before, moved, read('#x > i'), read('#x i, i:first-child'), read('#missing i'), text(snapshot)];
+        })()""", [["A", "ABCD"], ["B", "BCDA"], ["A", "A"], ["B", "BA"], [None, ""], "ABCD"])])
+
     def test_first_match_agrees_with_all_matches(self):
         page = ("<div id=a class='x y'><template><p class=x></p></template><p id=b class=y>1</p><input id=c class='x z' value=v></div>"
                 "<svg class=x><linearGradient id=d class=w></linearGradient></svg><a,b id=e class=w></a,b><p id=c class=z>2</p>")
