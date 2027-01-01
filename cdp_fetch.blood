@@ -144,7 +144,7 @@ priv fn cdp_fetch(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at
                     if given.status >= 400 { .Err("HTTP status ${given.status}") } else {
                         let policy = cdp_policy(c, held.tab)
                         match move browser_doc(given, browser_id(), browser_trusts(policy, given.url)) {
-                            .Ok(doc) => match move browser_start(move doc, given, policy) {
+                            .Ok(doc) => match move browser_start_in(store, cdp_look(store, held.tab).map({ move v => v.context.clone() }) ?? "", move doc, given, policy) {
                                 .Ok(started) => cdp_arrived(store, mut c, held.tab, browser_put(store, held.tab, move started, held.how)),
                                 .Err(reason) => .Err(reason),
                             },

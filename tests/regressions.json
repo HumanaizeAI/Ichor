@@ -1,4 +1,5 @@
 [
+  "ActLiveTests.test_document_cookies_share_session_state",
   "ActLiveTests.test_no_poll_after_deadline",
   "ActLiveTests.test_restored_storage_reaches_an_open_page",
   "ActLiveTests.test_saving_storage_keeps_the_refs_of_the_shown_tab",
@@ -21,6 +22,8 @@
   "CdpLiveTests.test_console_methods_and_empty_arguments",
   "CdpLiveTests.test_console_replay_is_per_session",
   "CdpLiveTests.test_console_timers",
+  "CdpLiveTests.test_document_cookies_follow_the_context",
+  "CdpLiveTests.test_document_cookies_respect_protected_entries",
   "CdpLiveTests.test_emulated_media",
   "CdpLiveTests.test_new_document_scripts_run_first",
   "CdpLiveTests.test_script_requests_are_intercepted",

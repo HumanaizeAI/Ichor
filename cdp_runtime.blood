@@ -28,7 +28,7 @@ priv fn cdp_live_keeping(store: view std.sync.Mutex<BrowserState>, mut c: CdpCli
     let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
         let base = doc.base
         let shape = if keep { cdp_shape(doc.tree) } else { [] }
-        let done = browser_run(mut doc, full, allow)
+        let done = browser_run_in(store, mut doc, full, allow)
         loader = doc.loader.clone()
         news = doc.news
         if keep && doc.base == 0 && cdp_shape(doc.tree) == shape {
@@ -99,7 +99,7 @@ priv fn cdp_drain(store: view std.sync.Mutex<BrowserState>, mut c: CdpClient, at
     let news = last
     let ran: Option<Option<Result<BrowserRun, str>>> = browser_read(store, tab, |mut doc| {
         news = doc.news
-        if same && news == last { .None } else { browser_run(mut doc, command, allow) }
+        if same && news == last { .None } else { browser_run_in(store, mut doc, command, allow) }
     })
     let .Some(.Ok(run)) = ran ?? .None else { return true }
     c.sessions[at].told_page = v.loader.clone()

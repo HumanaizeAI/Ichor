@@ -36,6 +36,9 @@ pub struct LiveDom {
     ids: Vec<(str, u64, u64)> = []
     // getElementById calls since the ids last changed, up to 2.
     lookups: u64 = 0
+    // The cookies that scripts see, and their accepted writes as (cookie, text). See cookies.blood.
+    jar: Option<Cookies> = .None
+    wrote: Vec<(str, str)> = []
 }
 
 pub enum LiveReply { Null, Node(u64), Text(str), Fail(str) }
@@ -448,6 +451,8 @@ pub fn LiveDom.call(mut d: LiveDom, op: str, a: u64, b: u64, c: u64, s: str, t: 
         return .Fail("QuotaExceededError: the page is too large")
     }
     match op {
+        "cookie" => .Text(d.cookie(std.num.parse_i64(s) ?? 0)),
+        "setCookie" => { d.set_cookie(s, std.num.parse_i64(t) ?? 0); .Null },
         "element" => .Node(d.add(.Element, s, "")),
         "text" => .Node(d.add(.Text, "", s)),
         "comment" => .Node(d.add(.Comment, "", s)),

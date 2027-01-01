@@ -256,7 +256,7 @@ def grant_v8(sources):
     Blood provides services only in main, so root files call live_step without naming V8."""
     found = [(path, code[params:end], name, needs, insert, body) for path, text in sources.items()
              for code in [blank(text)] for name, params, needs, insert, body, end in definitions(code)]
-    reached, new = set(), {"run_live", "live_step", "live_step_for", "live_close"}
+    reached, new = set(), {"run_live", "live_step", "live_step_for", "live_step_with", "live_close"}
     while new:
         callers = {name for _, code, name, *_ in found if name not in reached and any(uses(code, n) for n in new)}
         reached |= new
@@ -311,6 +311,7 @@ def assemble(target, home, tests=False):
     apis += "\n" + (ROOT / "live/modules.js").read_text(encoding="utf-8")
     apis += '\n' + (ROOT / 'live/range.js').read_text(encoding='utf-8')
     apis += '\n' + (ROOT / 'live/modern.js').read_text(encoding='utf-8')
+    apis += "\n" + (ROOT / "live/cookies.js").read_text(encoding="utf-8")
     web = replace_once((ROOT / "live/web.js").read_text(encoding="utf-8"), "//! live/platform.js",
                        apis, "live/web.js")
     # One-shot evaluation never enters the session command loop.

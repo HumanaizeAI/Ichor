@@ -35,6 +35,8 @@ PAGES = {
             '<p>Some <b>bold</b> text</p><a href="/two">Go two</a><input disabled value="v"><script>document.title = "ran"</script></body></html>',
     "/paint": '<body style="margin:0;background:#00ff00"><div style="width:50px;height:40px;background:#ff0000"></div></body>',
     "/two": "<title>Two</title><p id=only>Second",
+    "/app/start": "<script>window.initial = document.cookie; document.cookie='local=a=b';"
+                  "document.cookie='wide=2; Path=/'; window.saved = document.cookie</script>",
     "/boxes": "<style>body{margin:0}</style><title>Boxes</title><div id=a style='margin:10px 20px;padding:5px;border:2px solid;width:100px;height:30px'></div>"
               "<h2 id=h>Plans</h2><form><label for=who>Name</label><input id=who required value=Ann><input type=hidden id=token value=x></form>"
               "<p id=gone hidden>secret</p><div id=tall style='height:2000px'></div>",
@@ -984,6 +986,41 @@ class CdpLiveTests(CdpCase):
         events = self.client.events[:]
         self.client.events.clear()
         return events
+
+    def test_document_cookies_follow_the_context(self):
+        self.ok("Network.clearBrowserCookies")
+        self.addCleanup(self.ok, "Network.clearBrowserCookies")
+        self.ok("Network.setCookie", {"name": "seed", "value": "1", "url": self.base})
+        self.go("/app/start")
+        self.assertEqual(self.value("initial"), "seed=1")
+        self.assertEqual(self.value("saved"), "local=a=b; seed=1; wide=2")
+        self.assertEqual({c["name"]: c["path"] for c in self.ok("Network.getCookies")["cookies"]},
+                         {"seed": "/", "local": "/app", "wide": "/"})
+        self.ok("Network.deleteCookies", {"name": "seed", "url": self.base})
+        self.assertEqual(self.value("document.cookie = 'wide=3; Path=/'; document.cookie"), "local=a=b; wide=3")
+        self.go("/two")
+        self.assertTrue(self.site.seen[-1][2] == "wide=3")
+        self.assertEqual(self.value("document.cookie"), "wide=3")
+        self.assertEqual(self.value("document.cookie = 'wide=; Max-Age=0'; document.cookie"), "")
+        self.assertEqual(self.ok("Network.getCookies")["cookies"], [])
+
+    def test_document_cookies_respect_protected_entries(self):
+        self.ok("Network.clearBrowserCookies")
+        self.addCleanup(self.ok, "Network.clearBrowserCookies")
+        self.go("/cookie")
+        self.go("/two")
+        self.ok("Network.setCookie", {"name": "tls", "value": "yes", "domain": "127.0.0.1", "secure": True})
+        self.assertEqual(self.value("""for (const row of ['server=changed', 'server=; Max-Age=0',
+            'fake=1; hTtPoNlY', 'tls=no', 'new=1; Secure', 'foreign=1; Domain=other.test',
+            'old=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT']) document.cookie = row;
+            document.cookie"""), "")
+        self.assertEqual({c["name"]: c["value"] for c in self.ok("Network.getAllCookies")["cookies"]},
+                         {"server": "1", "tls": "yes"})
+        self.assertEqual(self.value("""for (let i = 0; i < 80; i++) document.cookie = 'pair' + i + '=v';
+            document.cookie.split('; ').length"""), 48)
+        rows = self.ok("Network.getAllCookies")["cookies"]
+        self.assertEqual(len(rows), 50)
+        self.assertTrue(any(c["name"] == "server" and c["httpOnly"] for c in rows))
 
     def test_console_calls_are_events(self):
         self.evaluate("console.log('early', 1)")

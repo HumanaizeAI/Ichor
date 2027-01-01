@@ -39,8 +39,9 @@ priv fn mcp_live_open(mut tab: McpTab, policy: BrowserPolicy, mut cookies: Cooki
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if !live_available() || !browser_trusts(policy, tab.page.url) { return .Ok(()) }
     let seed = mcp_live_seed(tab.page.url, cookies)
-    let opened = live_step(0, tab.page.source, tab.page.url, "{\"op\":\"open\",\"storage\":$seed}", policy.allow_private)?
+    let opened = live_step_with(0, tab.page.source, tab.page.url, "{\"op\":\"open\",\"storage\":$seed}", policy.allow_private, .Some(cookie_view(cookies, tab.page.url)))?
     tab.live = opened.handle
+    script_cookies(mut cookies, tab.page.url, opened.cookies, wall_seconds())
     let refs = McpRefs {}
     let _ = mcp_live_step(mut tab, mut refs, mut cookies, policy, "\"do\":\"none\"", MCP_INPUT_MS)?
     .Ok(())
@@ -128,7 +129,8 @@ priv fn mcp_live_step(mut tab: McpTab, mut refs: McpRefs, mut cookies: Cookies, 
     }
     let total = view.live.len()
     tab.parsed = .Some(move view)
-    let update = live_step_for(tab.live, "", tab.page.url, "{\"op\":\"mcp\",\"refs\":[${std.text.join(places, ",")}],\"total\":$total,$command}", policy.allow_private, limit)?
+    let update = live_step_with(tab.live, "", tab.page.url, "{\"op\":\"mcp\",\"refs\":[${std.text.join(places, ",")}],\"total\":$total,$command}", policy.allow_private, .Some(cookie_view(cookies, tab.page.url)), limit)?
+    script_cookies(mut cookies, tab.page.url, update.cookies, wall_seconds())
     let reply = std.json.Value.parse(update.value) catch { std.json.Bad { .. } => return .Err("the page session sent a bad reply") }
     if storage_text(reply, "html") is .Some(source) { mcp_replace(mut tab, source)? }
     mcp_live_refs(tab, mut refs, reply)

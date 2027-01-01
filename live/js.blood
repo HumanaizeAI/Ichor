@@ -12,7 +12,9 @@ pub shareable extern service V8 {
 /// Returns the updated HTML, or the expression's result as text.
 pub fn run_live(source: str, url: str, expression: str, timeout_ms: u64) -> Result<str, str> needs { V8 } {
     let tree = parse_html(source) catch { e => return .Err("HTML parse failed: $e") }
-    let page = std.hot.box_new<LiveDom>(LiveDom.from_page(move tree))
+    let dom = LiveDom.from_page(move tree)
+    dom.url = url.clone()
+    let page = std.hot.box_new<LiveDom>(move dom)
     let status = V8.run(
         std.bytes.of_str(LIVE_EVAL_JS), std.bytes.of_str(url), std.bytes.of_str(expression), page, timeout_ms,
     )

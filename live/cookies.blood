@@ -1,0 +1,32 @@
+namespace ichor
+
+// `document.cookie`. The page works on a copy of its host's cookies, which the caller seeds before
+// each command. The writes it accepts go back in the reply, and the caller commits them.
+
+/// A page that repeats writes keeps only the last one for each cookie.
+priv const MAX_COOKIE_WRITES: u64 = 200
+
+priv fn LiveDom.cookie_url(d: LiveDom) -> Option<std.url.Url> {
+    let url = std.url.parse(d.url) catch { std.Malformed { .. } => return .None }
+    if url.scheme != "http" && url.scheme != "https" { return .None }
+    .Some(url)
+}
+
+pub fn LiveDom.cookie(d: LiveDom, now: i64) -> str {
+    let .Some(url) = d.cookie_url() else { return "" }
+    if d.jar is .Some(jar) { script_cookie_text(jar, url, now) } else { "" }
+}
+
+pub fn LiveDom.set_cookie(mut d: LiveDom, text: str, now: i64) {
+    let .Some(url) = d.cookie_url() else { return }
+    // Without a seed the cookies live only as long as the page.
+    let jar = if d.jar is .Some(held) { held.clone() } else { Cookies { key: std.crypto.SipKey.from_bytes([0; 16]) } }
+    if script_cookie(mut jar, url, text, now) is .Some(name) {
+        let kept: Vec<(str, str)> = []
+        for write in d.wrote { if write.0 != name { kept.push((write.0.clone(), write.1.clone())) } }
+        if kept.len() == MAX_COOKIE_WRITES { let _ = kept.remove(0) catch { NotFound => return } }
+        kept.push((name.clone(), text.clone()))
+        d.wrote = move kept
+    }
+    d.jar = .Some(move jar)
+}
