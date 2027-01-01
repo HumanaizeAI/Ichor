@@ -373,3 +373,7 @@ The static cases also ran on [hosted Linux](benchmarks/results/ubuntu-96d5e1d.js
 [automation guide](benchmarks/automation.md) covers the six suites.
 
 Read [AGENTS.md](AGENTS.md) before changing code, and [PLAN.md](PLAN.md) for what comes next.
+
+## License
+
+[Apache-2.0](LICENSE).
