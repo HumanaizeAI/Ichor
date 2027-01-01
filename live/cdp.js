@@ -276,9 +276,9 @@ const paused = new Map(); // Request id -> { session, request, told }.
 let heldCount = 0;
 const wildcard = pattern => new RegExp(`^${pattern.replace(/\\([*?])|([*?])|([\\^$.+()[\]{}|/])/g, (_, quoted, wild, other) => quoted ? `\\${quoted}` : wild === '*' ? '[^]*' : wild ? '[^]' : `\\${other}`)}$`);
 const fits = (pattern, url) => wildcard(pattern).test(url);
-function depart({ id, url }) {
+function depart({ id, url, module }) {
   const { agent = '', headers = [] } = wishes ?? {};
-  outgoing.push({ id, url, ...agent && { agent }, ...headers.length > 0 && { headers } });
+  outgoing.push({ id, url, ...module && { module }, ...agent && { agent }, ...headers.length > 0 && { headers } });
 }
 /** Answers a request without the host. Its sender may still be running, so the answer comes later. */
 const answerLater = (id, response) => { Promise.resolve().then(() => commands.response({ id, ...response })); };

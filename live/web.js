@@ -1,7 +1,7 @@
 // Web APIs for trusted pages, written for Ichor. Blood owns the page: `dom` performs every
 // read and change, and a node here is only an index into Blood's list.
 // The last function runs the page and returns the result as a string.
-(function (dom, runScript, microtasks, onReject, pageUrl, expression) {
+(function (dom, runScript, microtasks, onReject, pageUrl, expression, installModules) {
 'use strict';
 const NONE = 0xffffffff;
 const VIRTUAL_MS = 5000; // Timers due later than this after load do not run.
@@ -1311,8 +1311,9 @@ function select(root, list, first) {
   return found;
 }
 
-// Inline classic scripts run. External and module scripts get an error event instead,
-// because a trusted page loads nothing over the network.
+// Only persistent sessions have a resource loader and module bindings.
+const isModule = element => element instanceof HTMLScriptElement && lower(element.type.trim()) === 'module';
+let loadModule = null;
 const CLASSIC = /^\s*(|(?:text|application)\/(?:x-)?(?:java|ecma)script)\s*$/i;
 let scriptNumber = 0;
 let loadScript = null; // How live/session.js loads an external script. Without it none are loaded.
@@ -1322,6 +1323,11 @@ function startScript(element) {
   if (!(element instanceof HTMLScriptElement || element instanceof SVGScriptElement)) return;
   if (started.has(id) || !element.isConnected) return;
   const type = element.getAttribute('type') ?? '';
+  if (loadModule && isModule(element)) {
+    started.add(id);
+    loadModule(element);
+    return;
+  }
   if (loadScript && element instanceof HTMLScriptElement && element.hasAttribute('src') && CLASSIC.test(type)) {
     started.add(id);
     loadScript(element);

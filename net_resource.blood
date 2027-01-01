@@ -19,10 +19,18 @@ priv fn resource_url(base: str, target: str) -> Result<str, str> {
 }
 
 /// One GET without cookies. A redirect is an error, so the checked origin is the only one contacted.
-priv fn read_resource(s: Session, url: str) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+priv fn read_resource(s: Session, url: str, module_script: bool = false) -> Result<str, str> needs { http.Client, std.sys.Clock } {
     let response = send(s, url, .None, true)?
     if http.is_redirect(response.status) { return .Err("resource redirect blocked") }
     if !response.is_ok() { return .Err("HTTP status ${response.status}") }
+    if module_script {
+        let mime = std.text.ascii_lower_str(((response.header("Content-Type") ?? "").split(";"))[0]).trim()
+        match mime {
+            "application/javascript" | "text/javascript" | "application/ecmascript" | "text/ecmascript" |
+            "application/x-javascript" | "text/x-javascript" | "application/x-ecmascript" | "text/x-ecmascript" => {},
+            _ => return .Err("module needs a JavaScript MIME type"),
+        }
+    }
     if !is_decoded(response) { return .Err("unsupported content encoding") }
     let text = std.text.from_utf8_slice(response.bytes()) catch { std.Malformed { .. } => return .Err("resource is not valid UTF-8") }
     .Ok(if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text })
@@ -32,12 +40,12 @@ priv fn read_resource(s: Session, url: str) -> Result<str, str> needs { http.Cli
 /// Only live/resource.blood calls it, so the normal build never does.
 /// `headers` are the CDP client's own and go only to that one origin.
 /// `allow_private` must be the user's --allow-private-network flag. Even when set, only `base`'s loopback origin is contacted.
-priv fn load_resource(base: str, target: str, allow_private: bool, agent: str = "ichor/0.1.0", headers: Vec<(str, str)> = []) -> Result<str, str>
+priv fn load_resource(base: str, target: str, allow_private: bool, agent: str = "ichor/0.1.0", headers: Vec<(str, str)> = [], module_script: bool = false) -> Result<str, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let url = resource_url(base, target)?
     check_headers(headers)?
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
     provide { http.DnsLookup, http.ClientFetch(config), http.Client.Decompress(MAX_PAGE_BYTES) } {
-        read_resource(Session { user_agent: agent.clone(), began: std.sys.Clock.now(), timeout: RESOURCE_TIMEOUT, headers: headers.clone() }, url)
+        read_resource(Session { user_agent: agent.clone(), began: std.sys.Clock.now(), timeout: RESOURCE_TIMEOUT, headers: headers.clone() }, url, module_script)
     }
 }

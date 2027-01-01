@@ -21,13 +21,13 @@ const LOG_MAX = 1000;
 /** What scripts logged and requested. Only the newest entries are kept, and `count` never goes down. */
 const consoleLog = { count: 0, list: [] }, network = { count: 0, list: [] };
 const keep = (log, entry) => { log.count++; if (log.list.push(entry) > LOG_MAX) log.list.shift(); };
-const request = (url, done, kind = 'Script') => {
+const request = (url, done, kind = 'Script', module = false) => {
   waiting.set(++requestId, response => {
     const { ok, status = ok ? 200 : 0, body = '' } = response;
     keep(network, { method: 'GET', url, status, bytes: new TextEncoder().encode(body).length });
     done(response);
   });
-  leave({ id: requestId, url, kind });
+  leave({ id: requestId, url, kind, module });
 };
 const absolute = url => withText('resolve', 0, document.baseURI, `${url}`.trim());
 
@@ -105,8 +105,32 @@ loadScript = element => {
     runLoaded(element, response, url);
   });
 };
+const prepareModule = moduleLoader(request, installModules);
+loadModule = (element, queue) => {
+  const entry = { run: null };
+  if (queue) queue.push(entry); else loading++;
+  const ready = execute => {
+    const run = () => {
+      const event = type => element.dispatchEvent(new Event(type));
+      if (!execute) { event('error'); return; }
+      try {
+        execute().then(() => { if (element.hasAttribute('src')) event('load'); }, report);
+      } catch (error) { report(error); }
+    };
+    if (queue) entry.run = () => { run(); settle(); };
+    else { loading--; run(); }
+  };
+  prepareModule(element).then(ready, () => ready(null));
+};
 function prepare() {
   for (const element of elementsIn(0, 'script')) {
+    if (isModule(element)) {
+      if (!started.has(idOf(element))) {
+        started.add(idOf(element));
+        loadModule(element, element.async ? null : deferred);
+      }
+      continue;
+    }
     const external = element.hasAttribute('src') && CLASSIC.test(element.getAttribute('type') ?? '');
     if (!external) { blocking.push({ element, run: () => { startScript(element); settle(); } }); continue; }
     if (started.has(idOf(element))) continue;

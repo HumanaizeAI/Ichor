@@ -5,6 +5,8 @@
 
 namespace {
 
+#include "modules.inc"
+
 constexpr size_t kMaxSessions = 64;
 constexpr size_t kSessionHeapBytes = 128u << 20;
 // Statuses next to those in v8.cc.
@@ -52,6 +54,7 @@ LibraryCode library_code;
 struct Session {
   std::unique_ptr<v8::ArrayBuffer::Allocator> buffers{v8::ArrayBuffer::Allocator::NewDefaultAllocator()};
   Host host{};
+  std::optional<Modules> modules;
   v8::Global<v8::Context> context;
   v8::Global<v8::Function> command;
   v8::Global<v8::UnboundScript> library;  // Only while library_code is missing.
@@ -71,6 +74,7 @@ struct Session {
     v8::Isolate::Scope isolate_scope(iso);
     v8::HandleScope handles(iso);
     iso->SetData(0, &host);
+    iso->SetData(1, &modules.emplace());
     iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
     iso->SetPromiseRejectCallback(PromiseRejected);
     context.Reset(iso, v8::Context::New(iso));
@@ -86,6 +90,7 @@ struct Session {
       library.Reset();
       context.Reset();
       host.on_reject.Reset();
+      modules.reset();
     }
     host.iso->Dispose();
   }
@@ -173,18 +178,19 @@ extern "C" int32_t ichor_v8_session_open(const uint8_t* web, size_t web_len, con
     v8::Local<v8::String> code, page_url;
     v8::Local<v8::Script> script;
     v8::Local<v8::Value> main, command;
-    v8::Local<v8::Function> dom, run, microtasks, on_reject;
+    v8::Local<v8::Function> dom, run, microtasks, on_reject, install_modules;
     if (!Text{web, web_len}.In(iso).ToLocal(&code) || !Text{url, url_len}.In(iso).ToLocal(&page_url) ||
         !v8::Function::New(context, Dom).ToLocal(&dom) ||
         !v8::Function::New(context, RunScript).ToLocal(&run) ||
         !v8::Function::New(context, Microtasks).ToLocal(&microtasks) ||
         !v8::Function::New(context, OnReject).ToLocal(&on_reject) ||
+        !v8::Function::New(context, Modules::Install).ToLocal(&install_modules) ||
         !library_code.Compile(context, code).ToLocal(&script) || !script->Run(context).ToLocal(&main)) {
       return {};
     }
     if (library_code.missing()) session->library.Reset(iso, script->GetUnboundScript());
-    v8::Local<v8::Value> args[] = {dom, run, microtasks, on_reject, page_url, v8::Null(iso)};
-    if (!main.As<v8::Function>()->Call(context, v8::Undefined(iso), 6, args).ToLocal(&command)) return {};
+    v8::Local<v8::Value> args[] = {dom, run, microtasks, on_reject, page_url, v8::Null(iso), install_modules};
+    if (!main.As<v8::Function>()->Call(context, v8::Undefined(iso), 7, args).ToLocal(&command)) return {};
     if (!command->IsFunction()) {
       iso->ThrowException(v8::String::NewFromUtf8Literal(iso, "live/web.js has no session mode"));
       return {};

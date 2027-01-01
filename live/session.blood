@@ -88,7 +88,7 @@ priv fn live_drive(page: u64, command: str, allow_private: bool, end: u64, limit
         } else if std.sys.Clock.now() >= end {
             .Err("out of time")
         } else {
-            live_resource(base, request.url, allow_private, request.agent, request.headers)
+            live_resource(base, request.url, allow_private, request.agent, request.headers, request.module_script)
         }
         let result = match move loaded {
             .Ok(text) => "\"ok\":true,\"body\":${std.json.encode(text)}",
@@ -108,6 +108,7 @@ priv struct LiveRequest {
     id: str
     url: str
     agent: str
+    module_script: bool = false
     headers: Vec<(str, str)> = []
 }
 
@@ -153,6 +154,7 @@ priv fn live_answer(text: str) -> LiveAnswer fails { std.json.Bad } {
         let requests = list
         while requests.next_elem()? is .Some(one) {
             let request = LiveRequest { id: "${one.field("id")?.as_u64()?}", url: one.field("url")?.as_str()?, agent: one.opt_str("agent")? ?? LIVE_AGENT }
+            request.module_script = live_raw(one, "module")? == "true"
             if one.opt_field("headers")? is .Some(found) {
                 let pairs = found
                 while pairs.next_elem()? is .Some(pair) { request.headers.push((pair.field("name")?.as_str()?, pair.field("value")?.as_str()?)) }
