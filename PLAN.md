@@ -22,7 +22,7 @@ accepts the separate `--trusted-scripts` flag.
 | [Live DOM](tests/live.py) | Blood owns mutable nodes. JavaScript can query, move and edit them, dispatch events, attach shadow roots and use template contents. [Geometry tests](tests/session.py) compare live boxes, clicks and screenshots after edits. |
 | [Worker](tests/worker.py) | One document per JSON Lines stream. Navigation returns the final HTTP status. A trusted page keeps a script session across `evaluate`, queries and dumps. Closing or replacing the page releases it. |
 | [MCP](tests/mcp.py) | Stdio and loopback HTTP support tabs, history, extraction, PNG and PDF. [Session state](tests/storage.py) includes cookies and per-origin storage that clients can export and restore. [Live tools](tests/mcp_live.py) cover input, forms, scrolling, waits, console output and requests. |
-| [WebDriver](tests/webdriver.py) | Each session controls one page. Static pages support navigation, element queries, CSS, bounds and screenshots. Trusted pages add synchronous execution, form input, implicit waits and shadow-root queries. |
+| [WebDriver](tests/webdriver.py) | Each session opens, switches and closes its own windows. Static pages support navigation, element queries, CSS, bounds and screenshots. Trusted pages add synchronous execution, form input, implicit waits and shadow-root queries. |
 | [CDP](tests/server.py) | Target discovery, contexts, history, DOM reads and edits, accessibility data, layout, cookies, PNG screencasts and PDF streams. Both builds support selected network controls and interception. Trusted pages support runtime handles, function calls, promises, mouse and keyboard input. |
 | [Rendering](render.blood) | PNG and [PDF](pdf.blood) share layout. PDF uses vector drawing and selectable text. The renderer uses inline CSS and embedded images. MCP can fetch linked assets on a trusted origin for request reporting. |
 | [V8](scripts/build-live) | The separate build links `libnode` or a pinned V8 on Apple Silicon. TurboFan is off so deadlines can interrupt loops. The [isolation experiment](#process-isolation) is separate from both builds. |
@@ -82,7 +82,7 @@ Integration connects a finished module to the CLI, so other lanes never wait to 
 | CDP | Fill behavior gaps in events, execution contexts, frames, file input, editing commands and network controls on live pages. |
 | Profiles and MCP | Persist identity state, isolate sessions across sites, extend HTTP session and streaming behavior and add access controls. |
 | Rendering | Use linked resources in layout and paint, expand CSS and font shaping, improve viewport scrolling, animation and print fidelity. |
-| WebDriver | Extend session and window handling, cookies and actions. Test behavior beyond route discovery. |
+| WebDriver | Extend session handling, window sizing, cookies and actions. Test behavior beyond route discovery. |
 | Stealth | Check TLS, HTTP and `navigator` behavior independently of the selected user agent. |
 | WebGL | Opt-in WebGL 1 on Linux in its own process. |
 | Library | Public Blood API for browser, page, element and cookies. |
