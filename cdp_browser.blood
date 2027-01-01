@@ -310,7 +310,7 @@ priv fn browser_run(mut doc: BrowserDoc, command: str, allow_private: bool, jar:
             let again = live_step(doc.live, "", doc.url, "{\"op\":\"eval\",\"expression\":\"0\"}", allow_private)
             if again is .Ok(update) {
                 doc.news = std.num.max(doc.news, update.news)
-        doc.scroll = update.scroll
+                doc.scroll = update.scroll
                 for text in update.cookies { doc.wrote.push(text.clone()) }
                 let _ = browser_refresh(mut doc, update.html)
             }
